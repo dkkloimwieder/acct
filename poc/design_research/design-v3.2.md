@@ -1,7 +1,7 @@
 # design-v3.2: cost-ledger spec-of-record — the surviving architecture
 
 > **Status: spec-of-record.** This describes the v3.2 costing plane **as built** on `main` through
-> migration `0037` (see §2 for the migration high-water mark) and the `acct-1vur` hardening lane. It is
+> migration `0039` (see §2 for the migration high-water mark) and the `acct-1vur` hardening lane. It is
 > the authoritative description of the costing plane; the code is the implementation of this document,
 > not the other way round. Authoring work item: `acct-476a.1`.
 >
@@ -9,9 +9,9 @@
 > and `acct-1vur.7` (the period-creation frontier check, §7.2) are named at their sites. The owner
 > approved 13 rules for average cost on 2027-01-01. See
 > [`average-cost-design-proposal-2027-01-01.md`](average-cost-design-proposal-2027-01-01.md). The
-> moving weighted average (§3.3, §3a, §5.1b) and the period weighted average (§5.1c) are built. The
-> correction of transfers (`acct-zrju.15`) is not built. One valuation rule waits for an owner decision:
-> `acct-zrju.11` (standard cost change on held stock).
+> moving weighted average (§3.3, §3a, §5.1b), the period weighted average (§5.1c) and the correction of
+> transfers (§5.1d) are built. One valuation rule waits for an owner decision: `acct-zrju.11` (standard
+> cost change on held stock).
 >
 > Decided inputs are consolidated **by reference** from design-v3.1 §16 (posture) / §17 (feed) / §18
 > (gate verdict) / §19 (recalc risk) / §20 (alternatives) / §3.7 (wire contract), and from
@@ -63,7 +63,7 @@ dominated at the gate — by SPIKE-A, SPIKE-B, and the §16 alt-C endpoint respe
 
 ## 2. Schema
 
-Twenty-nine migrations under `poc/ledger-v3.2/db/migrations/`, all applied to database `poc_v3_2`.
+Thirty-eight migrations under `poc/ledger-v3.2/db/migrations/`, all applied to database `poc_v3_2`.
 The sequence skips `0025`: it was reserved for the documentation-only migration that eventually landed
 as `0029`, and because `sqlx` refuses a version below the highest applied one the gap is permanent and
 harmless.
@@ -108,6 +108,8 @@ as new migrations, never as edits.
 | `0035` | Average cost range | `average_cost_range`: the range of each item, with the date from which it is valid. `average_range_start(sku_id, posted_at)`: the one SQL definition of a range. Adds the open-range checkpoint `resume_at` / `resume_qty` / `resume_value` to `pool_settlement`. Triggers cost the pools again when the configuration or the accounting periods change. See §5.1c |
 | `0036` | Average cost adjustment | `trx_line.value_amount`: the value of a manual adjustment. Adds `unapplied_value` and `unapplied_trx_line_id` to `pool_settlement`. See §5.1c |
 | `0037` | Range in days | `average_cost_range.range_days`: a range is any number of days from the start of the accounting period, or the full period. Replaces the calendar day and week of `0035`. See §5.1c |
+| `0038` | Transfer receipt cost | `trx_line.shipment_line_id`: the shipment that a transfer receipt receives. `transfer_receipt_value()`: the share of the shipment cost that a receipt carries. Adds `circle_trx_line_id` to `pool_settlement` and the view `transfer_circles`. See §5.1d |
+| `0039` | Range change while closing | The range of an item can change from the first day of a period in state `closing`, which still takes entries. See §5.1d |
 
 Two schema properties are load-bearing rather than incidental:
 
@@ -306,7 +308,8 @@ seeded `accounting_period` bounds from a session-dependent `current_date`, now p
 
 Callers send **inventory facts only**: `(pool_id, line_type, qty, unit_cost)` per line, plus the
 transaction's `trx_type`, `source_id`, and `posted_at`. Callers carry no chart-of-accounts knowledge.
-A manual adjustment of a period weighted average also has `value` (§5.1c).
+A manual adjustment of a period weighted average also has `value` (§5.1c). A transfer receipt also has
+`shipment_line_id`, and its `unit_cost` is 0 (§5.1d).
 
 - `ledger_submit_trx(trx_type, source_id, posted_at, lines) → trx_id` — the direct path. `posted_at`
   is RFC3339 text and is bound by §3a.
@@ -520,6 +523,57 @@ missing receipt, or reverses the adjustment in the same range.
 Example: a July range opens with 10 units worth 1,000. Two issues take 2 and 3 units. An adjustment of 500 makes
 the average 150, so the issues cost 300 and 450. The closing stock is 5 units worth 750.
 
+### 5.1d Transfers
+
+Owner decision of 2027-01-01 (rule 13), `acct-zrju.15`. A transfer is two entries: a shipment from one location,
+and one or more receipts at other locations. A receipt takes its cost from its shipment.
+
+**The entry.** A `transfer_receipt_line` names its shipment in `shipment_line_id`, which is the `trx_line.id` of a
+`transfer_shipment_line`. The caller sends no cost. The submit rejects a receipt with `TransferReceipt:`
+(SQLSTATE `22023`) in these cases:
+
+- The shipment does not exist, or it has a later date than the receipt.
+- The two pools are the same pool, or they differ in item or in cost method.
+- The receipts take more units than the shipment has.
+
+**The value.** The receipts of one shipment share its value in the order of entry. After `n` of `Q` units, they hold
+`round(value × n / Q)` together. So a complete transfer moves exactly the value of the shipment, and nothing stays
+in transit. For example, a shipment of 3 units worth 1,000 arrives as 333, 334 and 333.
+
+**Corrections.** A pass that changes the value of a shipment queues the receiving pools, and it sets their recost
+floor at the receipt. The pass of a receiving pool then posts the difference for the receipt, dated on the receipt.
+The receipt also gets a `cost_settlement` row, but only if its value changed. A chain of locations needs one pass per
+location. A standard cost pool keeps its own standard cost, and the difference is a variance.
+
+**Locks.** The passes of one item never run at the same time, because one pass writes to the settlement row of
+another pool. Each pass holds the advisory lock `(32023, item)`. A worker skips an item that is in work. Each pass
+also holds `(32024, 0)` shared, and a close holds it exclusively. So a close waits for the workers once, before it
+locks a row, and workers claim nothing during a close.
+
+**Circles.** A receipt can depend on itself. Example: location A ships to B, and B ships a part back to A. With one
+average for the full period, the cost at A depends on the return, and the return depends on the cost at A. Then
+no order of calculation gives a final cost. This needs a shared range or a shortage, because without them a
+shipment depends only on earlier entries.
+
+`ledger_core::find_transfer_circle` searches the open entries of the item before a pass publishes costs. If the cost of
+the pool depends on a circle, the pass writes no cost. It records a receipt of the circle in
+`pool_settlement.circle_trx_line_id`, and the view `transfer_circles` lists the stopped pools. The pool
+then leaves the queue. Only a new entry or a new range can change the result, and each of those queues the pool again.
+
+The period close counts a stopped pool as unfinished. With `force`, it aborts with `TransferCircle:` (SQLSTATE
+`55000`). The operator has two ways out:
+
+- Set a shorter range, or `moving`, from the first day of the open accounting period.
+- Enter the receipt that is missing from a short pool, with its true date.
+
+These limits are known:
+
+- A stopped pool gets no new cost for any of its entries. So a circle in a later open period also blocks the close
+  of an earlier period.
+- A pool that received goods from a stopped pool keeps the last known cost until the circle ends. Its sender blocks
+  the close.
+- If a pool is short, the search can also report a circle when the returned goods fill only another short issue.
+
 ### 5.2 Idempotency (generation-delta, Model 1)
 
 The authoritative cost of a depletion is its **max-generation `cost_settlement` row**;
@@ -718,7 +772,8 @@ settlement guard.
 **2. The gate.** Four arms, all reported:
 
 - **Drain (G2a, period-scoped).** Over FIFO, LIFO and WAC pools with physical activity at or before the period
-  end: no unsettled physical event ≤ end-of-period, and no recost floor ≤ end-of-period.
+  end: no unsettled physical event ≤ end-of-period, no recost floor ≤ end-of-period, and no pool that stopped
+  at a circle of transfers (§5.1d). The report lists the stopped pools in `gate.circles`.
 - **Feed currency (`0020`).** A present, non-invalidated `ledger_feed` slot **for this database** —
   matched on name, database, and slot type, since slot names are cluster-global — whose
   `confirmed_flush_lsn` has reached a WAL position captured at gate entry. Under D8-B that cursor is
@@ -759,7 +814,9 @@ next-period issue that is still short. That residue — banker-rounding remainde
 exact-empty flush — posts as a single zero-qty
 `cost_adjustment_line` + `posting_line` against `variance_acct` (NULL ⇒ `MissingVarianceAccount`, fail
 loud; §4.1), dated in the last instant of the period. A WAC pool has no residue (§5.1b), but an
-adjustment that no stock can carry aborts the close (§5.1c). The sweep drains to head even when the period-scoped gate passed, because the residue is
+adjustment that no stock can carry aborts the close (§5.1c). A circle of transfers also aborts it (§5.1d). If a
+drain changes the cost of a shipment, the receiving pools are unfinished again, and the close drains them in the
+next round. Most rounds run before the fence. The sweep drains to head even when the period-scoped gate passed, because the residue is
 only defined at full settlement.
 
 **4. Fence, re-check, stamp.** Take advisory `(32022, 0)` — the **global sentinel** every physical
@@ -879,15 +936,15 @@ exist so the operator sees that number *before* forcing.
 
 ## 8. Testing estate
 
-Twenty test binaries, all against `poc_v3_2`. **One test run in flight at a time** — they share the
+Twenty-two test binaries, all against `poc_v3_2`. **One test run in flight at a time** — they share the
 database.
 
 | Layer | Coverage |
 |---|---|
-| Acceptance — core (`ledger-direct`) | `acceptance_direct_methods`, `acceptance_staging_drain`, `acceptance_recalc_engine` (14 cases), `acceptance_recalc_stale_claim` (two deterministic multi-session interleavings), `acceptance_recalc_backpressure` (7 cases), `acceptance_close_period` (20 cases), `acceptance_average_range` (9 cases) |
+| Acceptance — core (`ledger-direct`) | `acceptance_direct_methods`, `acceptance_staging_drain`, `acceptance_recalc_engine` (14 cases), `acceptance_recalc_stale_claim` (two deterministic multi-session interleavings), `acceptance_recalc_backpressure` (7 cases), `acceptance_close_period` (20 cases), `acceptance_average_range` (9 cases), `acceptance_transfer` (11 cases) |
 | Acceptance — hardening (`ledger-direct`) | `acceptance_period_admission` (8 cases: overlap/inversion rejected, gaps allowed, both uncovered-date holes closed, the frontier tracking the greatest closed `end_date`, and a two-session interleaving pinning the sentinel interlock), `acceptance_append_only` (6), `acceptance_timezone_independence`, `acceptance_posted_at_contract` (5), `acceptance_slot_recovery` |
 | Acceptance (`ledger-feed`) | `acceptance_feed_ingest` (10 cases) |
-| Property | `property_ledger_submit_trx`, `property_ledger_staging_drain` (100-case drain-vs-direct equivalence), `property_recalc_engine` (**R1–R12**), `property_close_period` (**C1–C10**), `property_average_range` (**A1–A4**), `property_backpressure`, `property_feed_ingest` |
+| Property | `property_ledger_submit_trx`, `property_ledger_staging_drain` (100-case drain-vs-direct equivalence), `property_recalc_engine` (**R1–R12**), `property_close_period` (**C1–C10**), `property_average_range` (**A1–A4**), `property_transfer` (**X1–X6**), `property_backpressure`, `property_feed_ingest` |
 | At scale | `ledger-bench soak` (whole architecture concurrently, then quiesce → verify → close → immutability probes), `ledger-bench verify` (**V1–V7** conservation + at-quiesce oracle equivalence + the drift distribution), `scripts/soak.sh`, `scripts/slo-sweep.sh` |
 
 **The correctness anchor** is unchanged from the PoC line: the engine's output is validated equal to a

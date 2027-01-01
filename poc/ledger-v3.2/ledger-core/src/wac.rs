@@ -44,10 +44,11 @@ pub struct AverageEvent<'a> {
     pub trx_line_id: i64,
     /// Signed: positive = receipt, negative = issue, 0 = value adjustment.
     pub qty: i64,
-    /// A receipt's actual cost, or an issue's observed cost.
+    /// An issue's observed cost. 0 on other entries.
     pub unit_cost: i64,
-    /// The value that an adjustment adds. 0 on a receipt and on an issue.
-    pub value: i64,
+    /// The total value of a receipt, or the value that an adjustment adds. 0 on
+    /// an issue.
+    pub value: i128,
     /// The start of the range that shares one average. `None` = the moving
     /// weighted average, where each entry is a range of its own.
     pub range: Option<&'a str>,
@@ -121,24 +122,27 @@ pub fn average_fold<'a>(opening: AverageStock, events: &[AverageEvent<'a>]) -> A
 
         for ev in range.iter().filter(|ev| ev.qty > 0) {
             let mut available = ev.qty;
+            let mut value = ev.value;
             while available > 0 {
                 let Some(&idx) = short.front() else { break };
                 let c = &mut costings[idx];
                 let take = available.min(c.uncovered_qty);
-                c.authoritative_value += take as i128 * ev.unit_cost as i128;
+                let share = banker_div(value * take as i128, available) as i128;
+                c.authoritative_value += share;
                 c.uncovered_qty -= take;
+                value -= share;
                 available -= take;
                 if c.uncovered_qty == 0 {
                     short.pop_front();
                 }
             }
             stock.qty += available;
-            stock.value += available as i128 * ev.unit_cost as i128;
+            stock.value += value;
         }
 
-        let adjustments = || range.iter().filter(|ev| ev.value != 0);
+        let adjustments = || range.iter().filter(|ev| ev.qty == 0);
         if let Some(first) = adjustments().next() {
-            let value: i128 = adjustments().map(|ev| ev.value as i128).sum();
+            let value: i128 = adjustments().map(|ev| ev.value).sum();
             let applies = first.range.is_some() && stock.qty > 0 && stock.value + value >= 0;
             if applies {
                 stock.value += value;
@@ -254,6 +258,7 @@ pub(crate) fn aggregate_receipt(
         source_trx_line_id: None,
         line_type: line.line_type,
         source_id: line.source_id,
+        shipment_line_id: line.shipment_line_id,
     });
 
     result.pool_state_mutations.push(PoolStateMutation::UpsertAggregate {
@@ -317,6 +322,7 @@ pub(crate) fn aggregate_deplete(
         source_trx_line_id: None,
         line_type: line.line_type,
         source_id: line.source_id,
+        shipment_line_id: line.shipment_line_id,
     });
 
     // The gate above gives 0 < qty_to_deplete <= current_qty, so the share is
@@ -358,10 +364,12 @@ mod tests {
     use crate::strict::open_shortage;
 
     fn ev(id: i64, qty: i64, unit_cost: i64) -> AverageEvent<'static> {
-        AverageEvent { trx_line_id: id, qty, unit_cost, value: 0, range: None }
+        let (unit_cost, value) =
+            if qty > 0 { (0, qty as i128 * unit_cost as i128) } else { (unit_cost, 0) };
+        AverageEvent { trx_line_id: id, qty, unit_cost, value, range: None }
     }
 
-    fn adjust(id: i64, value: i64) -> AverageEvent<'static> {
+    fn adjust(id: i64, value: i128) -> AverageEvent<'static> {
         AverageEvent { trx_line_id: id, qty: 0, unit_cost: 0, value, range: None }
     }
 
@@ -468,7 +476,8 @@ mod tests {
         let choices = [
             ev(0, 1, 1),
             ev(0, 2, 3),
-            ev(0, 3, 4),
+            // A receipt that costs 10 for 3 units.
+            AverageEvent { value: 10, ..ev(0, 3, 0) },
             ev(0, -1, 2),
             ev(0, -2, 5),
             ev(0, -4, 1),
@@ -507,7 +516,7 @@ mod tests {
         let received: i128 = events
             .iter()
             .filter(|e| e.qty >= 0)
-            .map(|e| e.qty as i128 * e.unit_cost as i128 + e.value as i128)
+            .map(|e| e.value)
             .sum();
         let issued: i128 = values(&f.costings).iter().sum();
         let unapplied = f.unapplied.map_or(0, |u| u.value);

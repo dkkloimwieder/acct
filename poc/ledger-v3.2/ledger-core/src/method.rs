@@ -21,6 +21,19 @@ pub enum PoolMethod {
     Specific,
 }
 
+impl PoolMethod {
+    /// The SQL `pool_method` text.
+    pub fn as_sql(self) -> &'static str {
+        match self {
+            PoolMethod::Fifo => "fifo",
+            PoolMethod::Lifo => "lifo",
+            PoolMethod::Wac => "wac",
+            PoolMethod::Std => "std",
+            PoolMethod::Specific => "specific",
+        }
+    }
+}
+
 /// Mirror of the SQL `pool_provisional_basis` enum (`pool.provisional_basis`).
 /// Selects the observed-cost basis a FIFO/LIFO depletion append records on its
 /// `trx_line.unit_cost`. Informational under the alt-C posture (design-v3.1

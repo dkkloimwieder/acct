@@ -26,6 +26,7 @@ pub mod numeric;
 pub mod plan;
 pub mod snapshot;
 pub mod strict;
+pub mod transfer;
 
 // Strict per-method implementations.
 //   wac      — design-v3.1 §3.1 running-average aggregate
@@ -55,4 +56,5 @@ pub use snapshot::{PoolStateRow, PostingAccounts, Snapshot};
 pub use strict::{
     open_shortage, DepletionCosting, LayerDraw, StrictEvent, StrictFoldOutput, StrictLayer,
 };
+pub use transfer::{find_transfer_circle, TransferCircle, TransferEntry};
 pub use wac::{average_fold, AverageEvent, AverageFold, AverageStock, Resume, Unapplied};

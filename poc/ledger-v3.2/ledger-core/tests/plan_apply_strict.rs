@@ -47,6 +47,7 @@ fn receipt(pool_id: i64, qty: i64, cost: i64) -> TrxLineRequest {
         source_id: Some(1),
         qty,
         unit_cost: cost,
+        shipment_line_id: None,
     }
 }
 
@@ -57,6 +58,7 @@ fn deplete(pool_id: i64, qty: i64) -> TrxLineRequest {
         source_id: Some(2),
         qty: -qty,
         unit_cost: 0,
+        shipment_line_id: None,
     }
 }
 

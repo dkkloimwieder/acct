@@ -269,6 +269,12 @@ the configuration `average_cost_range`, and `0035` adds the checkpoint of an ope
 Tests: `acceptance_average_range`, A1 to A4 in `property_average_range`, and random ranges and adjustments in
 `property_recalc_engine` and `property_close_period`.
 
+**Transfers (acct-zrju.15) SHIPPED**: a transfer receipt names its shipment and takes its cost. If the engine
+corrects the shipment, it also corrects the receipt. Receipts of one shipment share its exact value, so nothing
+stays in transit. If transfers form a circle, the engine stops those pools, and the close reports them. Migrations
+`0038` and `0039`. See design-v3.2 §5.1d. Tests: `acceptance_transfer`, X1 to X6 in `property_transfer`, and the
+circle search in `ledger-core`.
+
 ## Stack
 
 Rust + `sqlx` (raw SQL, compile-time-checked) + `sqlx-cli` migrations under `db/migrations/`, same as the

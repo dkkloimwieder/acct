@@ -72,6 +72,7 @@ fn receipt(
         source_trx_line_id: None,
         line_type: line.line_type,
         source_id: line.source_id,
+        shipment_line_id: line.shipment_line_id,
     });
 
     // Materialize the layer. layer_id = this receipt's trx_line.id, resolved by
@@ -165,6 +166,7 @@ fn deplete(
         source_trx_line_id: Some(layer.layer_id), // consumes this specific layer
         line_type: line.line_type,
         source_id: line.source_id,
+        shipment_line_id: line.shipment_line_id,
     });
 
     // K=1: full consumption deletes the layer row.

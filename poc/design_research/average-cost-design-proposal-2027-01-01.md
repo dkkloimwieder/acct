@@ -1,7 +1,6 @@
 # Two average cost methods: approved design
 
-Status: approved by the owner on 2027-01-01. Rules 1 to 12 are built: the moving weighted average
-and the period weighted average. The correction of transfers (rule 13) is not built yet.
+Status: approved by the owner on 2027-01-01. All 13 rules are built.
 Background: `average-cost-types-and-rounding-2027-01-01.md`.
 
 ## The approved rules
@@ -61,9 +60,9 @@ Sources: [process manufacturing setup](https://docs.oracle.com/cd/E26401_01/doc.
 1. Date of a correction (`acct-1vur.17`). The engine dated each correction on the day that it ran. In a live test, a
    correction to an issue of 20 November had the journal date 1 January. A close of December that runs in
    January then puts December cost into January. Solved for FIFO, LIFO and average cost.
-2. Transfers (`acct-zrju.15`). If the engine corrects a transfer issue, the receiving pool keeps the old cost. Two
-   pools that transfer to each other in one range form a circle. In a test with two pools, repeated
-   calculation reached the exact result to six decimals in 21 passes.
+2. Transfers (`acct-zrju.15`). If the engine corrects a transfer issue, the receiving pool must get the new cost.
+   Solved. Two pools that transfer to each other in one range form a circle, and the engine stops there. In a
+   test with two pools, repeated calculation reached the exact result to six decimals in 21 passes.
 3. Number of corrections. With a monthly range, one late receipt changes every issue of the month. In a
    test of 4,000 random months it changed 100% of them, 83% with a week and 76% with a day. Many late entries
    must therefore share one run. Related: `acct-m0ab.1`.
@@ -72,7 +71,7 @@ Sources: [process manufacturing setup](https://docs.oracle.com/cd/E26401_01/doc.
 
 ## Reasons for the decisions
 
-- Rule 6: there is no free number of days, because a range must not cross the end of an accounting period.
+- Rule 6: the days count from the start of the accounting period, because a range must not cross its end.
 - Rule 11: Oracle also permits an adjustment of a moving average, but that one revalues only the stock on hand.
   Under our moving method, the correct tool is a correction of the receipt cost. The range of an adjustment
   must have an opening quantity or a receipt. Receipts keep their own cost, and later ranges change through
@@ -93,7 +92,11 @@ Sources: [process manufacturing setup](https://docs.oracle.com/cd/E26401_01/doc.
    - For dates that no accounting period covers, the days count from the end of the previous period.
    - The first choice for an item is free while the item has no entry.
    - An adjustment that no stock can carry blocks the close until a receipt arrives or the operator reverses it.
-5. `acct-zrju.15`: transfers, before the document layer uses them.
+5. `acct-zrju.15`: transfers. Built. Design-v3.2 §5.1d describes it. The 13 rules do not state these points:
+   - A transfer receipt names its shipment and carries no cost of its own. It cannot take more units than the
+     shipment has.
+   - A circle can also come from negative stock, if the returned goods fill the shortage of their own shipment.
+   - A circle stops all costs of its pools, also for earlier dates, and it blocks the close.
 
 ## Test results
 

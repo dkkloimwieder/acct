@@ -258,48 +258,53 @@ async fn blocked_claim_retries_when_queue_row_deleted() {
     let (g0, settled0, _) = settlement_of(&pool, f.pool_id).await.expect("settled");
     assert_eq!(settled0, Some(d1));
 
-    // Re-mark the clean pool, then lock the queue row in an open transaction.
-    mark_dirty(&pool, f.pool_id).await;
-    let (mut c1, _) = session().await;
-    sqlx::query("BEGIN").execute(&mut c1).await.unwrap();
-    sqlx::query("SELECT pool_id FROM recalc_queue WHERE pool_id = $1 FOR UPDATE")
-        .bind(f.pool_id)
-        .execute(&mut c1)
-        .await
-        .unwrap();
+    // The holder either runs a whole engine pass, or it owns only the queue row.
+    // Both end with the row deleted under the session that waits.
+    for engine_pass in [true, false] {
+        mark_dirty(&pool, f.pool_id).await;
+        let (mut c1, _) = session().await;
+        sqlx::query("BEGIN").execute(&mut c1).await.unwrap();
+        if engine_pass {
+            let report: Value = sqlx::query_scalar("SELECT ledger_recalc_step()")
+                .fetch_one(&mut c1)
+                .await
+                .expect("ledger_recalc_step");
+            assert_eq!(report["claimed"], json!(true));
+            assert_eq!(report["requeued"], json!(false), "the no-op pass must consume the mark");
+        } else {
+            sqlx::query("SELECT pool_id FROM recalc_queue WHERE pool_id = $1 FOR UPDATE")
+                .bind(f.pool_id)
+                .execute(&mut c1)
+                .await
+                .unwrap();
+        }
 
-    // s2 parks on the locked queue row.
-    let (mut c2, pid2) = session().await;
-    let target = f.pool_id;
-    let t2 = tokio::spawn(async move {
-        sqlx::query_scalar::<_, Value>("SELECT ledger_settle_pool($1)")
-            .bind(target)
-            .fetch_one(&mut c2)
+        // s2 parks on the item lock, or on the locked queue row.
+        let (mut c2, pid2) = session().await;
+        let target = f.pool_id;
+        let t2 = tokio::spawn(async move {
+            sqlx::query_scalar::<_, Value>("SELECT ledger_settle_pool($1)")
+                .bind(target)
+                .fetch_one(&mut c2)
+                .await
+        });
+        wait_until_lock_blocked(&pool, pid2).await;
+        if !engine_pass {
+            sqlx::query("DELETE FROM recalc_queue").execute(&mut c1).await.unwrap();
+        }
+        sqlx::query("COMMIT").execute(&mut c1).await.unwrap();
+
+        // s2 must re-ensure the row and settle the pool as a free no-op — not
+        // error on a pool that exists.
+        let report2 = tokio::time::timeout(Duration::from_secs(30), t2)
             .await
-    });
-    wait_until_lock_blocked(&pool, pid2).await;
-
-    // The lock holder runs the engine pass itself (re-locking an owned row is
-    // free): a clean pool drains as a no-op and the queue decision DELETES
-    // the row. Committing hands s2 a granted lock on a vanished tuple.
-    let report1: Value = sqlx::query_scalar("SELECT ledger_recalc_step()")
-        .fetch_one(&mut c1)
-        .await
-        .expect("ledger_recalc_step");
-    assert_eq!(report1["claimed"], json!(true));
-    assert_eq!(report1["requeued"], json!(false), "the no-op pass must consume the mark");
-    sqlx::query("COMMIT").execute(&mut c1).await.unwrap();
-
-    // s2 must re-ensure the row and settle the pool as a free no-op — not
-    // error on a pool that exists.
-    let report2 = tokio::time::timeout(Duration::from_secs(30), t2)
-        .await
-        .expect("s2 settle finished")
-        .expect("s2 join")
-        .expect("settle_pool succeeds after the queue row vanishes");
-    assert_eq!(report2["settled"], json!(true));
-    assert_eq!(report2["settlements_written"], json!(0));
-    assert_eq!(report2["generation"], json!(g0), "no-op passes do not move the generation");
+            .expect("s2 settle finished")
+            .expect("s2 join")
+            .expect("settle_pool succeeds after the queue row vanishes");
+        assert_eq!(report2["settled"], json!(true));
+        assert_eq!(report2["settlements_written"], json!(0));
+        assert_eq!(report2["generation"], json!(g0), "no-op passes do not move the generation");
+    }
 
     let (g_now, settled_now, floor_now) = settlement_of(&pool, f.pool_id).await.expect("row");
     assert_eq!((g_now, settled_now, floor_now), (g0, Some(d1), false));

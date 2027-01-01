@@ -82,6 +82,7 @@ fn receipt(
         source_trx_line_id: None,
         line_type: line.line_type,
         source_id: line.source_id,
+        shipment_line_id: line.shipment_line_id,
     });
 
     // STD's book value mirrors the standard: value_sum = qty*C_std, so the
@@ -175,6 +176,7 @@ fn deplete(
         source_trx_line_id: None,
         line_type: line.line_type,
         source_id: line.source_id,
+        shipment_line_id: line.shipment_line_id,
     });
 
     let value_sum: i64 = (new_qty as i128 * c_std as i128)

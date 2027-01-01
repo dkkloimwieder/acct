@@ -35,14 +35,18 @@
 //! and a signed `value`. It is valid only for a pool whose item uses a period
 //! weighted average on that date (design-v3.2 §5.1c).
 //!
+//! A `transfer_receipt_line` names the shipment that it receives in
+//! `shipment_line_id`, with `unit_cost` 0. It takes its cost from that shipment
+//! (design-v3.2 §5.1d).
+//!
 //! Any line failure raises ereport(ERROR) and aborts the whole submission —
 //! the trx row and every already-applied line roll back together.
 
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 use chrono::{DateTime, Utc};
 use ledger_core::{
-    plan_apply, LineType, PoolMethod, PostingAccounts, ProvisionalBasis, TrxLineRequest,
+    banker_div, plan_apply, LineType, PoolMethod, PostingAccounts, ProvisionalBasis, TrxLineRequest,
 };
 use pgrx::prelude::*;
 use serde::Deserialize;
@@ -65,6 +69,9 @@ pub(crate) struct LineJson {
     /// The signed value of a manual average cost adjustment.
     #[serde(default)]
     pub value: i64,
+    /// The `trx_line.id` of the shipment that a transfer receipt receives.
+    #[serde(default)]
+    pub shipment_line_id: Option<i64>,
 }
 
 /// Per-pool config resolved by the unlocked reference-data read.
@@ -84,7 +91,8 @@ struct PoolCfg {
 /// it lands on every trx_line as the recalc engine's R-1 ordering key
 /// (recalc-d D1).
 /// `lines` is a JSONB array of `{pool_id, line_type, source_id?, qty, unit_cost}`.
-/// A manual average cost adjustment also has `value`, with `qty` 0.
+/// A manual average cost adjustment also has `value`, with `qty` 0. A transfer
+/// receipt also has `shipment_line_id`, with `unit_cost` 0.
 ///
 /// Returns the new trx.id. Raises ereport!(ERROR, ...) on any failure; the
 /// caller's user-tx then aborts.
@@ -149,6 +157,18 @@ pub(crate) fn apply_submission(
             }
             adjustments.insert(idx, l.value);
         }
+        if (lt == LineType::TransferReceiptLine) != l.shipment_line_id.is_some()
+            || (l.shipment_line_id.is_some() && (l.qty < 0 || l.unit_cost != 0))
+        {
+            bail(
+                PgSqlErrorCode::ERRCODE_INVALID_PARAMETER_VALUE,
+                format!(
+                    "TransferReceipt: pool {}: a transfer_receipt_line, and no other line, needs \
+                     a shipment_line_id, a positive qty and unit_cost 0",
+                    l.pool_id
+                ),
+            );
+        }
         lines.push((
             idx,
             TrxLineRequest {
@@ -157,6 +177,7 @@ pub(crate) fn apply_submission(
                 source_id: l.source_id,
                 qty: l.qty,
                 unit_cost: l.unit_cost,
+                shipment_line_id: l.shipment_line_id,
             },
         ));
     }
@@ -194,6 +215,8 @@ pub(crate) fn apply_submission(
         }
     }
 
+    require_shipments(&lines, &cfgs, posted_at);
+
     // 2. The trx row, shared by both phases. A duplicate (trx_type, source_id)
     //    raises 23505 here — the idempotency backstop.
     let trx_id = match bulk_write::insert_trx(trx_type, source_id, posted_at) {
@@ -212,8 +235,18 @@ pub(crate) fn apply_submission(
     };
 
     // 3. Ledger-core phase (STD / specific), original submission order.
-    let core_lines: Vec<TrxLineRequest> =
-        lines.iter().filter(|(_, l)| is_core(l.pool_id)).map(|(_, l)| l.clone()).collect();
+    let core_lines: Vec<TrxLineRequest> = lines
+        .iter()
+        .filter(|(_, l)| is_core(l.pool_id))
+        .map(|(_, l)| {
+            // The cost of a std or specific shipment is a whole unit cost.
+            let unit_cost = match l.shipment_line_id {
+                Some(_) => next_transfer_share(l) / l.qty,
+                None => l.unit_cost,
+            };
+            TrxLineRequest { unit_cost, ..l.clone() }
+        })
+        .collect();
     if !core_lines.is_empty() {
         let core_pools: Vec<i64> = core_lines
             .iter()
@@ -295,6 +328,111 @@ fn require_period_average(pool_id: i64, cfg: &PoolCfg, posted_at: DateTime<Utc>)
     }
 }
 
+/// The value that a transfer receipt takes, after the receipts of the same
+/// shipment that are already in the ledger.
+fn next_transfer_share(line: &TrxLineRequest) -> i64 {
+    Spi::connect_mut(|client| -> Result<Option<i64>, pgrx::spi::Error> {
+        client
+            .update(
+                "SELECT transfer_share($1, (SELECT COALESCE(sum(qty), 0)::bigint FROM trx_line \
+                                             WHERE shipment_line_id = $1), $2)",
+                None,
+                &[line.shipment_line_id.into(), line.qty.into()],
+            )?
+            .first()
+            .get::<i64>(1)
+    })
+    .unwrap_or_else(|e| {
+        bail(
+            PgSqlErrorCode::ERRCODE_INTERNAL_ERROR,
+            format!("ledger_submit_trx: transfer cost read failed on pool {}: {e}", line.pool_id),
+        )
+    })
+    .expect("require_shipments found the shipment")
+}
+
+/// Make sure that each transfer receipt matches its shipment: the same item and
+/// method, another location, a date that is not before the shipment, and no more
+/// units than the shipment still has. The row locks, in ascending order, keep two
+/// receipts of one shipment apart.
+fn require_shipments(
+    lines: &[(usize, TrxLineRequest)],
+    cfgs: &HashMap<i64, PoolCfg>,
+    posted_at: DateTime<Utc>,
+) {
+    let mut by_shipment: BTreeMap<i64, Vec<&TrxLineRequest>> = BTreeMap::new();
+    for (_, line) in lines {
+        if let Some(shipment) = line.shipment_line_id {
+            by_shipment.entry(shipment).or_default().push(line);
+        }
+    }
+    for (shipment, receipts) in by_shipment {
+        let reject = |why: String| -> ! {
+            bail(
+                PgSqlErrorCode::ERRCODE_INVALID_PARAMETER_VALUE,
+                format!("TransferReceipt: shipment line {shipment} {why}"),
+            )
+        };
+        let found = Spi::connect_mut(
+            |client| -> Result<Option<(i64, i64, String, bool, i64)>, pgrx::spi::Error> {
+                let mut t = client.update(
+                    "SELECT s.pool_id, p.sku_id, p.method::text, s.posted_at <= $2::timestamptz, \
+                            -s.qty \
+                       FROM trx_line s JOIN pool p ON p.id = s.pool_id \
+                      WHERE s.id = $1 AND s.line_type = 'transfer_shipment_line' AND s.qty < 0 \
+                        FOR NO KEY UPDATE OF s",
+                    None,
+                    &[shipment.into(), posted_at.to_rfc3339().into()],
+                )?;
+                let Some(row) = t.next() else { return Ok(None) };
+                let received = client
+                    .update(
+                        "SELECT COALESCE(sum(qty), 0)::bigint FROM trx_line \
+                          WHERE shipment_line_id = $1",
+                        None,
+                        &[shipment.into()],
+                    )?
+                    .first()
+                    .get::<i64>(1)?
+                    .expect("COALESCE is NOT NULL");
+                Ok(Some((
+                    row.get(1)?.expect("pool_id NOT NULL"),
+                    row.get(2)?.expect("sku_id NOT NULL"),
+                    row.get(3)?.expect("method NOT NULL"),
+                    row.get(4)?.expect("posted_at NOT NULL"),
+                    row.get::<i64>(5)?.expect("qty NOT NULL") - received,
+                )))
+            },
+        )
+        .unwrap_or_else(|e| {
+            bail(
+                PgSqlErrorCode::ERRCODE_INTERNAL_ERROR,
+                format!("ledger_submit_trx: read of shipment line {shipment} failed: {e}"),
+            )
+        });
+        let Some((from_pool, sku_id, method, dated, open)) = found else {
+            reject("does not exist, or is not a transfer shipment".to_string())
+        };
+        if !dated {
+            reject(format!("is dated after its receipt on {posted_at}"));
+        }
+        for line in &receipts {
+            let cfg = &cfgs[&line.pool_id];
+            if line.pool_id == from_pool || cfg.sku_id != sku_id || cfg.method.as_sql() != method {
+                reject(format!(
+                    "left pool {from_pool}, and pool {} is not another location of the same item \
+                     with the same cost method",
+                    line.pool_id
+                ));
+            }
+        }
+        let arriving: i128 = receipts.iter().map(|l| l.qty as i128).sum();
+        if arriving > open as i128 {
+            reject(format!("has {open} units in transit, and {arriving} arrive"));
+        }
+    }
+}
+
 /// One manual average cost adjustment: the line type's account pair, swapped for
 /// a negative value.
 fn dispatch_adjustment(
@@ -330,10 +468,21 @@ fn dispatch_cte_line(line: &TrxLineRequest, cfg: &PoolCfg, trx_id: i64, posted_a
     match (cfg.method, line.qty > 0) {
         (PoolMethod::Wac, true) => {
             let (debit, credit) = accounts.pair_for(line.line_type);
+            let value = match line.shipment_line_id {
+                Some(_) => next_transfer_share(line),
+                None => line.qty.checked_mul(line.unit_cost).unwrap_or_else(|| {
+                    bail(
+                        PgSqlErrorCode::ERRCODE_NUMERIC_VALUE_OUT_OF_RANGE,
+                        format!("ledger_submit_trx: receipt value overflow on pool {}", line.pool_id),
+                    )
+                }),
+            };
             let res = cte::wac_receipt(
                 line.pool_id,
                 line.qty,
-                line.unit_cost,
+                banker_div(value as i128, line.qty),
+                value,
+                line.shipment_line_id,
                 trx_id,
                 lt,
                 line.source_id,
@@ -373,10 +522,16 @@ fn dispatch_cte_line(line: &TrxLineRequest, cfg: &PoolCfg, trx_id: i64, posted_a
             }
         }
         (PoolMethod::Fifo | PoolMethod::Lifo, true) => {
+            // The cost of a FIFO or LIFO shipment is a whole unit cost.
+            let unit_cost = match line.shipment_line_id {
+                Some(_) => next_transfer_share(line) / line.qty,
+                None => line.unit_cost,
+            };
             let res = cte::fl_receipt(
                 line.pool_id,
                 line.qty,
-                line.unit_cost,
+                unit_cost,
+                line.shipment_line_id,
                 trx_id,
                 lt,
                 line.source_id,

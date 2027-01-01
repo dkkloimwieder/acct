@@ -15,7 +15,7 @@ use ledger_core::banker_div;
 use serde_json::{json, Value};
 use sqlx::postgres::PgPoolOptions;
 use sqlx::PgPool;
-use std::collections::VecDeque;
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::time::Duration;
 
 pub const POC_DSN: &str = "postgres://acct:acct_dev@localhost:5111/poc_v3_2";
@@ -643,12 +643,15 @@ pub async fn open_shortage(pool: &PgPool, pool_id: i64) -> (i64, i64) {
 }
 
 /// One entry of an average cost pool for [`reference_average`].
+#[derive(Clone, Debug)]
 pub struct AverageEntry {
     pub id: i64,
     pub qty: i64,
     pub unit_cost: i64,
-    /// The value of a manual adjustment, else 0.
+    /// The total value of a receipt or of a manual adjustment, else 0.
     pub value: i64,
+    /// The shipment of a transfer receipt.
+    pub shipment: Option<i64>,
     /// First day of the range that shares one average. None = moving.
     pub range: Option<i64>,
 }
@@ -665,8 +668,8 @@ pub struct ReferenceAverage {
     pub unapplied: Option<(i64, i64)>,
 }
 
-/// Independent weighted average (shares only banker_div with the engine), unit
-/// by unit as [`reference_walk`]. Entries in (posted_at, id) order.
+/// Independent weighted average (shares only banker_div with the engine). Each
+/// missing unit is one item in a list. Entries in (posted_at, id) order.
 pub fn reference_average(entries: &[AverageEntry]) -> ReferenceAverage {
     let mut stock = (0i64, 0i64);
     let mut waiting: VecDeque<usize> = VecDeque::new();
@@ -685,20 +688,25 @@ pub fn reference_average(entries: &[AverageEntry]) -> ReferenceAverage {
         let range = &entries[at..end];
         at = end;
 
-        for e in range {
-            for _ in 0..e.qty.max(0) {
-                match waiting.pop_front() {
-                    Some(i) => costings[i].1 += e.unit_cost,
-                    None => stock = (stock.0 + 1, stock.1 + e.unit_cost),
-                }
+        for e in range.iter().filter(|e| e.qty > 0) {
+            let (mut qty, mut value) = (e.qty, e.value);
+            while qty > 0 && !waiting.is_empty() {
+                // All units that one issue still waits for, as far as they go.
+                let issue = waiting[0];
+                let n = waiting.iter().take(qty as usize).filter(|&&i| i == issue).count();
+                waiting.drain(..n);
+                let part = banker_div(value as i128 * n as i128, qty);
+                costings[issue].1 += part;
+                (qty, value) = (qty - n as i64, value - part);
             }
+            stock = (stock.0 + qty, stock.1 + value);
         }
-        let value: i64 = range.iter().map(|e| e.value).sum();
+        let value: i64 = range.iter().filter(|e| e.qty == 0).map(|e| e.value).sum();
         if value != 0 {
             if range[0].range.is_some() && stock.0 > 0 && stock.1 + value >= 0 {
                 stock.1 += value;
             } else {
-                let first = range.iter().find(|e| e.value != 0).unwrap().id;
+                let first = range.iter().find(|e| e.qty == 0).unwrap().id;
                 let (id, open) = unapplied.unwrap_or((first, 0));
                 unapplied = Some((id, open + value));
             }
@@ -723,10 +731,134 @@ pub fn reference_average(entries: &[AverageEntry]) -> ReferenceAverage {
     ReferenceAverage { costings, stock, short, unapplied }
 }
 
-/// The physical stream of an average cost pool. The ranges come from the
-/// configuration tables, in days since 1970, and not from the SQL function that
-/// the engine uses.
+/// The value of each transfer receipt, from the values of the shipments in
+/// `costings`. The receipts of one shipment share its value in id order, each up
+/// to the rounded value of all units so far.
+fn transfer_shares(
+    receipts: &mut [&mut AverageEntry],
+    shipped: &HashMap<i64, i64>,
+    costings: &HashMap<i64, i64>,
+) {
+    receipts.sort_by_key(|r| r.id);
+    let mut before: HashMap<i64, (i64, i64)> = HashMap::new(); // shipment → (units, value)
+    for r in receipts {
+        let s = r.shipment.unwrap();
+        let (units, value) = before.get(&s).copied().unwrap_or((0, 0));
+        let total = costings.get(&s).copied().unwrap_or(0);
+        let upto = banker_div(total as i128 * (units + r.qty) as i128, shipped[&s]);
+        r.value = upto - value;
+        before.insert(s, (units + r.qty, upto));
+    }
+}
+
+/// The streams of all pools of an item, with the final value of each transfer
+/// receipt. It costs every pool again and again, until the values that the
+/// transfers carry come to rest. Without a circle that needs one round per
+/// transfer at most. The costs of a pool that depends on a circle mean nothing.
+pub async fn item_entries(pool: &PgPool, sku_id: i64) -> BTreeMap<i64, Vec<AverageEntry>> {
+    let pools: Vec<(i64, String)> =
+        sqlx::query_as("SELECT id, method::text FROM pool WHERE sku_id = $1 ORDER BY id")
+            .bind(sku_id)
+            .fetch_all(pool)
+            .await
+            .unwrap();
+    let mut streams = BTreeMap::new();
+    for (id, _) in &pools {
+        streams.insert(*id, pool_entries(pool, *id).await);
+    }
+    let all = || streams.values().flatten();
+    let shipped: HashMap<i64, i64> = all().filter(|e| e.qty < 0).map(|e| (e.id, -e.qty)).collect();
+    let transfers = all().filter(|e| e.shipment.is_some()).count();
+    for _ in 0..=transfers {
+        let mut costings: HashMap<i64, i64> = HashMap::new();
+        for (id, method) in &pools {
+            costings.extend(match method.as_str() {
+                "wac" => reference_average(&streams[id]).costings,
+                _ => {
+                    let events: Vec<(i64, i64, i64)> = strict_events(&streams[id]);
+                    reference_walk(method == "lifo", &events)
+                        .costings
+                        .into_iter()
+                        .map(|(id, cost)| (id, cost * shipped[&id]))
+                        .collect()
+                }
+            });
+        }
+        let mut receipts: Vec<&mut AverageEntry> =
+            streams.values_mut().flatten().filter(|e| e.shipment.is_some()).collect();
+        transfer_shares(&mut receipts, &shipped, &costings);
+    }
+    streams
+}
+
+/// The entries of a FIFO or LIFO pool for [`reference_walk`].
+pub fn strict_events(entries: &[AverageEntry]) -> Vec<(i64, i64, i64)> {
+    entries
+        .iter()
+        .map(|e| (e.id, e.qty, if e.qty > 0 { e.value / e.qty } else { e.unit_cost }))
+        .collect()
+}
+
+/// The physical stream of an average cost pool.
 pub async fn average_entries(pool: &PgPool, pool_id: i64) -> Vec<AverageEntry> {
+    let sku_id = sqlx::query_scalar("SELECT sku_id FROM pool WHERE id = $1")
+        .bind(pool_id)
+        .fetch_one(pool)
+        .await
+        .unwrap();
+    item_entries(pool, sku_id).await.remove(&pool_id).unwrap()
+}
+
+/// The pools of an item whose cost depends on a circle of transfers. A plain
+/// search: follow every receipt to its shipment, and from there to every receipt
+/// that the shipment's cost can depend on.
+pub fn circle_pools(streams: &BTreeMap<i64, Vec<AverageEntry>>) -> Vec<i64> {
+    fn walk(
+        streams: &BTreeMap<i64, Vec<AverageEntry>>,
+        e: &AverageEntry,
+        path: &mut Vec<i64>,
+        free: &mut HashSet<i64>,
+    ) -> bool {
+        let Some(shipment) = e.shipment else { return false };
+        if free.contains(&e.id) {
+            return false;
+        }
+        if path.contains(&e.id) {
+            return true;
+        }
+        let stream = streams.values().find(|s| s.iter().any(|x| x.id == shipment)).unwrap();
+        let at = stream.iter().position(|x| x.id == shipment).unwrap();
+        let demand: i64 = stream
+            .iter()
+            .enumerate()
+            .filter(|(i, x)| x.qty < 0 && *i <= at)
+            .map(|(_, x)| -x.qty)
+            .sum();
+        let mut supply = 0;
+        path.push(e.id);
+        for (i, x) in stream.iter().enumerate().filter(|(_, x)| x.qty > 0) {
+            let same_range = x.range.is_some() && x.range == stream[at].range;
+            if (i < at || same_range || supply < demand) && walk(streams, x, path, free) {
+                return true;
+            }
+            supply += x.qty;
+        }
+        path.pop();
+        free.insert(e.id);
+        false
+    }
+    let mut free = HashSet::new();
+    streams
+        .iter()
+        .filter(|(_, s)| s.iter().any(|e| walk(streams, e, &mut Vec::new(), &mut free)))
+        .map(|(id, _)| *id)
+        .collect()
+}
+
+/// The stream of one pool, with the recorded cost of each receipt. The ranges
+/// come from the configuration tables, in days since 1970, and not from the SQL
+/// function that the engine uses.
+async fn pool_entries(pool: &PgPool, pool_id: i64) -> Vec<AverageEntry> {
     let rules: Vec<(Option<i64>, String, Option<i32>)> = sqlx::query_as(
         "SELECT CASE WHEN isfinite(r.effective_from) \
                      THEN extract(epoch FROM r.effective_from::timestamp)::bigint / 86400 END, \
@@ -763,9 +895,10 @@ pub async fn average_entries(pool: &PgPool, pool_id: i64) -> Vec<AverageEntry> {
             other => panic!("unknown range {other}"),
         }
     };
-    let rows: Vec<(i64, i64, i64, i64, i64)> = sqlx::query_as(
-        "SELECT id, qty, unit_cost, COALESCE(value_amount, 0), \
-                floor(extract(epoch FROM posted_at) / 86400)::bigint \
+    let rows: Vec<(i64, i64, i64, i64, i64, Option<i64>)> = sqlx::query_as(
+        "SELECT id, qty, unit_cost, \
+                CASE WHEN qty > 0 THEN qty * unit_cost ELSE COALESCE(value_amount, 0) END, \
+                floor(extract(epoch FROM posted_at) / 86400)::bigint, shipment_line_id \
            FROM trx_line WHERE pool_id = $1 AND line_type <> 'cost_adjustment_line' \
           ORDER BY posted_at, id",
     )
@@ -774,11 +907,12 @@ pub async fn average_entries(pool: &PgPool, pool_id: i64) -> Vec<AverageEntry> {
     .await
     .unwrap();
     rows.into_iter()
-        .map(|(id, qty, unit_cost, value, day)| AverageEntry {
+        .map(|(id, qty, unit_cost, value, day, shipment)| AverageEntry {
             id,
             qty,
             unit_cost,
             value,
+            shipment,
             range: range_of(day),
         })
         .collect()
@@ -830,6 +964,85 @@ pub async fn adjust_at(
         .await
 }
 
+/// Submit one line; returns the trx_line id.
+pub async fn submit_line(
+    pool: &PgPool,
+    trx_type: &str,
+    source_id: i64,
+    posted_at: &str,
+    line: Value,
+) -> Result<i64, sqlx::Error> {
+    let trx: i64 = sqlx::query_scalar("SELECT ledger_submit_trx($1, $2, $3, $4::jsonb)")
+        .bind(trx_type)
+        .bind(source_id)
+        .bind(posted_at)
+        .bind(json!([line]))
+        .fetch_one(pool)
+        .await?;
+    sqlx::query_scalar("SELECT id FROM trx_line WHERE trx_id = $1").bind(trx).fetch_one(pool).await
+}
+
+/// Ship `qty` units out of a pool; returns the shipment line.
+pub async fn ship_at(
+    pool: &PgPool,
+    pool_id: i64,
+    source_id: i64,
+    posted_at: &str,
+    qty: i64,
+) -> Result<i64, sqlx::Error> {
+    let line = line(pool_id, "transfer_shipment_line", -qty, 0);
+    submit_line(pool, "transfer_shipment", source_id, posted_at, line).await
+}
+
+/// The payload of a transfer receipt.
+pub fn arrival_line(pool_id: i64, shipment: i64, qty: i64) -> Value {
+    json!({"pool_id": pool_id, "line_type": "transfer_receipt_line", "source_id": 1,
+           "qty": qty, "unit_cost": 0, "shipment_line_id": shipment})
+}
+
+/// Receive `qty` units of a shipment into a pool; returns the receipt line.
+pub async fn arrive_at(
+    pool: &PgPool,
+    pool_id: i64,
+    source_id: i64,
+    posted_at: &str,
+    shipment: i64,
+    qty: i64,
+) -> Result<i64, sqlx::Error> {
+    let line = arrival_line(pool_id, shipment, qty);
+    submit_line(pool, "transfer_receipt", source_id, posted_at, line).await
+}
+
+/// The journal rows of each transfer receipt of a pool, with the corrections, add
+/// up to the value that `entries` gives it. FIFO and LIFO post only corrections.
+pub async fn assert_transfer_receipts(
+    pool: &PgPool,
+    pool_id: i64,
+    entries: &[AverageEntry],
+    tag: &str,
+) {
+    let mut booked: Vec<(i64, i64)> = sqlx::query_as(
+        "SELECT r.id, COALESCE(j.value, 0)::bigint \
+                      + CASE WHEN p.method = 'wac' THEN 0 ELSE r.qty * r.unit_cost END \
+           FROM trx_line r JOIN pool p ON p.id = r.pool_id \
+           LEFT JOIN LATERAL ( \
+               SELECT sum(CASE WHEN g.debit_account = $2 THEN g.amount ELSE -g.amount END) AS value \
+                 FROM trx_line l JOIN posting_line g ON g.trx_line_id = l.id \
+                WHERE l.id = r.id OR l.source_trx_line_id = r.id) j ON true \
+          WHERE r.pool_id = $1 AND r.shipment_line_id IS NOT NULL",
+    )
+    .bind(pool_id)
+    .bind(INV_ACCT)
+    .fetch_all(pool)
+    .await
+    .unwrap();
+    let mut expected: Vec<(i64, i64)> =
+        entries.iter().filter(|e| e.shipment.is_some()).map(|e| (e.id, e.value)).collect();
+    booked.sort_unstable();
+    expected.sort_unstable();
+    assert_eq!(booked, expected, "{tag}: transfer receipts, pool {pool_id}");
+}
+
 /// Every settled-state rule of an average cost pool that the engine brought to
 /// the head of its stream.
 pub async fn assert_average_settled(pool: &PgPool, pool_id: i64, tag: &str) {
@@ -858,6 +1071,7 @@ pub async fn assert_average_settled(pool: &PgPool, pool_id: i64, tag: &str) {
     let expected: Vec<(i64, Option<i64>, i64)> =
         reference.costings.iter().map(|&(id, v)| (id, Some(v), v)).collect();
     assert_eq!(recorded, expected, "{tag}: issue values and journal, pool {pool_id}");
+    assert_transfer_receipts(pool, pool_id, &entries, tag).await;
 
     let (settled, short): ((i64, i64), (i64, i64)) = {
         let r: (i64, i64, i64, i64) = sqlx::query_as(

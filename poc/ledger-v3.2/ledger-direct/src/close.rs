@@ -114,8 +114,8 @@ use serde_json::{json, Value};
 
 use crate::ledger_error_map;
 use crate::recalc::{
-    claim_pool, drain_pool_to_head, escalated_pools, recalculated, resolve_accounts, DrainOutcome,
-    DrainStats,
+    circle_json, claim_pool, drain_pool_to_head, escalated_pools, lock_all_items, lock_item,
+    recalculated, resolve_accounts, DrainOutcome, DrainStats,
 };
 use crate::submit::{bail, require_read_committed};
 
@@ -133,7 +133,8 @@ const FENCE_SENTINEL: i32 = 0;
 
 /// The fence blocks new activity into the period, so each re-check round can
 /// only surface pools that committed before the fence — the loop converges in
-/// practice in one round; this is the fail-loud backstop.
+/// practice in one round. Each open transfer receipt can add a round. This is the
+/// fail-loud backstop.
 const MAX_RECHECK_ROUNDS: usize = 64;
 
 struct Period {
@@ -149,11 +150,13 @@ struct GatePool {
     unsettled_events: i64,
     unsettled_gross: i64,
     floor_pending: bool,
+    /// The last pass stopped at a circle of transfers.
+    circle: bool,
 }
 
 impl GatePool {
     fn lagging(&self) -> bool {
-        self.unsettled_events > 0 || self.floor_pending
+        self.unsettled_events > 0 || self.floor_pending || self.circle
     }
 }
 
@@ -261,6 +264,7 @@ fn ledger_close_period(period_id: i64, actor: &str, force: bool) -> pgrx::JsonB 
                 "feed": {"current": feed_state.is_none(), "reason": feed_state},
                 "halted": halted,
                 "negative": negative.iter().map(negative_json).collect::<Vec<_>>(),
+                "circles": stopped_pools(),
             },
         }));
     }
@@ -269,9 +273,12 @@ fn ledger_close_period(period_id: i64, actor: &str, force: bool) -> pgrx::JsonB 
     // any straggler pools until a fresh-snapshot gate is clean.
     let mut adjustment_trx: Option<i64> = None;
     let mut swept: Vec<SweepResult> = Vec::new();
-    for g in &gate {
-        swept.push(sweep_pool(g.pool_id, &period.end, &mut adjustment_trx));
-    }
+    // Pools that transfer to each other need more than one round, because a new
+    // shipment cost queues the receiving pool again. Most of that work runs here,
+    // before the fence stops all other submissions.
+    lock_all_items();
+    let max_rounds = MAX_RECHECK_ROUNDS + open_transfer_receipts(&period.end);
+    sweep_until_clean(period_id, &period.end, max_rounds, &mut swept, &mut adjustment_trx);
 
     // The stamp fence, in two parts. The SENTINEL (32022, 0) is taken FIRST:
     // 0022's admission guard takes its shared side on every physical insert,
@@ -282,34 +289,8 @@ fn ledger_close_period(period_id: i64, actor: &str, force: bool) -> pgrx::JsonB 
     // holding shared on this period.
     advisory_lock(FENCE_CLASS, FENCE_SENTINEL);
     advisory_lock(FENCE_CLASS, key);
-    let mut recheck_rounds = 0usize;
-    loop {
-        let stragglers: Vec<i64> = gate_pools(&period.end)
-            .iter()
-            .filter(|g| g.lagging() || !swept.iter().any(|s| s.pool_id == g.pool_id))
-            .map(|g| g.pool_id)
-            .collect();
-        if stragglers.is_empty() {
-            break;
-        }
-        recheck_rounds += 1;
-        if recheck_rounds > MAX_RECHECK_ROUNDS {
-            bail(
-                PgSqlErrorCode::ERRCODE_INTERNAL_ERROR,
-                format!(
-                    "ledger_close_period: period {period_id} gate did not quiesce \
-                     after {MAX_RECHECK_ROUNDS} re-check rounds"
-                ),
-            );
-        }
-        for pool_id in stragglers {
-            let result = sweep_pool(pool_id, &period.end, &mut adjustment_trx);
-            match swept.iter_mut().find(|s| s.pool_id == pool_id) {
-                Some(prior) => merge_sweep(prior, result),
-                None => swept.push(result),
-            }
-        }
-    }
+    let recheck_rounds =
+        sweep_until_clean(period_id, &period.end, max_rounds, &mut swept, &mut adjustment_trx);
 
     // Still under the fence: no in-period physical event may have appeared
     // since the gate. The fence has waited out in-flight inserts and blocks
@@ -391,11 +372,105 @@ fn ledger_close_period(period_id: i64, actor: &str, force: bool) -> pgrx::JsonB 
     }))
 }
 
+/// Sweep every gate-scoped pool that is not swept yet, or that is dirty again,
+/// until a fresh gate is clean. Ascending pool order, as the feed. Returns the
+/// number of rounds.
+///
+/// Each round fixes at least the next shipment in date order, because transfers
+/// cannot form a circle here. So the rounds end.
+fn sweep_until_clean(
+    period_id: i64,
+    period_end: &str,
+    max_rounds: usize,
+    swept: &mut Vec<SweepResult>,
+    adjustment_trx: &mut Option<i64>,
+) -> usize {
+    let mut rounds = 0;
+    loop {
+        let dirty: Vec<i64> = gate_pools(period_end)
+            .iter()
+            .filter(|g| g.lagging() || !swept.iter().any(|s| s.pool_id == g.pool_id))
+            .map(|g| g.pool_id)
+            .collect();
+        if dirty.is_empty() {
+            return rounds;
+        }
+        rounds += 1;
+        if rounds > max_rounds {
+            bail(
+                PgSqlErrorCode::ERRCODE_INTERNAL_ERROR,
+                format!(
+                    "ledger_close_period: period {period_id} gate did not quiesce \
+                     after {max_rounds} rounds"
+                ),
+            );
+        }
+        for pool_id in dirty {
+            let result = sweep_pool(pool_id, period_end, adjustment_trx);
+            match swept.iter_mut().find(|s| s.pool_id == pool_id) {
+                Some(prior) => merge_sweep(prior, result),
+                None => swept.push(result),
+            }
+        }
+    }
+}
+
+/// Transfer receipts up to the period end that are not in a closed period.
+fn open_transfer_receipts(period_end: &str) -> usize {
+    Spi::connect_mut(|client| -> Result<i64, pgrx::spi::Error> {
+        let mut t = client.update(
+            "SELECT count(*) FROM trx_line \
+              WHERE shipment_line_id IS NOT NULL \
+                AND posted_at < (($1::date + 1)::timestamp AT TIME ZONE 'UTC') \
+                AND posted_at >= COALESCE((SELECT max(end_date) + 1 FROM accounting_period \
+                                            WHERE state = 'closed')::timestamp \
+                                          AT TIME ZONE 'UTC', '-infinity')",
+            None,
+            &[period_end.to_string().into()],
+        )?;
+        Ok(t.next().and_then(|row| row.get::<i64>(1).ok().flatten()).unwrap_or(0))
+    })
+    .unwrap_or_else(|e| {
+        bail(
+            PgSqlErrorCode::ERRCODE_INTERNAL_ERROR,
+            format!("ledger_close_period: transfer count failed: {e}"),
+        )
+    }) as usize
+}
+
+/// The pools that stopped at a circle of transfers, for the report of a gate that
+/// did not pass.
+fn stopped_pools() -> Vec<Value> {
+    Spi::connect_mut(|client| -> Result<Vec<Value>, pgrx::spi::Error> {
+        let t = client.update(
+            "SELECT pool_id, circle_trx_line_id FROM transfer_circles ORDER BY pool_id",
+            None,
+            &[],
+        )?;
+        let mut out = Vec::new();
+        for row in t {
+            out.push(json!({
+                "pool_id": row.get::<i64>(1)?,
+                "transfer_receipt_line": row.get::<i64>(2)?,
+                "reason": "the cost of this pool depends on transfers that form a circle",
+            }));
+        }
+        Ok(out)
+    })
+    .unwrap_or_else(|e| {
+        bail(
+            PgSqlErrorCode::ERRCODE_INTERNAL_ERROR,
+            format!("ledger_close_period: transfer circle read failed: {e}"),
+        )
+    })
+}
+
 /// Force-drain one pool to its stream head synchronously (recalc-e §7, the
 /// SAP on-demand shape). Pure drain — the residue sweep is close-time only.
 #[pg_extern]
 fn ledger_settle_pool(pool_id: i64) -> pgrx::JsonB {
     require_read_committed("ledger_settle_pool");
+    lock_item(pool_id);
     match drain_pool_to_head(pool_id) {
         DrainOutcome::NonStrict { method } => pgrx::JsonB(json!({
             "pool_id": pool_id,
@@ -415,6 +490,12 @@ fn ledger_settle_pool(pool_id: i64) -> pgrx::JsonB {
                     "reason": "recalc halted: re-fold contradicts frozen history",
                     "remedy": "reopen the closed period (acct-1vur.9); see recalc_escalations",
                 },
+                "passes": s.passes,
+            })),
+            None if s.circle.is_some() => pgrx::JsonB(json!({
+                "pool_id": pool_id,
+                "settled": false,
+                "circle": s.circle.as_ref().map(circle_json),
                 "passes": s.passes,
             })),
             None => pgrx::JsonB(json!({
@@ -698,7 +779,8 @@ fn gate_pools(end_date: &str) -> Vec<GatePool> {
         let mut t = client.update(
             "SELECT p.id, lag.cnt, lag.gross, \
                     (ps.recost_floor_posted_at IS NOT NULL \
-                     AND ps.recost_floor_posted_at < (($1::date + 1)::timestamp AT TIME ZONE 'UTC')) \
+                     AND ps.recost_floor_posted_at < (($1::date + 1)::timestamp AT TIME ZONE 'UTC')), \
+                    ps.circle_trx_line_id IS NOT NULL \
                FROM pool p \
                LEFT JOIN pool_settlement ps ON ps.pool_id = p.id \
                LEFT JOIN LATERAL ( \
@@ -728,6 +810,7 @@ fn gate_pools(end_date: &str) -> Vec<GatePool> {
                 unsettled_events: row.get::<i64>(2)?.unwrap_or(0),
                 unsettled_gross: row.get::<i64>(3)?.unwrap_or(0),
                 floor_pending: row.get::<bool>(4)?.unwrap_or(false),
+                circle: row.get::<bool>(5)?.unwrap_or(false),
             });
         }
         Ok(out)
@@ -828,6 +911,18 @@ fn sweep_pool(
                 },
                 e.diverging_depletions,
                 e.depletion_trx_line_id,
+            ),
+        );
+    }
+    if let Some(c) = &drain.circle {
+        bail(
+            PgSqlErrorCode::ERRCODE_OBJECT_NOT_IN_PREREQUISITE_STATE,
+            format!(
+                "TransferCircle: the cost of pool {pool_id} depends on transfers that form a \
+                 circle between the pools {:?} (transfer receipt lines {:?}). Give the item a \
+                 shorter range or the moving average for the open accounting period, or enter the \
+                 receipt that is missing from a short pool, and then close again",
+                c.pool_ids, c.receipt_line_ids
             ),
         );
     }

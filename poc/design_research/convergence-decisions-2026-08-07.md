@@ -45,7 +45,8 @@ not throughput — see Q13.
 
 **Amended 2027-01-01 by the owner, for WAC only.** An average cost issue posts an estimate, and the
 recalculation engine makes it final. The rules are in `average-cost-design-proposal-2027-01-01.md`. The
-moving weighted average (`acct-1vur.16`) and the period weighted average (`acct-zrju.16`) are built.
+moving weighted average (`acct-1vur.16`), the period weighted average (`acct-zrju.16`) and the correction
+of transfers (`acct-zrju.15`) are built.
 
 ## Q3b — Quantity gate: flag-not-gate
 

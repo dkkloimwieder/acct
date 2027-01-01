@@ -51,26 +51,27 @@ thread_local! {
 }
 
 /// $1 pool_id, $2 qty(>0), $3 unit_cost, $4 trx_id, $5 line_type, $6 line
-/// source_id, $7 posted_at, $8 debit, $9 credit.
+/// source_id, $7 posted_at, $8 debit, $9 credit, $10 value, $11 shipment
+/// line (NULL unless a transfer receipt). The value of a transfer receipt is not
+/// always a whole unit cost times the quantity.
 const WAC_RECEIPT: &str = "\
 WITH mv AS ( \
   INSERT INTO pool_state (pool_id, layer_id, qty, unit_cost, value_sum) \
-  VALUES ($1, 0, $2, banker_div($2::numeric * $3::numeric, $2), ($2::numeric * $3::numeric)::bigint) \
+  VALUES ($1, 0, $2, banker_div($10::numeric, $2), $10) \
   ON CONFLICT (pool_id, layer_id) DO UPDATE \
      SET qty       = pool_state.qty + $2, \
-         value_sum = (pool_state.value_sum::numeric + $2::numeric * $3::numeric)::bigint, \
-         unit_cost = banker_div(pool_state.value_sum::numeric + $2::numeric * $3::numeric, \
-                                pool_state.qty + $2) \
+         value_sum = pool_state.value_sum + $10, \
+         unit_cost = banker_div(pool_state.value_sum::numeric + $10::numeric, pool_state.qty + $2) \
   RETURNING 1 AS ok \
 ), \
 ins_tl AS ( \
-  INSERT INTO trx_line (trx_id, pool_id, line_type, source_id, qty, unit_cost, source_trx_line_id, posted_at) \
-  SELECT $4, $1, $5::line_type, $6, $2, $3, NULL::bigint, $7::timestamptz FROM mv \
+  INSERT INTO trx_line (trx_id, pool_id, line_type, source_id, qty, unit_cost, shipment_line_id, posted_at) \
+  SELECT $4, $1, $5::line_type, $6, $2, $3, $11, $7::timestamptz FROM mv \
   RETURNING id \
 ), \
 ins_pl AS ( \
   INSERT INTO posting_line (trx_line_id, event_type, amount, debit_account, credit_account, posted_at) \
-  SELECT ins_tl.id, 'inventory_receipt'::posting_event_type, ($2::numeric * $3::numeric)::bigint, \
+  SELECT ins_tl.id, 'inventory_receipt'::posting_event_type, $10, \
          $8, $9, $7::timestamptz FROM ins_tl \
 ) \
 SELECT id FROM ins_tl";
@@ -136,7 +137,8 @@ ins_pl AS ( \
 SELECT id FROM ins_tl";
 
 /// $1 pool_id, $2 qty(>0), $3 unit_cost, $4 trx_id, $5 line_type, $6 line
-/// source_id, $7 posted_at. No posting_line (alt C); the unit_cost derivation
+/// source_id, $7 posted_at, $8 shipment line (NULL unless a transfer receipt). No
+/// posting_line (alt C); the unit_cost derivation
 /// preserves the prior average when the receipt lands on a still-short pool
 /// (new qty <= 0).
 const FL_RECEIPT: &str = "\
@@ -153,8 +155,8 @@ WITH mv AS ( \
   RETURNING 1 AS ok \
 ), \
 ins_tl AS ( \
-  INSERT INTO trx_line (trx_id, pool_id, line_type, source_id, qty, unit_cost, source_trx_line_id, posted_at) \
-  SELECT $4, $1, $5::line_type, $6, $2, $3, NULL::bigint, $7::timestamptz FROM mv \
+  INSERT INTO trx_line (trx_id, pool_id, line_type, source_id, qty, unit_cost, shipment_line_id, posted_at) \
+  SELECT $4, $1, $5::line_type, $6, $2, $3, $8, $7::timestamptz FROM mv \
   RETURNING id \
 ) \
 SELECT id FROM ins_tl";
@@ -232,6 +234,8 @@ pub(crate) fn wac_receipt(
     pool_id: i64,
     qty: i64,
     unit_cost: i64,
+    value: i64,
+    shipment_line_id: Option<i64>,
     trx_id: i64,
     line_type: &str,
     line_source_id: Option<i64>,
@@ -239,7 +243,7 @@ pub(crate) fn wac_receipt(
     debit: i64,
     credit: i64,
 ) -> Result<Option<i64>, pgrx::spi::Error> {
-    let args: [DatumWithOid<'_>; 9] = [
+    let args: [DatumWithOid<'_>; 11] = [
         pool_id.into(),
         qty.into(),
         unit_cost.into(),
@@ -249,11 +253,13 @@ pub(crate) fn wac_receipt(
         posted_at_rfc3339.to_string().into(),
         debit.into(),
         credit.into(),
+        value.into(),
+        shipment_line_id.into(),
     ];
     run_cte(
         &PLAN_WAC_RECEIPT,
         WAC_RECEIPT,
-        &pgrx::oids_of![Int8, Int8, Int8, Int8, Text, Int8, Text, Int8, Int8],
+        &pgrx::oids_of![Int8, Int8, Int8, Int8, Text, Int8, Text, Int8, Int8, Int8, Int8],
         &args,
     )
 }
@@ -318,12 +324,13 @@ pub(crate) fn fl_receipt(
     pool_id: i64,
     qty: i64,
     unit_cost: i64,
+    shipment_line_id: Option<i64>,
     trx_id: i64,
     line_type: &str,
     line_source_id: Option<i64>,
     posted_at_rfc3339: &str,
 ) -> Result<Option<i64>, pgrx::spi::Error> {
-    let args: [DatumWithOid<'_>; 7] = [
+    let args: [DatumWithOid<'_>; 8] = [
         pool_id.into(),
         qty.into(),
         unit_cost.into(),
@@ -331,11 +338,12 @@ pub(crate) fn fl_receipt(
         line_type.to_string().into(),
         line_source_id.into(),
         posted_at_rfc3339.to_string().into(),
+        shipment_line_id.into(),
     ];
     run_cte(
         &PLAN_FL_RECEIPT,
         FL_RECEIPT,
-        &pgrx::oids_of![Int8, Int8, Int8, Int8, Text, Int8, Text],
+        &pgrx::oids_of![Int8, Int8, Int8, Int8, Text, Int8, Text, Int8],
         &args,
     )
 }

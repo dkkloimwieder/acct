@@ -61,8 +61,8 @@
 use std::collections::HashMap;
 
 use ledger_core::{
-    average_fold, open_shortage, AverageEvent, AverageStock, DepletionCosting, Resume, StrictEvent,
-    StrictLayer, Unapplied,
+    average_fold, banker_div, find_transfer_circle, open_shortage, AverageEvent, AverageStock,
+    DepletionCosting, Resume, StrictEvent, StrictLayer, TransferCircle, TransferEntry, Unapplied,
 };
 use pgrx::prelude::*;
 use serde_json::json;
@@ -76,6 +76,7 @@ use ledger_spi_common::line_type::decode_line_type;
 /// interprets them — ordering and comparison stay in SQL.
 pub(crate) struct Claim {
     pub(crate) pool_id: i64,
+    sku_id: i64,
     pub(crate) method: String,
     generation: i64,
     settled_at: Option<String>,
@@ -144,6 +145,9 @@ pub(crate) struct PassOutcome {
     /// halted the pool instead of writing (acct-1vur.2b). Carries the closed
     /// period id so the report names it.
     pub(crate) escalated: Option<Escalation>,
+    /// Set when this pass stopped and wrote no cost, because the cost of the
+    /// pool depends on a circle of transfers.
+    pub(crate) circle: Option<TransferCircle>,
 }
 
 /// Accumulated stats of a synchronous drain-to-head.
@@ -157,6 +161,8 @@ pub(crate) struct DrainStats {
     /// is indistinguishable from a clean one and callers report success on a
     /// pool that did nothing (acct-1vur.2b).
     pub(crate) escalated: Option<Escalation>,
+    /// As `PassOutcome::circle`.
+    pub(crate) circle: Option<TransferCircle>,
 }
 
 /// Outcome of a targeted drain: std and specific pools have nothing to fold
@@ -178,15 +184,21 @@ struct Scanned {
     unit_cost: i64,
     line_type: String,
     posted_at: String,
-    /// The value of a manual average cost adjustment, else 0.
-    value: i64,
+    /// The value of a receipt or of a manual average cost adjustment, else 0.
+    value: i128,
+    /// A transfer receipt. `unit_cost` is what the line records, and `value` is
+    /// its share of the shipment's latest cost.
+    transfer_receipt: bool,
     /// `average_range_start` of an average cost entry.
     range: Option<String>,
 }
 
-/// A depletion whose generation-N rows will be written this pass.
+/// A depletion, or a transfer receipt with a new cost, whose generation-N rows
+/// will be written this pass.
 struct Pending {
     costing: DepletionCosting,
+    /// A transfer receipt: its value enters the pool.
+    inbound: bool,
     line_type: String,
     prior_unit_cost: i64,
     /// False when no authoritative cost exists yet; the prior is then the
@@ -195,6 +207,13 @@ struct Pending {
     prior_value: i128,
     /// Authoritative value − prior value, i128 against overflow.
     delta: i128,
+}
+
+impl Pending {
+    /// The delta as a change of the pool's book value.
+    fn book_delta(&self) -> i128 {
+        if self.inbound { self.delta } else { -self.delta }
+    }
 }
 
 /// One recalc worker tick. Returns a JSONB report:
@@ -237,8 +256,19 @@ fn ledger_recalc_step() -> pgrx::JsonB {
             "reason": "recalc halted: re-fold contradicts frozen history",
             "remedy": "reopen the closed period (acct-1vur.9); see recalc_escalations",
         })),
+        "circle": out.circle.as_ref().map(circle_json),
         "requeued": out.requeued,
     }))
+}
+
+pub(crate) fn circle_json(circle: &TransferCircle) -> serde_json::Value {
+    json!({
+        "pools": circle.pool_ids,
+        "transfer_receipt_lines": circle.receipt_line_ids,
+        "reason": "the cost of this pool depends on transfers that form a circle",
+        "remedy": "give the item a shorter range or the moving average for this accounting \
+                   period, or enter the receipt that is missing from a short pool",
+    })
 }
 
 /// One serial fold + generation write for an already-claimed recalculated pool.
@@ -263,13 +293,32 @@ pub(crate) fn run_claimed_pass(claim: &Claim) -> PassOutcome {
     };
     let scanned = scan_events(claim.pool_id, &scan_from);
 
+    // Only a new transfer receipt or a full replay can find a new circle or the
+    // end of an old one.
+    let search = full_replay || scanned.iter().any(|s| s.transfer_receipt);
+    if search {
+        if let Some(circle) = stop_at_circle(claim) {
+            return PassOutcome {
+                full_replay,
+                events: scanned.len(),
+                settlements: 0,
+                adjustments: 0,
+                generation: claim.generation,
+                floor_pending: claim.floor_at.is_some(),
+                requeued: false,
+                escalated: None,
+                circle: Some(circle),
+            };
+        }
+    }
+
     let (costings, checkpoint) = if claim.method == "wac" {
         let events: Vec<AverageEvent> = scanned
             .iter()
             .map(|s| AverageEvent {
                 trx_line_id: s.id,
                 qty: s.qty,
-                unit_cost: s.unit_cost,
+                unit_cost: if s.qty < 0 { s.unit_cost } else { 0 },
                 value: s.value,
                 range: s.range.as_deref(),
             })
@@ -286,7 +335,11 @@ pub(crate) fn run_claimed_pass(claim: &Claim) -> PassOutcome {
     } else {
         let events: Vec<StrictEvent> = scanned
             .iter()
-            .map(|s| StrictEvent { trx_line_id: s.id, qty: s.qty, unit_cost: s.unit_cost })
+            .map(|s| StrictEvent {
+                trx_line_id: s.id,
+                qty: s.qty,
+                unit_cost: if s.transfer_receipt { s.receipt_unit_cost() } else { s.unit_cost },
+            })
             .collect();
         let opening = if full_replay { Vec::new() } else { hydrate_layers(claim.pool_id) };
         let fold = match claim.method.as_str() {
@@ -301,18 +354,33 @@ pub(crate) fn run_claimed_pass(claim: &Claim) -> PassOutcome {
     // Generation-delta write set: a depletion writes gen-N rows iff it has no
     // authoritative record yet (prior = what the hot path posted or observed)
     // or its authoritative value moved (prior = the gen-N-1 authoritative).
-    let mut priors = load_priors(&costings);
+    // A transfer receipt writes rows only if its value moved.
+    let receipts: Vec<DepletionCosting> = scanned
+        .iter()
+        .filter(|s| s.transfer_receipt)
+        .map(|s| DepletionCosting {
+            depletion_trx_line_id: s.id,
+            qty: s.qty,
+            observed_unit_cost: s.unit_cost,
+            authoritative_unit_cost: s.receipt_unit_cost(),
+            authoritative_value: s.value,
+            uncovered_qty: 0,
+            draws: Vec::new(),
+        })
+        .collect();
+    let mut priors = load_priors(costings.iter().chain(&receipts));
     let line_types: HashMap<i64, &str> =
         scanned.iter().map(|s| (s.id, s.line_type.as_str())).collect();
     let mut pending: Vec<Pending> = Vec::new();
-    for c in costings {
+    let lines = costings.into_iter().map(|c| (c, false));
+    for (c, inbound) in lines.chain(receipts.into_iter().map(|c| (c, true))) {
         let prior = priors.remove(&c.depletion_trx_line_id).unwrap_or(Prior {
             unit_cost: c.observed_unit_cost,
             value: c.observed_unit_cost as i128 * c.qty as i128,
             settled: false,
         });
         let delta = c.authoritative_value - prior.value;
-        if !prior.settled || delta != 0 {
+        if delta != 0 || (!prior.settled && !inbound) {
             let line_type = line_types
                 .get(&c.depletion_trx_line_id)
                 .map(|t| t.to_string())
@@ -329,6 +397,7 @@ pub(crate) fn run_claimed_pass(claim: &Claim) -> PassOutcome {
                 });
             pending.push(Pending {
                 costing: c,
+                inbound,
                 line_type,
                 prior_unit_cost: prior.unit_cost,
                 had_settlement: prior.settled,
@@ -356,6 +425,7 @@ pub(crate) fn run_claimed_pass(claim: &Claim) -> PassOutcome {
             // The queue row is kept, so the pool remains dirty.
             requeued: true,
             escalated: Some(esc),
+            circle: None,
         };
     }
 
@@ -378,10 +448,16 @@ pub(crate) fn run_claimed_pass(claim: &Claim) -> PassOutcome {
         }
         Checkpoint::Average(average) => average,
     };
-    let net_delta: i128 = pending.iter().map(|p| p.delta).sum();
-    if net_delta != 0 {
-        reconcile_aggregate_value(claim.pool_id, net_delta);
+    let book_delta: i128 = pending.iter().map(Pending::book_delta).sum();
+    if book_delta != 0 {
+        reconcile_aggregate_value(claim.pool_id, book_delta);
     }
+    let shipments: Vec<i64> = pending
+        .iter()
+        .filter(|p| p.delta != 0 && p.line_type == "transfer_shipment_line")
+        .map(|p| p.costing.depletion_trx_line_id)
+        .collect();
+    let receivers = lock_receivers(claim.pool_id, &shipments);
 
     // New business-time frontier: the last scanned event, else the claimed one.
     let frontier: Option<(String, i64)> = scanned
@@ -393,6 +469,13 @@ pub(crate) fn run_claimed_pass(claim: &Claim) -> PassOutcome {
         Some((at, id)) => settle(claim, generation, at, *id, shortage, &average),
         None => false, // nothing ever scanned and no frontier: pure no-op
     };
+    // Both insert queue marks, so they run before `decide_queue` deletes one: the
+    // feed can hold a mark that this pass waits for.
+    recost_receivers(&shipments, &receivers);
+    if search {
+        // The entry that started this pass can be the one that ended a circle.
+        retry_stopped_pools(claim.sku_id);
+    }
 
     // Final statements, freshest snapshot: events past the new frontier keep
     // the pool dirty, and an unscanned event INSIDE the replayed range (one
@@ -417,9 +500,246 @@ pub(crate) fn run_claimed_pass(claim: &Claim) -> PassOutcome {
         floor_pending,
         requeued,
         escalated: None,
+        circle: None,
     }
 }
 
+impl Scanned {
+    fn receipt_unit_cost(&self) -> i64 {
+        banker_div(self.value, self.qty)
+    }
+}
+
+/// Look for a circle of transfers that the pool's cost depends on. If there is
+/// one, record it in `pool_settlement` and take the pool out of the queue: the
+/// pass must not publish a cost, and only a new entry or a new range can change
+/// the result. Each of those queues the pool again.
+fn stop_at_circle(claim: &Claim) -> Option<TransferCircle> {
+    let run = |sql: &str, args: &[pgrx::datum::DatumWithOid<'_>]| {
+        Spi::connect_mut(|client| client.update(sql, None, args).map(|_| ())).unwrap_or_else(|e| {
+            bail(
+                PgSqlErrorCode::ERRCODE_INTERNAL_ERROR,
+                format!("ledger_recalc_step: recording a transfer circle failed: {e}"),
+            )
+        })
+    };
+    let circle = find_circle(claim)?;
+    // The settlement row comes before the queue row, as in the feed.
+    run(
+        "INSERT INTO pool_settlement (pool_id, circle_trx_line_id) VALUES ($1, $2) \
+         ON CONFLICT (pool_id) DO UPDATE SET circle_trx_line_id = EXCLUDED.circle_trx_line_id",
+        &[claim.pool_id.into(), circle.receipt_line_ids[0].into()],
+    );
+    // A feed mark that came before this delete was swallowed by our queue row, and
+    // its entry is visible now. A later mark waits for this transaction. So the
+    // second search sees every entry that has no mark of its own.
+    drop_queue_row(claim.pool_id);
+    let circle = find_circle(claim);
+    if circle.is_none() {
+        // The pass goes on, and `settle` clears the record.
+        run("INSERT INTO recalc_queue (pool_id) VALUES ($1)", &[claim.pool_id.into()]);
+    }
+    circle
+}
+
+/// Read the open entries of the item's pools and search them. Closed entries have
+/// a final cost, and a closed pool was not short, so they cannot be in a circle.
+fn find_circle(claim: &Claim) -> Option<TransferCircle> {
+    type Row = (i64, i64, i64, Option<String>, Option<i64>);
+    let (opening, rows) = Spi::connect_mut(
+        |client| -> Result<(HashMap<i64, i64>, Vec<Row>), pgrx::spi::Error> {
+            let open_from = client
+                .update(
+                    "SELECT COALESCE((SELECT max(end_date) + 1 FROM accounting_period \
+                                       WHERE state = 'closed')::timestamp AT TIME ZONE 'UTC', \
+                                     '-infinity')::text",
+                    None,
+                    &[],
+                )?
+                .first()
+                .get::<String>(1)?
+                .expect("COALESCE is NOT NULL");
+            let receives = client
+                .update(
+                    "SELECT EXISTS (SELECT 1 FROM trx_line \
+                                     WHERE pool_id = $1 AND posted_at >= $2::timestamptz \
+                                       AND shipment_line_id IS NOT NULL)",
+                    None,
+                    &[claim.pool_id.into(), open_from.clone().into()],
+                )?
+                .first()
+                .get::<bool>(1)?
+                .unwrap_or(false);
+            if !receives {
+                return Ok(Default::default());
+            }
+            let pools: Vec<i64> = client
+                .update(
+                    "SELECT COALESCE(array_agg(p.id), '{}') FROM pool p \
+                      WHERE p.sku_id = $1 \
+                        AND EXISTS (SELECT 1 FROM trx_line t \
+                                     WHERE t.pool_id = p.id AND t.posted_at >= $2::timestamptz \
+                                       AND t.shipment_line_id IS NOT NULL)",
+                    None,
+                    &[claim.sku_id.into(), open_from.clone().into()],
+                )?
+                .first()
+                .get::<Vec<i64>>(1)?
+                .expect("COALESCE is NOT NULL");
+            let mut opening = HashMap::new();
+            let t = client.update(
+                "SELECT pool_id, sum(qty)::bigint FROM trx_line \
+                  WHERE pool_id = ANY($1) AND posted_at < $2::timestamptz \
+                    AND line_type <> 'cost_adjustment_line' GROUP BY pool_id",
+                None,
+                &[pools.clone().into(), open_from.clone().into()],
+            )?;
+            for row in t {
+                opening.insert(
+                    row.get(1)?.expect("pool_id NOT NULL"),
+                    row.get(2)?.expect("sum over a group is NOT NULL"),
+                );
+            }
+            let t = client.update(
+                "SELECT t.id, t.pool_id, t.qty, \
+                        CASE WHEN r.ranged THEN average_range_start($3, t.posted_at)::text END, \
+                        t.shipment_line_id \
+                   FROM trx_line t \
+                   CROSS JOIN (SELECT $4 = 'wac' AND EXISTS (SELECT 1 FROM average_cost_range \
+                                                              WHERE sku_id = $3) AS ranged) r \
+                  WHERE t.pool_id = ANY($1) AND t.posted_at >= $2::timestamptz AND t.qty <> 0 \
+                    AND t.line_type <> 'cost_adjustment_line' \
+                  ORDER BY t.posted_at, t.id",
+                None,
+                &[
+                    pools.into(),
+                    open_from.into(),
+                    claim.sku_id.into(),
+                    claim.method.clone().into(),
+                ],
+            )?;
+            let mut rows: Vec<Row> = Vec::new();
+            for row in t {
+                rows.push((
+                    row.get(1)?.expect("id NOT NULL"),
+                    row.get(2)?.expect("pool_id NOT NULL"),
+                    row.get(3)?.expect("qty NOT NULL"),
+                    row.get(4)?,
+                    row.get(5)?,
+                ));
+            }
+            Ok((opening, rows))
+        },
+    )
+    .unwrap_or_else(|e| {
+        bail(
+            PgSqlErrorCode::ERRCODE_INTERNAL_ERROR,
+            format!("ledger_recalc_step: reading the transfers of an item failed: {e}"),
+        )
+    });
+    let entries: Vec<TransferEntry> = rows
+        .iter()
+        .map(|(id, pool, qty, range, shipment)| TransferEntry {
+            trx_line_id: *id,
+            pool_id: *pool,
+            qty: *qty,
+            range: range.as_deref(),
+            shipment_line_id: *shipment,
+        })
+        .collect();
+    find_transfer_circle(claim.pool_id, &opening, &entries)
+}
+
+/// Queue the pools of the item that stopped at a circle.
+fn retry_stopped_pools(sku_id: i64) {
+    Spi::connect_mut(|client| -> Result<(), pgrx::spi::Error> {
+        client.update(
+            "INSERT INTO recalc_queue (pool_id) \
+             SELECT ps.pool_id FROM pool_settlement ps JOIN pool p ON p.id = ps.pool_id \
+              WHERE p.sku_id = $1 AND ps.circle_trx_line_id IS NOT NULL \
+              ORDER BY ps.pool_id \
+             ON CONFLICT (pool_id) DO NOTHING",
+            None,
+            &[sku_id.into()],
+        )?;
+        Ok(())
+    })
+    .unwrap_or_else(|e| {
+        bail(
+            PgSqlErrorCode::ERRCODE_INTERNAL_ERROR,
+            format!("ledger_recalc_step: queueing the stopped pools failed: {e}"),
+        )
+    })
+}
+
+/// The pools that received any of these shipments. Locks their settlement rows
+/// together with the pool's own row, in ascending order as the feed does.
+fn lock_receivers(pool_id: i64, shipments: &[i64]) -> Vec<i64> {
+    if shipments.is_empty() {
+        return Vec::new();
+    }
+    Spi::connect_mut(|client| -> Result<Vec<i64>, pgrx::spi::Error> {
+        let receivers = client
+            .update(
+                "SELECT COALESCE(array_agg(DISTINCT pool_id), '{}') FROM trx_line \
+                  WHERE shipment_line_id = ANY($1)",
+                None,
+                &[shipments.to_vec().into()],
+            )?
+            .first()
+            .get::<Vec<i64>>(1)?
+            .expect("COALESCE is NOT NULL");
+        if !receivers.is_empty() {
+            let mut rows = receivers.clone();
+            rows.push(pool_id);
+            client.update("SELECT lock_average_settlements($1)", None, &[rows.into()])?;
+        }
+        Ok(receivers)
+    })
+    .unwrap_or_else(|e| {
+        bail(
+            PgSqlErrorCode::ERRCODE_INTERNAL_ERROR,
+            format!("ledger_recalc_step: locking the receiving pools failed: {e}"),
+        )
+    })
+}
+
+/// The cost of these shipments changed: make the engine cost their receipts
+/// again. The item lock (`lock_item`) keeps every pass of a receiving pool out, so
+/// no pass can miss the new cost. A receipt that commits later has no cost from
+/// the engine yet, and its own feed mark queues its pool.
+fn recost_receivers(shipments: &[i64], receivers: &[i64]) {
+    if receivers.is_empty() {
+        return;
+    }
+    Spi::connect_mut(|client| -> Result<(), pgrx::spi::Error> {
+        client.update(
+            "UPDATE pool_settlement ps \
+                SET recost_floor_posted_at = r.posted_at, recost_floor_id = r.id \
+               FROM (SELECT DISTINCT ON (pool_id) pool_id, posted_at, id FROM trx_line \
+                      WHERE shipment_line_id = ANY($1) \
+                      ORDER BY pool_id, posted_at, id) r \
+              WHERE ps.pool_id = r.pool_id \
+                AND (r.posted_at, r.id) <= (ps.settled_through_posted_at, ps.settled_through_id) \
+                AND (ps.recost_floor_posted_at IS NULL \
+                     OR (r.posted_at, r.id) < (ps.recost_floor_posted_at, ps.recost_floor_id))",
+            None,
+            &[shipments.to_vec().into()],
+        )?;
+        client.update(
+            "INSERT INTO recalc_queue (pool_id) SELECT unnest($1) ON CONFLICT (pool_id) DO NOTHING",
+            None,
+            &[receivers.to_vec().into()],
+        )?;
+        Ok(())
+    })
+    .unwrap_or_else(|e| {
+        bail(
+            PgSqlErrorCode::ERRCODE_INTERNAL_ERROR,
+            format!("ledger_recalc_step: queueing the receiving pools failed: {e}"),
+        )
+    })
+}
 
 /// One pool's re-fold contradicting a frozen period (acct-1vur.2b).
 pub(crate) struct Escalation {
@@ -616,6 +936,8 @@ pub(crate) fn escalated_pools() -> Vec<(i64, Option<i64>)> {
 /// by the drain's queue decision (a free no-op pass). Re-claiming a row this
 /// transaction already locked is free, so drain loops re-read the claim state
 /// each iteration. The settlement state is read AFTER the lock (`read_claim`).
+///
+/// The caller holds `lock_item` or `lock_all_items`.
 pub(crate) fn claim_pool(pool_id: i64) -> Claim {
     // A halted pool cannot be drained: its fold is known to contradict frozen
     // history, so the targeted claim refuses it by name rather than replaying
@@ -697,6 +1019,10 @@ pub(crate) fn drain_pool_to_head(pool_id: i64) -> DrainOutcome {
             stats.escalated = out.escalated;
             return DrainOutcome::Drained(stats);
         }
+        if out.circle.is_some() {
+            stats.circle = out.circle;
+            return DrainOutcome::Drained(stats);
+        }
         if !out.requeued {
             return DrainOutcome::Drained(stats);
         }
@@ -709,8 +1035,51 @@ pub(crate) fn drain_pool_to_head(pool_id: i64) -> DrainOutcome {
     }
 }
 
-/// Claim the oldest-marked dirty pool. The `FOR UPDATE SKIP LOCKED` row lock
-/// is the per-pool ownership for the rest of the pass. The locking statement
+/// Advisory keyspace of the item lock. A pass holds the lock of its item until its
+/// transaction ends, so two locations of one item are never recalculated at the
+/// same time. A pass changes the settlement state of the locations that received
+/// its shipments, and no other pass may read or publish that state meanwhile.
+const ITEM_LOCK_CLASS: i32 = 32023;
+
+/// Advisory key that every pass holds shared and a close holds exclusively. A
+/// close recalculates many items in one transaction. With one key it waits for
+/// the workers only once, before it holds any row, and it needs no lock per item.
+const ALL_ITEMS_LOCK: (i32, i32) = (32024, 0);
+
+/// Wait until no other pass runs for the pool's item, and keep them out.
+pub(crate) fn lock_item(pool_id: i64) {
+    advisory(
+        "SELECT pg_advisory_xact_lock_shared($1, $2), \
+                (SELECT pg_advisory_xact_lock($3, hashint8(sku_id)) FROM pool WHERE id = $4)",
+        &[
+            ALL_ITEMS_LOCK.0.into(),
+            ALL_ITEMS_LOCK.1.into(),
+            ITEM_LOCK_CLASS.into(),
+            pool_id.into(),
+        ],
+    );
+}
+
+/// Wait until no other pass runs, and keep them out.
+pub(crate) fn lock_all_items() {
+    advisory(
+        "SELECT pg_advisory_xact_lock($1, $2)",
+        &[ALL_ITEMS_LOCK.0.into(), ALL_ITEMS_LOCK.1.into()],
+    );
+}
+
+fn advisory(sql: &str, args: &[pgrx::datum::DatumWithOid<'_>]) {
+    Spi::connect_mut(|client| client.update(sql, None, args).map(|_| ())).unwrap_or_else(|e| {
+        bail(PgSqlErrorCode::ERRCODE_INTERNAL_ERROR, format!("recalc item lock failed: {e}"))
+    })
+}
+
+/// Claim the oldest-marked dirty pool whose item is free. The item lock comes
+/// before the queue row, and a worker never waits for an item lock: it takes the
+/// next pool. During a close it claims nothing.
+///
+/// The `FOR UPDATE SKIP LOCKED` row lock is the per-pool ownership for the rest of
+/// the pass. The locking statement
 /// touches ONLY `recalc_queue`: every generation writer commits under this
 /// same queue-row lock, so `read_claim`'s post-lock read is guaranteed
 /// current, whereas a `pool_settlement` join inside the locking statement can
@@ -721,26 +1090,58 @@ pub(crate) fn drain_pool_to_head(pool_id: i64) -> DrainOutcome {
 /// submissions, and the feed updates floors — neither may wait on a fold).
 fn claim_next() -> Option<Claim> {
     Spi::connect_mut(|client| -> Result<Option<Claim>, pgrx::spi::Error> {
-        let pool_id = {
-            let mut t = client.update(
-                // Pools halted by an unresolved escalation are not claimed:
-                // their fold is known to contradict a frozen period, so a pass
-                // could only rediscover that and spin (acct-1vur.2b). The
-                // reopen workflow clears the escalation.
-                "SELECT q.pool_id FROM recalc_queue q \
-                  WHERE NOT EXISTS (SELECT 1 FROM recalc_escalation e \
-                                     WHERE e.pool_id = q.pool_id \
-                                       AND e.resolved_at IS NULL) \
-                  ORDER BY q.enqueued_at, q.pool_id \
-                    FOR UPDATE SKIP LOCKED \
-                  LIMIT 1",
+        let free = client
+            .update(
+                "SELECT pg_try_advisory_xact_lock_shared($1, $2)",
                 None,
-                &[],
+                &[ALL_ITEMS_LOCK.0.into(), ALL_ITEMS_LOCK.1.into()],
+            )?
+            .first()
+            .get::<bool>(1)?
+            .unwrap_or(false);
+        if !free {
+            return Ok(None);
+        }
+        let mut gone: Vec<i64> = Vec::new();
+        let pool_id = loop {
+            // OFFSET 0 keeps the volatile lock call outside the sort, so the scan
+            // stops at the first item that it can lock.
+            //
+            // Pools halted by an unresolved escalation are not claimed: their fold
+            // is known to contradict a frozen period, so a pass could only
+            // rediscover that and spin (acct-1vur.2b). The reopen workflow clears
+            // the escalation.
+            let candidate = {
+                let mut t = client.update(
+                    "SELECT c.pool_id FROM ( \
+                         SELECT q.pool_id, p.sku_id \
+                           FROM recalc_queue q JOIN pool p ON p.id = q.pool_id \
+                          WHERE q.pool_id <> ALL($1) \
+                            AND NOT EXISTS (SELECT 1 FROM recalc_escalation e \
+                                             WHERE e.pool_id = q.pool_id \
+                                               AND e.resolved_at IS NULL) \
+                          ORDER BY q.enqueued_at, q.pool_id OFFSET 0) c \
+                      WHERE pg_try_advisory_xact_lock($2, hashint8(c.sku_id)) \
+                      LIMIT 1",
+                    None,
+                    &[gone.clone().into(), ITEM_LOCK_CLASS.into()],
+                )?;
+                match t.next() {
+                    Some(row) => row.get::<i64>(1)?.expect("recalc_queue.pool_id NOT NULL"),
+                    None => return Ok(None),
+                }
+            };
+            // The previous owner of the item can have deleted the row since the
+            // statement above took its snapshot.
+            let locked = client.update(
+                "SELECT 1 FROM recalc_queue WHERE pool_id = $1 FOR UPDATE SKIP LOCKED",
+                None,
+                &[candidate.into()],
             )?;
-            match t.next() {
-                Some(row) => row.get::<i64>(1)?.expect("recalc_queue.pool_id NOT NULL"),
-                None => return Ok(None),
+            if !locked.is_empty() {
+                break candidate;
             }
+            gone.push(candidate);
         };
         Ok(Some(read_claim(client, pool_id)?))
     })
@@ -763,7 +1164,7 @@ fn read_claim(
                 ps.recost_floor_posted_at::text, ps.recost_floor_id, \
                 COALESCE(ps.short_qty, 0) > 0 OR ps.unapplied_trx_line_id IS NOT NULL, \
                 COALESCE(ps.settled_qty, 0), COALESCE(ps.settled_value, 0), \
-                ps.resume_at::text, ps.resume_qty, ps.resume_value \
+                ps.resume_at::text, ps.resume_qty, ps.resume_value, p.sku_id \
            FROM pool p \
            LEFT JOIN pool_settlement ps ON ps.pool_id = p.id \
           WHERE p.id = $1",
@@ -778,6 +1179,7 @@ fn read_claim(
     });
     Ok(Claim {
         pool_id,
+        sku_id: row.get::<i64>(13)?.expect("pool.sku_id NOT NULL"),
         method: row.get::<String>(1)?.expect("pool.method NOT NULL"),
         generation: row.get::<i64>(2)?.unwrap_or(0),
         settled_at: row.get::<String>(3)?,
@@ -861,9 +1263,11 @@ fn scan_events(pool_id: i64, from: &ScanFrom) -> Vec<Scanned> {
             // The item's range rules matter only to an average cost pool, and
             // most items have none, so the lookup per entry is conditional.
             "SELECT t.id, t.qty, t.unit_cost, t.line_type::text, t.posted_at::text, \
-                    COALESCE(t.value_amount, 0), \
+                    CASE WHEN t.shipment_line_id IS NOT NULL THEN transfer_receipt_value(t.id) \
+                         ELSE COALESCE(t.value_amount, 0) END, \
                     CASE WHEN r.sku_id IS NOT NULL \
-                         THEN average_range_start(r.sku_id, t.posted_at)::text END \
+                         THEN average_range_start(r.sku_id, t.posted_at)::text END, \
+                    t.shipment_line_id IS NOT NULL \
                FROM trx_line t \
                LEFT JOIN (SELECT p.sku_id FROM pool p \
                            WHERE p.id = $1 AND p.method = 'wac' \
@@ -879,13 +1283,22 @@ fn scan_events(pool_id: i64, from: &ScanFrom) -> Vec<Scanned> {
         )?;
         let mut out = Vec::new();
         while let Some(row) = t.next() {
+            let qty = row.get::<i64>(2)?.expect("trx_line.qty NOT NULL");
+            let unit_cost = row.get::<i64>(3)?.expect("trx_line.unit_cost NOT NULL");
+            let transfer_receipt = row.get::<bool>(8)?.expect("IS NOT NULL is NOT NULL");
+            let own_value = row.get::<i64>(6)?.expect("value NOT NULL") as i128;
             out.push(Scanned {
                 id: row.get::<i64>(1)?.expect("trx_line.id NOT NULL"),
-                qty: row.get::<i64>(2)?.expect("trx_line.qty NOT NULL"),
-                unit_cost: row.get::<i64>(3)?.expect("trx_line.unit_cost NOT NULL"),
+                qty,
+                unit_cost,
                 line_type: row.get::<String>(4)?.expect("trx_line.line_type NOT NULL"),
                 posted_at: row.get::<String>(5)?.expect("trx_line.posted_at NOT NULL"),
-                value: row.get::<i64>(6)?.expect("COALESCE is NOT NULL"),
+                value: if qty > 0 && !transfer_receipt {
+                    qty as i128 * unit_cost as i128
+                } else {
+                    own_value
+                },
+                transfer_receipt,
                 range: row.get::<String>(7)?,
             });
         }
@@ -896,14 +1309,14 @@ fn scan_events(pool_id: i64, from: &ScanFrom) -> Vec<Scanned> {
     })
 }
 
-/// What the journal carries per depletion: its max-generation `cost_settlement`
-/// row, else the cost leg that the hot path posted. A depletion with neither is
-/// absent.
-fn load_priors(costings: &[DepletionCosting]) -> HashMap<i64, Prior> {
-    if costings.is_empty() {
+/// What the journal carries per depletion or transfer receipt: its
+/// max-generation `cost_settlement` row, else the cost leg that the hot path
+/// posted. A line with neither is absent.
+fn load_priors<'a>(costings: impl Iterator<Item = &'a DepletionCosting>) -> HashMap<i64, Prior> {
+    let ids: Vec<i64> = costings.map(|c| c.depletion_trx_line_id).collect();
+    if ids.is_empty() {
         return HashMap::new();
     }
-    let ids: Vec<i64> = costings.iter().map(|c| c.depletion_trx_line_id).collect();
     Spi::connect(|client| -> Result<HashMap<i64, Prior>, pgrx::spi::Error> {
         let mut out = HashMap::new();
         for (sql, settled) in [
@@ -911,7 +1324,7 @@ fn load_priors(costings: &[DepletionCosting]) -> HashMap<i64, Prior> {
                 "SELECT p.trx_line_id, t.unit_cost, p.amount \
                    FROM posting_line p JOIN trx_line t ON t.id = p.trx_line_id \
                   WHERE p.trx_line_id = ANY($1::bigint[]) \
-                    AND p.event_type = 'inventory_depletion'",
+                    AND p.event_type IN ('inventory_depletion', 'inventory_receipt')",
                 false,
             ),
             (
@@ -1007,7 +1420,8 @@ fn write_generation(pool_id: i64, generation: i64, pending: &[Pending]) -> usize
                 // direction): a positive delta posts MORE of the depletion
                 // (swap), a negative delta hands value back (as stored).
                 let (rcv_debit, rcv_credit) = pair_for(accounts, &p.line_type);
-                let (debit, credit) = if p.delta > 0 {
+                // A transfer receipt is the other way round.
+                let (debit, credit) = if (p.delta > 0) != p.inbound {
                     (rcv_credit, rcv_debit)
                 } else {
                     (rcv_debit, rcv_credit)
@@ -1030,7 +1444,7 @@ fn write_generation(pool_id: i64, generation: i64, pending: &[Pending]) -> usize
                         &[
                             trx_id.into(),
                             pool_id.into(),
-                            (-p.costing.qty).into(),
+                            (if p.inbound { p.costing.qty } else { -p.costing.qty }).into(),
                             p.costing.authoritative_unit_cost.into(),
                             p.costing.depletion_trx_line_id.into(),
                             amount.into(),
@@ -1221,14 +1635,14 @@ fn materialize_layers(pool_id: i64, layers: &[StrictLayer]) {
 /// read-modify-write on the row's own lock — commutative with concurrent
 /// hot-path appends. Mirrors the FL CTE conventions: numeric mid-expression,
 /// derived average preserved while qty <= 0.
-fn reconcile_aggregate_value(pool_id: i64, net_delta: i128) {
-    let net = value_i64(net_delta, pool_id);
+fn reconcile_aggregate_value(pool_id: i64, book_delta: i128) {
+    let net = value_i64(book_delta, pool_id);
     Spi::connect_mut(|client| -> Result<(), pgrx::spi::Error> {
         client.update(
             "UPDATE pool_state \
-                SET value_sum = (value_sum::numeric - $2::numeric)::bigint, \
+                SET value_sum = (value_sum::numeric + $2::numeric)::bigint, \
                     unit_cost = CASE WHEN qty > 0 \
-                                     THEN banker_div(value_sum::numeric - $2::numeric, qty) \
+                                     THEN banker_div(value_sum::numeric + $2::numeric, qty) \
                                      ELSE unit_cost END \
               WHERE pool_id = $1 AND layer_id = 0",
             None,
@@ -1301,7 +1715,8 @@ fn settle(
                  resume_qty = EXCLUDED.resume_qty, \
                  resume_value = EXCLUDED.resume_value, \
                  unapplied_value = EXCLUDED.unapplied_value, \
-                 unapplied_trx_line_id = EXCLUDED.unapplied_trx_line_id \
+                 unapplied_trx_line_id = EXCLUDED.unapplied_trx_line_id, \
+                 circle_trx_line_id = NULL \
              RETURNING recost_floor_posted_at IS NOT NULL",
             None,
             &[

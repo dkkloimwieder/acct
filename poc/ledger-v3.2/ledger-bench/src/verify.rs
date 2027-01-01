@@ -150,12 +150,13 @@ fn reference_walk(newest_first: bool, events: &[(i64, i64, i64)]) -> ReferenceWa
     }
 }
 
-/// One entry of a wac pool: (trx_line_id, signed qty, unit cost, value of a manual
-/// adjustment, start of the range that shares one average or None).
+/// One entry of a wac pool: (trx_line_id, signed qty, unit cost, total value of a
+/// receipt or a manual adjustment, start of the range that shares one average or
+/// None).
 type AverageEntry = (i64, i64, i64, i64, Option<String>);
 
-/// Independent weighted average (shares only banker_div with the engine), unit by
-/// unit as [`reference_walk`]. Returns the exact value of each issue in stream
+/// Independent weighted average (shares only banker_div with the engine). Each
+/// missing unit is one item in a list. Returns the exact value of each issue in stream
 /// order, and the pool's book value: the stock, plus the adjustments that no
 /// stock can carry, less any open shortage.
 fn reference_average(entries: &[AverageEntry]) -> (Vec<(i64, i64)>, i64) {
@@ -165,15 +166,20 @@ fn reference_average(entries: &[AverageEntry]) -> (Vec<(i64, i64)>, i64) {
     let mut observed: Vec<i64> = Vec::new();
     let mut net = 0;
     for range in entries.chunk_by(|a, b| a.4.is_some() && a.4 == b.4) {
-        for &(_, qty, cost, _, _) in range {
-            for _ in 0..qty.max(0) {
-                match waiting.pop_front() {
-                    Some(i) => costings[i].1 += cost,
-                    None => stock = (stock.0 + 1, stock.1 + cost),
-                }
+        for &(_, qty, _, value, _) in range.iter().filter(|e| e.1 > 0) {
+            let (mut qty, mut value) = (qty, value);
+            while qty > 0 && !waiting.is_empty() {
+                // All units that one issue still waits for, as far as they go.
+                let issue = waiting[0];
+                let n = waiting.iter().take(qty as usize).filter(|&&i| i == issue).count();
+                waiting.drain(..n);
+                let part = banker_div(value as i128 * n as i128, qty);
+                costings[issue].1 += part;
+                (qty, value) = (qty - n as i64, value - part);
             }
+            stock = (stock.0 + qty, stock.1 + value);
         }
-        let adjustment: i64 = range.iter().map(|e| e.3).sum();
+        let adjustment: i64 = range.iter().filter(|e| e.1 == 0).map(|e| e.3).sum();
         if range[0].4.is_some() && stock.0 > 0 && stock.1 + adjustment >= 0 {
             stock.1 += adjustment;
         } else {
@@ -198,6 +204,28 @@ fn reference_average(entries: &[AverageEntry]) -> (Vec<(i64, i64)>, i64) {
         net -= observed[i];
     }
     (costings, net)
+}
+
+/// One transfer receipt: (trx_line_id, shipment line, units received, units
+/// shipped, recorded final value of the shipment).
+type Arrival = (i64, i64, i64, i64, i64);
+
+/// The value of each transfer receipt. The receipts of one shipment share its
+/// value in id order, each up to the rounded value of all units so far. The value
+/// of the shipment is the recorded one: V3 checks that one in the shipping pool.
+fn arrival_values(mut arrivals: Vec<Arrival>) -> HashMap<i64, i64> {
+    arrivals.sort_unstable_by_key(|a| (a.1, a.0));
+    let mut out = HashMap::new();
+    for of_shipment in arrivals.chunk_by(|a, b| a.1 == b.1) {
+        let (mut units, mut before) = (0i64, 0i64);
+        for &(id, _, qty, shipped, value) in of_shipment {
+            units += qty;
+            let upto = banker_div(value as i128 * units as i128, shipped);
+            out.insert(id, upto - before);
+            before = upto;
+        }
+    }
+    out
 }
 
 /// The FL hot path's commit-order fold over recorded costs, including the
@@ -274,7 +302,19 @@ pub async fn run_verify(
         events_r1.entry(pid).or_default().push((id, qty, cost));
     }
 
-    // The same stream of the wac pools, with adjustment values and ranges.
+    let arrivals = arrival_values(
+        sqlx::query_as(
+            "SELECT r.id, s.id, r.qty, -s.qty, \
+                    COALESCE((SELECT cs.authoritative_value FROM cost_settlement cs \
+                               WHERE cs.depletion_trx_line_id = s.id \
+                               ORDER BY cs.recalc_generation DESC LIMIT 1), -s.qty * s.unit_cost) \
+               FROM trx_line r JOIN trx_line s ON s.id = r.shipment_line_id",
+        )
+        .fetch_all(pool)
+        .await?,
+    );
+
+    // The same stream of the wac pools, with values and ranges.
     let mut average_entries: HashMap<i64, Vec<AverageEntry>> = HashMap::new();
     for (pid, id, qty, cost, value, range) in
         sqlx::query_as::<_, (i64, i64, i64, i64, i64, Option<String>)>(
@@ -287,6 +327,11 @@ pub async fn run_verify(
         .fetch_all(pool)
         .await?
     {
+        let value = match arrivals.get(&id) {
+            Some(&value) => value,
+            None if qty > 0 => qty * cost,
+            None => value,
+        };
         average_entries.entry(pid).or_default().push((id, qty, cost, value, range));
     }
 
@@ -446,7 +491,11 @@ pub async fn run_verify(
         }
 
         // V3/V4 + drift — settled-state invariants.
-        let reference = reference_walk(method == "lifo", &events);
+        let final_events: Vec<(i64, i64, i64)> = events
+            .iter()
+            .map(|&(id, qty, cost)| (id, qty, arrivals.get(&id).map_or(cost, |v| v / qty)))
+            .collect();
+        let reference = reference_walk(method == "lifo", &final_events);
         let (ref_costings, ref_layers) = (reference.costings, reference.layers);
         let settled_of: HashMap<i64, i64> = pool_settlements.iter().copied().collect();
         for &(dep_id, ref_auth) in &ref_costings {
@@ -628,7 +677,7 @@ mod tests {
     #[test]
     fn reference_average_takes_the_share_of_value() {
         // 4@1 and 6@2 hold 16. Issue 9 takes 14, and the last unit takes 2.
-        let entry = |(id, qty, cost): (i64, i64, i64)| (id, qty, cost, 0, None);
+        let entry = |(id, qty, cost): (i64, i64, i64)| (id, qty, cost, (qty * cost).max(0), None);
         let events = [(1, 4, 1), (2, 6, 2), (3, -9, 2), (4, -1, 2)].map(entry);
         assert_eq!(reference_average(&events[..3]), (vec![(3, 14)], 2));
         assert_eq!(reference_average(&events), (vec![(3, 14), (4, 2)], 0));
@@ -644,15 +693,26 @@ mod tests {
         };
         // Range a: (10 × 10 + 10 × 20 + 100) / 20 = 20. Range b cannot carry -999.
         let events = [
-            (1, 10, 10, 0, "a"),
+            (1, 10, 10, 100, "a"),
             (2, -5, 0, 0, "a"),
-            (3, 10, 20, 0, "a"),
+            (3, 10, 20, 200, "a"),
             (4, 0, 0, 100, "a"),
             (5, 0, 0, -999, "b"),
             (6, -1, 0, 0, "b"),
         ]
         .map(entry);
         assert_eq!(reference_average(&events), (vec![(2, 100), (6, 20)], 280 - 999));
+    }
+
+    /// 1,000 for 3 units: 333, 667 and 1,000 after each one.
+    #[test]
+    fn arrivals_share_the_value_of_their_shipment() {
+        let shared = arrival_values(vec![(9, 1, 1, 3, 1000), (5, 1, 1, 3, 1000), (7, 1, 1, 3, 1000)]);
+        assert_eq!(shared, HashMap::from([(5, 333), (7, 334), (9, 333)]));
+        // Such a receipt fills 2 of the 3 missing units with 667 of its 1,000.
+        let entry = |(id, qty, cost, value): (i64, i64, i64, i64)| (id, qty, cost, value, None);
+        let events = [(1, -2, 9, 0), (2, 3, 333, 1000)].map(entry);
+        assert_eq!(reference_average(&events), (vec![(1, 667)], 333));
     }
 
     #[test]

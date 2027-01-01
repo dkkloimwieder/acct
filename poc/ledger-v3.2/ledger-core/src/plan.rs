@@ -93,6 +93,8 @@ pub struct TrxLineRequest {
     /// For WAC depletions plan_apply overrides the recorded cost with the
     /// running average; for STD it uses the standard cost.
     pub unit_cost: i64,
+    /// The shipment that a transfer receipt receives. None on other lines.
+    pub shipment_line_id: Option<i64>,
 }
 
 /// One row to INSERT into trx_line.
@@ -111,6 +113,7 @@ pub struct TrxLineOutput {
     pub source_trx_line_id: Option<i64>,
     pub line_type: LineType,
     pub source_id: Option<i64>,
+    pub shipment_line_id: Option<i64>,
 }
 
 /// A mutation to apply to pool_state after the trx_line INSERTs.
