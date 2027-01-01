@@ -39,7 +39,7 @@ const EAST: &str = "America/New_York";
 /// its own on connect.
 async fn session_in(tz: &str) -> PgConnection {
     let mut c = PgConnection::connect(POC_DSN).await.expect("session connect");
-    sqlx::query(&format!("SET TIME ZONE '{tz}'")).execute(&mut c).await.expect("set tz");
+    sqlx::query(sqlx::AssertSqlSafe(format!("SET TIME ZONE '{tz}'"))).execute(&mut c).await.expect("set tz");
     c
 }
 

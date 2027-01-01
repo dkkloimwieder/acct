@@ -31,7 +31,7 @@ async fn hook_stubs_all_return_zero() {
         "wac_retroactive_close_hook",
         "cost_adjust_retroactive_hook",
     ] {
-        let count: i64 = sqlx::query_scalar(&format!("SELECT {hook}($1)"))
+        let count: i64 = sqlx::query_scalar(sqlx::AssertSqlSafe(format!("SELECT {hook}($1)")))
             .bind(pid)
             .fetch_one(&pool)
             .await

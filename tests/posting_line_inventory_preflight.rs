@@ -44,7 +44,7 @@ const ZERO_QTY_AUDIT_SQL: &str = r#"
      WHERE pl.qty = 0
 "#;
 
-async fn audit_count(pool: &PgPool, sql: &str) -> i64 {
+async fn audit_count(pool: &PgPool, sql: &'static str) -> i64 {
     sqlx::query_scalar(sql).fetch_one(pool).await.unwrap()
 }
 

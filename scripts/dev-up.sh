@@ -7,7 +7,9 @@ docker compose up -d --build
 
 echo "Waiting for postgres to be ready..."
 for i in {1..60}; do
-  if docker compose exec -T postgres pg_isready -U acct -d acct >/dev/null 2>&1; then
+  # -h localhost: the temporary server that initializes a new volume listens
+  # only on the Unix socket and must not count as ready.
+  if docker compose exec -T postgres pg_isready -h localhost -U acct -d acct >/dev/null 2>&1; then
     echo "Postgres ready."
     break
   fi

@@ -34,7 +34,7 @@ struct Scaffold {
     var_ppv: i64,    // variance_ppv (value)
 }
 
-async fn id_text(pool: &PgPool, q: &str, bind: &str) -> String {
+async fn id_text(pool: &PgPool, q: &'static str, bind: &str) -> String {
     sqlx::query_scalar(q)
         .bind(bind)
         .fetch_one(pool)

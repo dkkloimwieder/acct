@@ -68,12 +68,12 @@ async fn open_value_account(
     kind: &str,
     currency: &str,
 ) -> i64 {
-    sqlx::query_scalar(&format!(
+    sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
         "INSERT INTO accounts (kind, ledger_kind, currency, normal_side, sku_id, location_id)
          SELECT '{kind}', 'value', $3, 'debit', $1::UUID, l.id
            FROM locations l WHERE l.code = $2
          RETURNING id",
-    ))
+    )))
     .bind(sku_id)
     .bind(loc_code)
     .bind(currency)

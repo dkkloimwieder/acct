@@ -42,7 +42,8 @@ pub async fn connect_pool() -> PgPool {
         .expect("connect to poc_v3_2")
 }
 
-/// TRUNCATE ledger + reference + staging + recalc tables RESTART IDENTITY.
+/// TRUNCATE ledger + reference + staging + recalc tables RESTART IDENTITY, and
+/// reset the backpressure bounds that the ledger-direct tests change.
 /// recalc_queue rides on the pool CASCADE but is listed explicitly.
 pub async fn reset_state(pool: &PgPool) {
     sqlx::query(
@@ -56,6 +57,10 @@ pub async fn reset_state(pool: &PgPool) {
     .execute(pool)
     .await
     .expect("reset_state TRUNCATE");
+    sqlx::query("UPDATE recalc_backpressure_config SET bound_events = DEFAULT, low_water = DEFAULT")
+        .execute(pool)
+        .await
+        .expect("reset backpressure config");
 }
 
 /// Fresh feed cursor: drop the slot if present, recreate it, return the
@@ -274,7 +279,7 @@ pub async fn queue_pools(pool: &PgPool) -> Vec<i64> {
         .expect("read recalc_queue")
 }
 
-pub async fn count(pool: &PgPool, sql: &str) -> i64 {
+pub async fn count(pool: &PgPool, sql: &'static str) -> i64 {
     sqlx::query_scalar::<_, i64>(sql).fetch_one(pool).await.expect("count query")
 }
 

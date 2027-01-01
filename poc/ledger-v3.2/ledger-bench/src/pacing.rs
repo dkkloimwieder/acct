@@ -16,7 +16,7 @@
 use std::time::Instant as StdInstant;
 
 use rand::rngs::StdRng;
-use rand::Rng;
+use rand::RngExt;
 use rand_distr::Exp1;
 use tokio::time::Instant as TokioInstant;
 

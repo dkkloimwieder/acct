@@ -59,7 +59,7 @@ async fn fresh_standard_sku(pool: &PgPool, code: &str) -> String {
     .expect("insert standard SKU")
 }
 
-async fn id_text(pool: &PgPool, q: &str, bind: &str) -> String {
+async fn id_text(pool: &PgPool, q: &'static str, bind: &str) -> String {
     sqlx::query_scalar(q).bind(bind).fetch_one(pool).await.unwrap()
 }
 

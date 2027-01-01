@@ -9,8 +9,8 @@ publish.workspace = true
 # (no pg_module_magic!, no #[pg_extern]) — just shared runtime-Spi helpers.
 
 [features]
-default = ["pg18"]
-pg18 = ["pgrx/pg18"]
+default = ["pg19"]
+pg19 = ["pgrx/pg19"]
 
 [dependencies]
 pgrx        = { workspace = true }

@@ -57,7 +57,7 @@ async fn create_so(pool: &PgPool, customer_id: &str) -> String {
     .unwrap()
 }
 
-async fn id_text(pool: &PgPool, q: &str, bind: &str) -> String {
+async fn id_text(pool: &PgPool, q: &'static str, bind: &str) -> String {
     sqlx::query_scalar(q).bind(bind).fetch_one(pool).await.unwrap()
 }
 

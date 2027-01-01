@@ -3,7 +3,7 @@ services:
     build:
       context: ./db
       dockerfile: Dockerfile
-    image: acct-postgres:18
+    image: acct-postgres:19
     container_name: acct-postgres
     security_opt:
       - seccomp:unconfined
@@ -21,7 +21,7 @@ services:
       - "5111:5432"
     shm_size: 4gb
     volumes:
-      - acct-pgdata:/var/lib/postgresql
+      - acct-pgdata-19:/var/lib/postgresql
       - ./db/init:/docker-entrypoint-initdb.d:ro
       - ./db/postgresql.conf:/etc/postgresql/postgresql.conf:ro
     command:
@@ -35,4 +35,4 @@ services:
       retries: 20
 
 volumes:
-  acct-pgdata:
+  acct-pgdata-19:

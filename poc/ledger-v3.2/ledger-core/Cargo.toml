@@ -10,7 +10,5 @@ description = "Pure-Rust cost-ledger transformation core for ledger-v3.2. plan_a
 name = "ledger_core"
 
 [dependencies]
-serde      = { workspace = true }
 chrono     = { workspace = true }
-uuid       = { workspace = true, features = ["v4"] }
 thiserror  = { workspace = true }

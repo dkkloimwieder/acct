@@ -32,7 +32,7 @@ const GUARDED: &[(&str, &str, &str)] = &[
     ),
 ];
 
-async fn expect_append_only(pool: &PgPool, sql: &str) {
+async fn expect_append_only(pool: &PgPool, sql: &'static str) {
     let err = sqlx::query(sql).execute(pool).await.unwrap_err();
     assert_eq!(sqlstate(&err), "55006", "{sql}");
     assert!(format!("{err}").contains("AppendOnly"), "{sql}: {err}");

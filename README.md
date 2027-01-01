@@ -6,14 +6,14 @@ Postgres-native v0.2 design — see `ledger_design_consolidated_v0.md`.
 
 ## Status
 
-**Phase 0 is functionally complete.** The schema, write path (`post_transfers` with `'standard'` and `'wac'` cost dispatchers), reservations, period close, reconciliation, the conformance harness (T5), and the §14.1 perf baseline (`perf_baseline_v0.md`, 13 shapes) all shipped under epic `acct-93b`. The three remaining open issues (`bd ready`) are P3 and explicitly gated on Phase 1 framing or §14.1 follow-up evidence — claim them only if their gates have cleared.
+The repository holds two planes. The costing plane in `poc/ledger-v3.2/` is the designated architecture and the place of active work. The document layer at the repository root is frozen until its port onto the costing plane is planned (gate `acct-23kd`). See `CLAUDE.md` for the map and `bd ready` for open work.
 
 ## Quick start
 
 Fresh clone to a passing test suite in three commands:
 
 ```bash
-./scripts/dev-up.sh           # build + start Postgres 18 (io_uring) in Docker; verifies extensions
+./scripts/dev-up.sh           # build + start Postgres 19 (io_uring) in Docker; verifies extensions
 ./scripts/run-migrations.sh   # apply all migrations under db/migrations/
 ./scripts/run-tests.sh        # cargo integration tests against an ephemeral acct_test DB
 ```
@@ -22,7 +22,7 @@ If you don't have Docker, `cargo`, or `sqlx-cli`, see [Prerequisites](#prerequis
 
 ## Stack
 
-Rust + `sqlx` + `sqlx-cli` + Postgres 18 (`io_method=io_uring`, `pg_stat_statements`, `pg_cron`). Tests via `cargo test` (tokio + sqlx integration tests). **No pgTAP, no ORMs, no task runners** — shell scripts in `scripts/` are the canonical entry points.
+Rust + `sqlx` + `sqlx-cli` + Postgres 19 (`io_method=io_uring`, `pg_stat_statements`, `pg_cron`). Tests via `cargo test` (tokio + sqlx integration tests). **No pgTAP, no ORMs, no task runners** — shell scripts in `scripts/` are the canonical entry points.
 
 ## Prerequisites
 
@@ -38,7 +38,7 @@ Rust + `sqlx` + `sqlx-cli` + Postgres 18 (`io_method=io_uring`, `pg_stat_stateme
 | `ARCHIVE/` | Predecessor design docs (v0.1 + review). Historical, do not edit. |
 | `db/migrations/` | sqlx-cli reversible SQL migrations (`NNNN_<name>.{up,down}.sql`). |
 | `db/fixtures/small/seed.sql` | Minimal-but-realistic test fixture. |
-| `db/Dockerfile` | Postgres 18 + `pg_cron` image build. |
+| `db/Dockerfile` | Postgres 19 + `pg_cron` image build. |
 | `db/README.md` | Dev DB details — image, GUC overrides, write path, scheduled jobs. |
 | `tests/` | Rust integration tests (`cargo test`). Each `tests/*.rs` is a binary. |
 | `tests/common/mod.rs` | Shared test helpers (connect, fixture reset, error assertions, etc.). |

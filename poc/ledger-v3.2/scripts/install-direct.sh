@@ -17,19 +17,18 @@ SQL_SRC="$CRATE_DIR/sql/ledger_direct--0.0.1.sql"
 
 mkdir -p "$CRATE_DIR/sql"
 
-# The workspace pins pgrx =0.18.1; the matching cargo-pgrx lives in a dedicated
-# root (the globally-installed cargo-pgrx tracks other streams' versions):
-#   cargo install cargo-pgrx --version 0.18.1 --locked --root ~/.cargo-pgrx/0.18.1
-CARGO_PGRX="${CARGO_PGRX:-$HOME/.cargo-pgrx/0.18.1/bin/cargo-pgrx}"
-if [ ! -x "$CARGO_PGRX" ]; then
-    echo "missing $CARGO_PGRX — install with:"
-    echo "  cargo install cargo-pgrx --version 0.18.1 --locked --root ~/.cargo-pgrx/0.18.1"
+# The workspace pins pgrx =0.20.1, and cargo-pgrx must be the same version:
+#   cargo install cargo-pgrx --version 0.20.1 --locked
+CARGO_PGRX="${CARGO_PGRX:-cargo-pgrx}"
+if ! "$CARGO_PGRX" pgrx --version 2>/dev/null | grep -qx "cargo-pgrx 0.20.1"; then
+    echo "cargo-pgrx 0.20.1 not found — install with:"
+    echo "  cargo install cargo-pgrx --version 0.20.1 --locked"
     exit 1
 fi
 
 echo "==> rebuilding release .so + schema bindings"
 (cd "$WORKSPACE_DIR" && cargo build --release -p ledger-direct)
-(cd "$CRATE_DIR" && "$CARGO_PGRX" pgrx schema --release pg18 --out "$SQL_SRC")
+(cd "$CRATE_DIR" && "$CARGO_PGRX" pgrx schema --release pg19 --out "$SQL_SRC")
 
 if [ ! -f "$SO_SRC" ]; then
     echo "missing $SO_SRC — release build did not produce the cdylib"

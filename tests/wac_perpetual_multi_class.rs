@@ -42,12 +42,12 @@ async fn open_qty(pool: &sqlx::PgPool, sku_id: &str) -> i64 {
 }
 
 async fn open_value(pool: &sqlx::PgPool, sku_id: &str, kind: &str) -> i64 {
-    sqlx::query_scalar(&format!(
+    sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
         "INSERT INTO accounts (kind, ledger_kind, currency, normal_side, sku_id, location_id)
          SELECT '{kind}', 'value', 'USD', 'debit', $1::UUID, l.id
            FROM locations l WHERE l.code = 'MAIN'
          RETURNING id",
-    ))
+    )))
     .bind(sku_id)
     .fetch_one(pool)
     .await

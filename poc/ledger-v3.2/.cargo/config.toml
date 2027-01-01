@@ -1,0 +1,4 @@
+# pgrx reads the Postgres headers through this pg_config. An exported
+# PGRX_PG_CONFIG_PATH takes precedence.
+[env]
+PGRX_PG_CONFIG_PATH = "/usr/lib/postgresql/19/bin/pg_config"
