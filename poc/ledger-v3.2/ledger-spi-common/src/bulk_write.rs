@@ -138,7 +138,9 @@ pub fn insert_trx_lines(
     let shipment_line_id: Vec<Option<i64>> =
         outputs.iter().map(|o| o.shipment_line_id).collect();
 
-    let args: [DatumWithOid<'_>; 9] = [
+    let value: Vec<Option<i64>> = outputs.iter().map(|o| o.value).collect();
+
+    let args: [DatumWithOid<'_>; 10] = [
         trx_id.into(),
         pool_id.into(),
         line_type.into(),
@@ -148,19 +150,20 @@ pub fn insert_trx_lines(
         source_trx_line_id.into(),
         posted_at.to_rfc3339().into(),
         shipment_line_id.into(),
+        value.into(),
     ];
 
     let mut ids = run_prepared(
         &PLAN_INSERT_TRX_LINES,
         "INSERT INTO trx_line \
            (trx_id, pool_id, line_type, source_id, qty, unit_cost, source_trx_line_id, posted_at, \
-            shipment_line_id) \
-         SELECT $1, pid, lt::line_type, sid, q, uc, stl, $8::text::timestamptz, sl \
-           FROM UNNEST($2::bigint[], $3::text[], $4::bigint[], $5::bigint[], $6::bigint[], $7::bigint[], $9::bigint[]) \
-                WITH ORDINALITY AS t(pid, lt, sid, q, uc, stl, sl, ord) \
+            shipment_line_id, value_amount) \
+         SELECT $1, pid, lt::line_type, sid, q, uc, stl, $8::text::timestamptz, sl, v \
+           FROM UNNEST($2::bigint[], $3::text[], $4::bigint[], $5::bigint[], $6::bigint[], $7::bigint[], $9::bigint[], $10::bigint[]) \
+                WITH ORDINALITY AS t(pid, lt, sid, q, uc, stl, sl, v, ord) \
           ORDER BY ord \
          RETURNING id",
-        &pgrx::oids_of![Int8, Int8Arr, TextArr, Int8ArrNullable, Int8Arr, Int8Arr, Int8ArrNullable, Text, Int8ArrNullable],
+        &pgrx::oids_of![Int8, Int8Arr, TextArr, Int8ArrNullable, Int8Arr, Int8Arr, Int8ArrNullable, Text, Int8ArrNullable, Int8ArrNullable],
         &args,
         |mut table| {
             let mut out = Vec::with_capacity(outputs.len());

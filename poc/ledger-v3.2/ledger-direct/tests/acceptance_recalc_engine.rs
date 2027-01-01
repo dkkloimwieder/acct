@@ -18,7 +18,7 @@ use serde_json::{json, Value};
 /// FIFO full replay: 10@100 (T09) + 10@300 (T10), deplete 15 (T11).
 /// Draws 10@100 + 5@300 → authoritative banker_div(2500, 15) = 167; the
 /// observed provisional was the running average 200, so the delta is
-/// (167−200)×15 = −495 — value handed BACK to inventory (receipt direction).
+/// 2500 − 15×200 = −500 — value handed BACK to inventory (receipt direction).
 #[tokio::test]
 #[ignore = "needs running poc_v3_2 with ledger_direct installed"]
 async fn fifo_full_replay_costs_links_and_posts() {
@@ -43,7 +43,7 @@ async fn fifo_full_replay_costs_links_and_posts() {
 
     assert_eq!(authoritative_of(&pool, d).await, Some(167));
     let draws = sqlx::query_as::<_, (i64, i64, i64)>(
-        "SELECT layer_trx_line_id, qty, unit_cost FROM cost_layer_consumption \
+        "SELECT layer_trx_line_id, qty, value FROM cost_layer_consumption \
           WHERE depletion_trx_line_id = $1 AND recalc_generation = 1 \
           ORDER BY layer_trx_line_id",
     )
@@ -51,10 +51,10 @@ async fn fifo_full_replay_costs_links_and_posts() {
     .fetch_all(&pool)
     .await
     .unwrap();
-    assert_eq!(draws, vec![(r1, 10, 100), (r2, 5, 300)]);
+    assert_eq!(draws, vec![(r1, 10, 1000), (r2, 5, 1500)]);
 
     // GL: one cost_adjustment posting, negative delta → receipt direction
-    // (debit inventory, credit the adjustment contra), |delta| = 495. The
+    // (debit inventory, credit the adjustment contra), |delta| = 500. The
     // adjustment line points at its depletion and carries the authoritative
     // cost.
     let gl = sqlx::query_as::<_, (String, i64, i64, i64, i64, i64)>(
@@ -66,7 +66,7 @@ async fn fifo_full_replay_costs_links_and_posts() {
     .fetch_all(&pool)
     .await
     .unwrap();
-    assert_eq!(gl, vec![("cost_adjustment".into(), 495, INV_ACCT, ADJ_ACCT, d, 167)]);
+    assert_eq!(gl, vec![("cost_adjustment".into(), 500, INV_ACCT, ADJ_ACCT, d, 167)]);
     assert_eq!(misdated_corrections(&pool).await, 0, "the journal row has the date of the issue");
     assert_eq!(
         count(&pool, "SELECT count(*) FROM trx WHERE trx_type = 'cost_adjustment'").await,
@@ -75,8 +75,7 @@ async fn fifo_full_replay_costs_links_and_posts() {
 
     // Materialization: the surviving layer is receipt 2's remainder, and the
     // aggregate value_sum moved from the provisional net (1000) to the
-    // authoritative net (1495 = Σ receipts − 15×167; the 5 vs open-layer value
-    // 1500 is banker residue the close sweep owns).
+    // authoritative net: 4000 received less 2500 issued, the value of the layer.
     let layers = sqlx::query_as::<_, (i64, i64, i64)>(
         "SELECT layer_id, qty, unit_cost FROM pool_state WHERE pool_id = $1 AND layer_id > 0",
     )
@@ -85,14 +84,14 @@ async fn fifo_full_replay_costs_links_and_posts() {
     .await
     .unwrap();
     assert_eq!(layers, vec![(r2, 5, 300)]);
-    assert_eq!(aggregate(&pool, f.pool_id).await, Some((5, 299, 1495)));
+    assert_eq!(aggregate(&pool, f.pool_id).await, Some((5, 300, 1500)));
 
     assert_eq!(settlement_of(&pool, f.pool_id).await, Some((1, Some(d), false)));
     assert_eq!(count(&pool, "SELECT count(*) FROM recalc_queue").await, 0);
 }
 
 /// LIFO consumes newest first: same events, draws 10@300 + 5@100 →
-/// banker_div(3500, 15) = 233; delta (233−200)×15 = +495 posts in the
+/// banker_div(3500, 15) = 233; delta 3500 − 15×200 = +500 posts in the
 /// depletion direction.
 #[tokio::test]
 #[ignore = "needs running poc_v3_2 with ledger_direct installed"]
@@ -110,14 +109,14 @@ async fn lifo_full_replay_consumes_newest_first() {
 
     assert_eq!(authoritative_of(&pool, d).await, Some(233));
     let draws = sqlx::query_as::<_, (i64, i64, i64)>(
-        "SELECT layer_trx_line_id, qty, unit_cost FROM cost_layer_consumption \
+        "SELECT layer_trx_line_id, qty, value FROM cost_layer_consumption \
           WHERE depletion_trx_line_id = $1 ORDER BY layer_trx_line_id",
     )
     .bind(d)
     .fetch_all(&pool)
     .await
     .unwrap();
-    assert_eq!(draws, vec![(r1, 5, 100), (r2, 10, 300)]);
+    assert_eq!(draws, vec![(r1, 5, 500), (r2, 10, 3000)]);
 
     let gl = sqlx::query_as::<_, (i64, i64, i64)>(
         "SELECT amount, debit_account, credit_account FROM posting_line \
@@ -126,7 +125,7 @@ async fn lifo_full_replay_consumes_newest_first() {
     .fetch_all(&pool)
     .await
     .unwrap();
-    assert_eq!(gl, vec![(495, ADJ_ACCT, INV_ACCT)], "positive delta posts depletion-direction");
+    assert_eq!(gl, vec![(500, ADJ_ACCT, INV_ACCT)], "positive delta posts depletion-direction");
 
     let layers = sqlx::query_as::<_, (i64, i64, i64)>(
         "SELECT layer_id, qty, unit_cost FROM pool_state WHERE pool_id = $1 AND layer_id > 0",
@@ -618,7 +617,7 @@ async fn receipts_fill_a_settled_shortage_before_they_open_a_layer() {
         assert_eq!(layer_value(&pool, f.pool_id).await, 600);
 
         let draws: Vec<(i64, i64, i64)> = sqlx::query_as(
-            "SELECT layer_trx_line_id, qty, unit_cost FROM cost_layer_consumption \
+            "SELECT layer_trx_line_id, qty, value FROM cost_layer_consumption \
               WHERE depletion_trx_line_id = $1 AND recalc_generation = 3 \
               ORDER BY layer_trx_line_id",
         )
@@ -626,7 +625,7 @@ async fn receipts_fill_a_settled_shortage_before_they_open_a_layer() {
         .fetch_all(&pool)
         .await
         .unwrap();
-        assert_eq!(draws, vec![(r1, 4, 100), (r2, 6, 200)], "the receipts that filled it");
+        assert_eq!(draws, vec![(r1, 4, 400), (r2, 6, 1200)], "the receipts that filled it");
 
         // A pool that is no longer short replays incrementally again.
         receipt_at(&pool, f.pool_id, 4, T12, 1, 200).await;
@@ -637,29 +636,19 @@ async fn receipts_fill_a_settled_shortage_before_they_open_a_layer() {
     }
 }
 
-/// Flush-wiped correction: the FL exact-empty flush discards engine
-/// corrections folded into the aggregate before it, and the id-order
-/// (apply-order) fold with per-adjustment reconciles reconciles value_sum
-/// exactly through that wipe — the telescoped-deltas identity cannot.
+/// An issue that empties the pool at an estimated cost leaves the difference to the
+/// corrections in the book value. So no correction gets lost, and the value is exact
+/// at rest.
 ///
-/// Choreography (single fifo pool, deep-negative + backdated shape):
-/// 1. gen-1 settles the T13 deplete-29 against all three T11 receipts —
-///    authoritative 72 vs observed 279 — and folds the +6003 correction into
-///    value_sum (5913 → 11916, derived average 126 → 254);
-/// 2. a backdated T10 deplete-47 lands the aggregate qty at exactly 0: the
-///    residue flush zeroes value_sum, discarding that folded correction (its
-///    own recorded cost is the corrected average 254);
-/// 3. the backdated delivery floors the pool; in the full replay the T11
-///    receipts fill the T10 deplete-47 first (254 → 96, reconcile +7426), the
-///    deplete-29 takes the last 29@327 (72 → 327, reconcile −7395), and the
-///    later depletions stay short at their observed 254.
-/// Quiesced value_sum is 6003 short of `commit-order fold − Σ (auth_final −
-/// observed) × qty` — the wiped correction, unrecoverable from the physical
-/// stream alone (verify.rs V2 skips these pools). The id-order fold over ALL
-/// lines (physical + cost_adjustment_line reconciles) reproduces it exactly.
+/// 1. The first pass corrects the 29 issued at T13 from 279 each to 2091, and the
+///    book value of the 47 on hand is 11913.
+/// 2. A backdated issue of 47 at T10 empties the pool at the average 253. The book
+///    keeps the 22 that the rounded average leaves.
+/// 3. The replay gives the T11 receipts to the T10 issue first, and the later
+///    issues stay short at their observed 253.
 #[tokio::test]
 #[ignore = "needs running poc_v3_2 with ledger_direct installed"]
-async fn flush_wiped_correction_reconciles_in_apply_order() {
+async fn an_emptied_pool_keeps_its_corrections() {
     let pool = connect_pool().await;
     reset_state(&pool).await;
     let consumer = reset_feed(&pool).await;
@@ -676,25 +665,19 @@ async fn flush_wiped_correction_reconciles_in_apply_order() {
 
     // gen-1: the scan reads trx_line directly, so it sees the two receipts
     // whose feed delivery is still pending; deplete-29 draws 4@279 + 25@39 =
-    // 2091 → banker_div(2091, 29) = 72, delta (72 − 279) × 29 = −6003.
+    // 2091, delta 2091 − 29×279 = −6000.
     let r = recalc_step(&pool).await;
     assert_eq!(r["settlements_written"], json!(1));
     assert_eq!(r["adjustments_posted"], json!(1));
     assert_eq!(authoritative_of(&pool, d29).await, Some(72));
     assert_eq!(
         aggregate(&pool, pid).await,
-        Some((47, 254, 11916)),
-        "gen-1 correction folded: 5913 + 6003"
+        Some((47, 253, 11913)),
+        "gen-1 correction folded: 5913 + 6000"
     );
 
-    // Backdated exact-empty depletion: qty 47 → 0 flushes value_sum to 0,
-    // discarding the folded +6003; recorded cost is the derived average 254.
     let d47_t10 = deplete_at(&pool, pid, 1008, T10, 47).await;
-    assert_eq!(
-        aggregate(&pool, pid).await,
-        Some((0, 254, 0)),
-        "exact-empty flush wiped the folded correction"
-    );
+    assert_eq!(aggregate(&pool, pid).await, Some((0, 253, 22)), "11913 − 47×253");
 
     // Rolled-back pass: no observable effect (whole-pass transactionality).
     {
@@ -737,8 +720,8 @@ async fn flush_wiped_correction_reconciles_in_apply_order() {
     // The 29@327 that remain go to d29. Nothing is left for the other two.
     assert_eq!(authoritative_of(&pool, d29).await, Some(327));
     assert_eq!(authoritative_of(&pool, d47_t10).await, Some(96));
-    assert_eq!(authoritative_of(&pool, d47_t13).await, Some(254));
-    assert_eq!(authoritative_of(&pool, d32).await, Some(254));
+    assert_eq!(authoritative_of(&pool, d47_t13).await, Some(253));
+    assert_eq!(authoritative_of(&pool, d32).await, Some(253));
     assert_eq!(
         count(
             &pool,
@@ -750,80 +733,9 @@ async fn flush_wiped_correction_reconciles_in_apply_order() {
     );
 
     let (agg_qty, _, value_sum) = aggregate(&pool, pid).await.expect("aggregate");
-    assert_eq!((agg_qty, value_sum), (-79, -20035));
-
-    // The telescoped identity is short by exactly the wiped correction.
-    let events: Vec<(i64, i64, i64)> = sqlx::query_as(
-        "SELECT id, qty, unit_cost FROM trx_line \
-          WHERE pool_id = $1 AND line_type <> 'cost_adjustment_line' \
-          ORDER BY id",
-    )
-    .bind(pid)
-    .fetch_all(&pool)
-    .await
-    .unwrap();
-    let mut hot_qty: i64 = 0;
-    let mut hot_value: i128 = 0;
-    for &(_, q, c) in &events {
-        hot_qty += q;
-        if q > 0 {
-            hot_value += q as i128 * c as i128;
-        } else if hot_qty == 0 {
-            hot_value = 0;
-        } else {
-            hot_value -= (-q) as i128 * c as i128;
-        }
-    }
-    let mut deltas: i128 = 0;
-    for &(id, q, observed) in &events {
-        if q < 0 {
-            let auth = authoritative_of(&pool, id).await.expect("settled");
-            deltas += (auth - observed) as i128 * (-q) as i128;
-        }
-    }
-    assert_eq!(value_sum as i128 - (hot_value - deltas), -6003, "wiped gen-1 correction");
-
-    // The apply-order fold reconciles exactly: physical lines through the FL
-    // formulas, each cost_adjustment_line through its settlement's
-    // (authoritative − prior) × qty reconcile.
-    let all_lines: Vec<(i64, String, i64, i64)> = sqlx::query_as(
-        "SELECT id, line_type::text, qty, unit_cost FROM trx_line \
-          WHERE pool_id = $1 ORDER BY id",
-    )
-    .bind(pid)
-    .fetch_all(&pool)
-    .await
-    .unwrap();
-    let recons: Vec<(i64, i64, i64, i64)> = sqlx::query_as(
-        "SELECT tl.id, cs.authoritative_unit_cost, cs.prior_unit_cost, -tl.qty \
-           FROM trx_line tl \
-           JOIN posting_line pl ON pl.trx_line_id = tl.id \
-           JOIN cost_settlement cs ON cs.adjustment_posting_line_id = pl.id \
-          WHERE tl.pool_id = $1 AND tl.line_type = 'cost_adjustment_line'",
-    )
-    .bind(pid)
-    .fetch_all(&pool)
-    .await
-    .unwrap();
-    let mut fold_qty: i64 = 0;
-    let mut fold_value: i128 = 0;
-    for &(id, ref lt, q, c) in &all_lines {
-        if lt == "cost_adjustment_line" {
-            let &(_, auth, prior, dep_qty) =
-                recons.iter().find(|(rid, _, _, _)| *rid == id).expect("reconcile for adj line");
-            fold_value -= (auth - prior) as i128 * dep_qty as i128;
-            continue;
-        }
-        fold_qty += q;
-        if q > 0 {
-            fold_value += q as i128 * c as i128;
-        } else if fold_qty == 0 {
-            fold_value = 0;
-        } else {
-            fold_value -= (-q) as i128 * c as i128;
-        }
-    }
-    assert_eq!(value_sum as i128, fold_value, "apply-order fold reconciles the wipe");
+    assert_eq!((agg_qty, value_sum), (-79, -79 * 253));
+    let entries = average_entries(&pool, pid).await;
+    assert_strict_settled(&pool, pid, false, &entries, "at rest").await;
 
     drop_feed_slot(&pool).await;
 }

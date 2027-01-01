@@ -189,7 +189,7 @@ pub async fn run_load(pool: &PgPool, cfg: &LoadCfg) -> LoadOutcome {
                 let source_id = source_seq.fetch_add(1, Ordering::Relaxed);
                 let lines = json!([{
                     "pool_id": op.pool_id, "line_type": op.line_type,
-                    "source_id": source_id, "qty": op.qty, "unit_cost": op.unit_cost,
+                    "source_id": source_id, "qty": op.qty, "value": op.value,
                 }]);
                 let posted_at = op.posted_at.to_rfc3339();
                 tally.submitted += 1;

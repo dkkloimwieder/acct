@@ -13,27 +13,21 @@
 //!   R1  oracle equivalence — per fifo/lifo pool, an INDEPENDENT
 //!       unit-by-unit walk over the pool's physical events in (posted_at, id)
 //!       order (only `banker_div` is shared) matches every depletion's
-//!       max-generation authoritative cost, regardless of how the engine
+//!       max-generation authoritative value, regardless of how the engine
 //!       split the work across incremental/full/re-cost passes
 //!   R2  layer materialization — persisted `pool_state.layer_id > 0` rows
 //!       equal the reference walk's final open layers, the recorded shortage
 //!       equals the walk's, and layer quantity less shortage == on-hand
-//!   R3  value reconciliation — aggregate value_sum == an id-order (apply-
-//!       order) replay of ALL the pool's lines: physical lines via the FL
-//!       hot-path aggregate formulas (including the exact-empty residue
-//!       flush, which discards every correction folded in before it),
-//!       `cost_adjustment_line` rows via their settlement's
-//!       (authoritative − prior) × qty reconcile — exact on every pool,
-//!       including flush-wiped shapes; PLUS the reference anchor: each
-//!       depletion's settlement chain telescopes to (ref_auth − observed) ×
-//!       qty with GL linkage iff a row moved, so a self-consistent engine
-//!       (wrong priors, unfolded corrections) cannot satisfy the fold alone
+//!   R3  value reconciliation — aggregate value_sum == the value of the open
+//!       layers less the open shortage, exactly; each depletion's settlements
+//!       are one chain from its observed value to the reference value, with a
+//!       journal row iff a step moved, and the journal rows add up to the chain
 //!   R4  bookkeeping at rest — settled_through == the pool's physical stream
 //!       head, no recost floor, empty queue
 //!   R5  idempotency — re-marking every pool dirty produces pure no-op
 //!       passes: nothing written, no generation bump, no GL
 //!   R6  derivability — every max-generation settlement reproduces its
-//!       authoritative cost from its consumption rows + uncovered remainder
+//!       authoritative value from its consumption rows + uncovered remainder
 //!       at the depletion's observed cost
 //!   R7  method isolation — std pools never gain settlement state
 //!   R8  generation monotonicity — sampled after every op, quiesce round,
@@ -61,7 +55,6 @@
 mod common;
 
 use common::*;
-use ledger_core::banker_div;
 use proptest::prelude::*;
 use proptest::strategy::ValueTree;
 use proptest::test_runner::TestRunner;
@@ -75,7 +68,7 @@ const AVERAGE_RANGES: [&str; 5] = ["moving", "1", "3", "7", "period"];
 
 #[derive(Clone, Debug)]
 enum Op {
-    Receipt { pool_idx: usize, ts_idx: usize, qty: i64, unit_cost: i64 },
+    Receipt { pool_idx: usize, ts_idx: usize, qty: i64, value: i64 },
     Deplete { pool_idx: usize, ts_idx: usize, qty: i64 },
     /// Manual adjustment of the average cost pool, if it has a range.
     Adjust { ts_idx: usize, value: i64 },
@@ -86,8 +79,8 @@ enum Op {
 
 fn op_strategy(n_pools: usize) -> impl Strategy<Value = Op> {
     prop_oneof![
-        4 => (0..n_pools, 0..TS_GRID.len(), 1i64..=40, 1i64..=400)
-            .prop_map(|(p, t, qty, unit_cost)| Op::Receipt { pool_idx: p, ts_idx: t, qty, unit_cost }),
+        4 => (0..n_pools, 0..TS_GRID.len(), 1i64..=40, 0i64..=9_000)
+            .prop_map(|(p, t, qty, value)| Op::Receipt { pool_idx: p, ts_idx: t, qty, value }),
         3 => (0..n_pools, 0..TS_GRID.len(), 1i64..=50)
             .prop_map(|(p, t, qty)| Op::Deplete { pool_idx: p, ts_idx: t, qty }),
         1 => (0..TS_GRID.len(), -300i64..=300)
@@ -141,14 +134,14 @@ async fn run_case(pool: &PgPool, n_pools: usize, range: &str, ops: &[Op]) {
     for (i, op) in ops.iter().enumerate() {
         let source_id = 1000 + i as i64;
         match *op {
-            Op::Receipt { pool_idx, ts_idx, qty, unit_cost } => {
+            Op::Receipt { pool_idx, ts_idx, qty, value } => {
                 let pid = (pool_idx + 1) as i64;
                 submit_at(
                     pool,
                     "po_receipt",
                     source_id,
                     TS_GRID[ts_idx],
-                    json!([line(pid, "po_receipt_line", qty, unit_cost)]),
+                    json!([value_line(pid, "po_receipt_line", qty, value)]),
                 )
                 .await;
             }
@@ -244,194 +237,9 @@ async fn run_case(pool: &PgPool, n_pools: usize, range: &str, ops: &[Op]) {
             continue;
         }
 
-        let events: Vec<(i64, i64, i64)> = sqlx::query_as(
-            "SELECT id, qty, unit_cost FROM trx_line \
-              WHERE pool_id = $1 AND line_type <> 'cost_adjustment_line' \
-              ORDER BY posted_at, id",
-        )
-        .bind(pid)
-        .fetch_all(pool)
-        .await
-        .unwrap();
-        let reference = reference_walk(method == "lifo", &events);
-        let (ref_costings, ref_layers) = (reference.costings, reference.layers);
-
-        // R1 — every depletion's max-generation authoritative == reference.
-        for &(dep_id, ref_auth) in &ref_costings {
-            let auth = authoritative_of(pool, dep_id).await;
-            assert_eq!(
-                auth,
-                Some(ref_auth),
-                "R1 authoritative mismatch: pool {pid} ({method}) depletion {dep_id}"
-            );
-        }
-
-        // R2 — persisted layers == reference final layers.
-        if !events.is_empty() {
-            let mut layers: Vec<(i64, i64, i64)> = sqlx::query_as(
-                "SELECT layer_id, qty, unit_cost FROM pool_state \
-                  WHERE pool_id = $1 AND layer_id > 0 ORDER BY layer_id",
-            )
-            .bind(pid)
-            .fetch_all(pool)
-            .await
-            .unwrap();
-            let mut expected = ref_layers.clone();
-            layers.sort();
-            expected.sort();
-            assert_eq!(layers, expected, "R2 layer materialization: pool {pid}");
-            assert_eq!(
-                open_shortage(pool, pid).await,
-                (reference.short_qty, reference.short_value),
-                "R2 open shortage: pool {pid}"
-            );
-            assert!(
-                reference.short_qty == 0 || expected.is_empty(),
-                "R2 a short pool has no open layer: pool {pid}"
-            );
-            let on_hand = aggregate(pool, pid).await.expect("aggregate exists").0;
-            assert_eq!(
-                expected.iter().map(|l| l.1).sum::<i64>() - reference.short_qty,
-                on_hand,
-                "R2 layer quantity less shortage is the on-hand quantity: pool {pid}"
-            );
-        }
-
-        // R3 — value_sum == an id-order replay of ALL the pool's lines. Ids
-        // record apply order here: every op in this harness runs to
-        // completion before the next, so trx_line ids interleave hot-path
-        // commits and engine passes exactly as value_sum experienced them
-        // (a guarantee verify.rs V2 lacks under concurrency — it must skip
-        // flush-wiped pools; this fold reconciles them exactly). Physical
-        // lines apply the FL hot-path formulas — the exact-empty flush
-        // (post-event qty 0 ⇒ value := 0) discards every reconcile folded in
-        // before it, which the fold reproduces by construction. Each
-        // `cost_adjustment_line` applies its settlement's
-        // (authoritative − prior) × qty reconcile; per-line application sums
-        // to the engine's per-pass net (subtraction is linear). Adjustment
-        // lines never touch the aggregate qty, so they cannot fire the flush.
-        if !events.is_empty() {
-            let all_lines: Vec<(i64, String, i64, i64)> = sqlx::query_as(
-                "SELECT id, line_type::text, qty, unit_cost FROM trx_line \
-                  WHERE pool_id = $1 ORDER BY id",
-            )
-            .bind(pid)
-            .fetch_all(pool)
-            .await
-            .unwrap();
-            let recons: Vec<(i64, i64, i64, i64)> = sqlx::query_as(
-                "SELECT tl.id, cs.authoritative_unit_cost, cs.prior_unit_cost, -tl.qty \
-                   FROM trx_line tl \
-                   JOIN posting_line pl ON pl.trx_line_id = tl.id \
-                   JOIN cost_settlement cs ON cs.adjustment_posting_line_id = pl.id \
-                  WHERE tl.pool_id = $1 AND tl.line_type = 'cost_adjustment_line'",
-            )
-            .bind(pid)
-            .fetch_all(pool)
-            .await
-            .unwrap();
-            let recon: HashMap<i64, i128> = recons
-                .iter()
-                .map(|&(id, auth, prior, dep_qty)| {
-                    (id, (auth - prior) as i128 * dep_qty as i128)
-                })
-                .collect();
-            let adj_lines =
-                all_lines.iter().filter(|(_, lt, _, _)| lt == "cost_adjustment_line").count();
-            assert_eq!(
-                adj_lines,
-                recon.len(),
-                "R3 every adjustment line carries exactly one settlement reconcile: pool {pid}"
-            );
-            let mut fold_qty: i64 = 0;
-            let mut fold_value: i128 = 0;
-            for &(id, ref lt, q, c) in &all_lines {
-                if lt == "cost_adjustment_line" {
-                    fold_value -= recon[&id];
-                    continue;
-                }
-                fold_qty += q;
-                if q > 0 {
-                    fold_value += q as i128 * c as i128;
-                } else if fold_qty == 0 {
-                    fold_value = 0;
-                } else {
-                    fold_value -= (-q) as i128 * c as i128;
-                }
-            }
-            let value_sum = aggregate(pool, pid).await.expect("aggregate exists").2;
-            assert_eq!(value_sum as i128, fold_value, "R3 value reconciliation: pool {pid}");
-        }
-
-        // R3 anchor — the settlement chain telescopes to the INDEPENDENT
-        // reference: per depletion, Σ (authoritative − prior) × qty over its
-        // rows == (ref_auth − observed) × qty, and GL linkage exists iff the
-        // row moved. The id-order fold above is self-consistent with whatever
-        // the engine recorded — an engine that mis-anchors `prior` on re-cost
-        // or records moved settlements without folding/posting would satisfy
-        // the fold alone. This anchor never reads value_sum, so it stays
-        // exact on flush-wiped pools.
-        let chains: Vec<(i64, i64, i64, bool)> = sqlx::query_as(
-            "SELECT cs.depletion_trx_line_id, cs.authoritative_unit_cost, \
-                    cs.prior_unit_cost, cs.adjustment_posting_line_id IS NOT NULL \
-               FROM cost_settlement cs \
-               JOIN trx_line tl ON tl.id = cs.depletion_trx_line_id \
-              WHERE tl.pool_id = $1",
-        )
-        .bind(pid)
-        .fetch_all(pool)
-        .await
-        .unwrap();
-        let mut chain_sum: HashMap<i64, i128> = HashMap::new();
-        for &(dep, auth, prior, has_gl) in &chains {
-            assert_eq!(
-                has_gl,
-                auth != prior,
-                "R3 GL linkage iff the settlement moved: pool {pid} depletion {dep}"
-            );
-            *chain_sum.entry(dep).or_default() += (auth - prior) as i128;
-        }
-        for &(dep_id, ref_auth) in &ref_costings {
-            let (_, q, observed) = *events.iter().find(|(id, _, _)| *id == dep_id).unwrap();
-            assert_eq!(
-                chain_sum.get(&dep_id).copied().unwrap_or(0) * (-q) as i128,
-                (ref_auth - observed) as i128 * (-q) as i128,
-                "R3 settlement chain telescopes to the reference: pool {pid} depletion {dep_id}"
-            );
-        }
-
-        // R4 — frontier at the stream head, floor clear.
-        if let Some(&(last_id, _, _)) = events.last() {
-            let s = settlement_of(pool, pid).await.expect("settled pool has a row");
-            assert_eq!(s.1, Some(last_id), "R4 settled_through at stream head: pool {pid}");
-            assert!(!s.2, "R4 no floor at rest: pool {pid}");
-        }
-
-        // R6 — derivability from the consumption rows.
-        for &(dep_id, ref_auth) in &ref_costings {
-            let draws: Vec<(i64, i64)> = sqlx::query_as(
-                "SELECT c.qty, c.unit_cost FROM cost_layer_consumption c \
-                  WHERE c.depletion_trx_line_id = $1 \
-                    AND c.recalc_generation = (SELECT max(recalc_generation) \
-                                                 FROM cost_settlement \
-                                                WHERE depletion_trx_line_id = $1)",
-            )
-            .bind(dep_id)
-            .fetch_all(pool)
-            .await
-            .unwrap();
-            let (_, dep_qty, observed) =
-                *events.iter().find(|(id, _, _)| *id == dep_id).unwrap();
-            let want = -dep_qty;
-            let drawn: i64 = draws.iter().map(|(q, _)| q).sum();
-            let value: i128 = draws.iter().map(|(q, c)| *q as i128 * *c as i128).sum::<i128>()
-                + (want - drawn) as i128 * observed as i128;
-            assert_eq!(
-                banker_div(value, want),
-                ref_auth,
-                "R6 derivability: pool {pid} depletion {dep_id}"
-            );
-        }
+        // R1 to R4 and R6.
+        let entries = average_entries(pool, pid).await;
+        assert_strict_settled(pool, pid, method == "lifo", &entries, "R1").await;
     }
 
     // R10 — correction dates.
@@ -499,18 +307,19 @@ async fn run_order_case(pool: &PgPool, ops: &[(i64, i64, bool)], arrival: &[u32]
     let events: Vec<(String, i64, i64)> = ops
         .iter()
         .enumerate()
-        .filter_map(|(i, &(qty, cost, issue))| {
+        .filter_map(|(i, &(qty, value, issue))| {
             let qty = if issue { -qty.min(on_hand) } else { qty };
             on_hand += qty;
-            (qty != 0).then(|| (format!("2026-07-11T10:{i:02}:00+00:00"), qty, cost))
+            (qty != 0).then(|| (format!("2026-07-11T10:{i:02}:00+00:00"), qty, value))
         })
         .collect();
 
     let mut source_id = 0;
-    for (at, qty, cost) in &events {
+    for (at, qty, value) in &events {
         source_id += 1;
         if *qty > 0 {
-            receipt_at(pool, 1, source_id, at, *qty, *cost).await;
+            let line = value_line(1, "po_receipt_line", *qty, *value);
+            submit_at(pool, "po_receipt", source_id, at, json!([line])).await;
         } else {
             deplete_at(pool, 1, source_id, at, -qty).await;
         }
@@ -523,11 +332,12 @@ async fn run_order_case(pool: &PgPool, ops: &[(i64, i64, bool)], arrival: &[u32]
     let mut turn = 0;
     while !waiting.is_empty() {
         let next = waiting.iter().position(|&i| stock + events[i].1 >= 0).expect("a receipt is left");
-        let (at, qty, cost) = &events[waiting.remove(next)];
+        let (at, qty, value) = &events[waiting.remove(next)];
         stock += qty;
         source_id += 1;
         if *qty > 0 {
-            receipt_at(pool, 2, source_id, at, *qty, *cost).await;
+            let line = value_line(2, "po_receipt_line", *qty, *value);
+            submit_at(pool, "po_receipt", source_id, at, json!([line])).await;
         } else {
             deplete_at(pool, 2, source_id, at, -qty).await;
         }
@@ -572,7 +382,7 @@ async fn average_cost_does_not_depend_on_the_order_of_arrival() {
         std::env::var("PROPTEST_CASES").ok().and_then(|s| s.parse().ok()).unwrap_or(100);
     const N: usize = 12;
     let strategy = (
-        proptest::collection::vec((1i64..=30, 0i64..=400, any::<bool>()), N),
+        proptest::collection::vec((1i64..=30, 0i64..=9_000, any::<bool>()), N),
         proptest::collection::vec(any::<u32>(), N),
         proptest::collection::vec(any::<bool>(), N),
     );

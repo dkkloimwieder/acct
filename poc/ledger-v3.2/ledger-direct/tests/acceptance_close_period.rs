@@ -3,9 +3,8 @@
 //!
 //! Cases pin: the period-scoped recalc-drain gate (blocks with per-pool G2a/G2b
 //! detail, passes once drained); forced close draining synchronously (never
-//! skipping); the residue sweep making each pool's aggregate `value_sum`
-//! exactly Σ open-layer value across both residue sources (banker rounding and
-//! the hot-path exact-empty flush); the refusal to close with negative
+//! skipping); the exact value of each drained pool, and the sweep of a value that
+//! no entry explains; the refusal to close with negative
 //! inventory, and a next-period shortage that stays open across the close;
 //! stamp-only finalize + idempotent re-close; closer serialization; the 0017
 //! immutability triggers (PeriodClosed, SQLSTATE 55000, for backdated events and
@@ -171,13 +170,12 @@ async fn forced_close_drains_synchronously() {
     assert_eq!(period_state(&pool, 1).await.0, "closed");
 }
 
-/// Banker-rounding residue: the drained pool's aggregate sits 4 above the
-/// layer value (10@100 + 5@300, deplete 12 → authoritative 133 vs observed
-/// 167); the sweep posts it to variance on a zero-qty cost_adjustment_line
-/// and the aggregate ends exactly at Σ layer value.
+/// A book value that no entry explains goes to variance on a zero-qty
+/// cost_adjustment_line, and the aggregate ends at the value of the layers. Here
+/// the test itself adds 4 to the book.
 #[tokio::test]
 #[ignore = "needs running poc_v3_2 with ledger_direct installed"]
-async fn sweep_absorbs_banker_residue() {
+async fn sweep_posts_an_unexplained_value() {
     let pool = connect_pool().await;
     reset_state(&pool).await;
     // Feedless fixture: no slot is ever created here, so waive the
@@ -188,6 +186,7 @@ async fn sweep_absorbs_banker_residue() {
     receipt_at(&pool, f.pool_id, 1, T09, 10, 100).await;
     receipt_at(&pool, f.pool_id, 2, T10, 5, 300).await;
     deplete_at(&pool, f.pool_id, 3, T11, 12).await;
+    sqlx::query("UPDATE pool_state SET value_sum = value_sum + 4").execute(&pool).await.unwrap();
 
     let report = close_period(&pool, 1, "closer", true).await;
     assert_eq!(report["sweep"]["residues"][0]["residue"], json!(4));
@@ -254,38 +253,35 @@ async fn close_dates_next_period_corrections_in_the_next_period() {
     assert_eq!(misdated_corrections(&pool).await, 0);
 }
 
-/// Exact-empty flush residue: a depletion that zeroes the aggregate qty
-/// flushes `value_sum` to 0 on the hot path, while the telescoped recalc
-/// deltas then move it off 0 — the sweep trues it back to the (empty) layer
-/// value and books the difference.
+/// Rounded estimates leave a value in an empty pool, and the corrections take
+/// exactly that value out. The close has nothing to sweep.
 #[tokio::test]
 #[ignore = "needs running poc_v3_2 with ledger_direct installed"]
-async fn sweep_absorbs_exact_empty_flush_residue() {
-    let pool = connect_pool().await;
-    reset_state(&pool).await;
-    // Feedless fixture: no slot is ever created here, so waive the
-    // close gate's feed-currency leg explicitly (0020).
-    set_feed_required(&pool, false).await;
-    let f = seed_fixture(&pool, "fifo", "running_avg").await;
-    create_period(&pool, 1, PERIOD_START, PERIOD_END).await;
+async fn close_leaves_no_residue() {
+    for method in ["fifo", "lifo"] {
+        let pool = connect_pool().await;
+        reset_state(&pool).await;
+        set_feed_required(&pool, false).await;
+        let f = seed_fixture(&pool, method, "running_avg").await;
+        create_period(&pool, 1, PERIOD_START, PERIOD_END).await;
 
-    // 10@100 + 5@200 (avg 133); deplete 5 (observed 133, authoritative 100,
-    // delta −165); receipt 2@500 (avg banker(2335/12) = 195); deplete 12 —
-    // exact empty, hot path flushes value_sum to 0. Authoritative for the
-    // last depletion: draws 5@100 + 5@200 + 2@500 = 2500 → banker(2500/12)
-    // = 208, delta +156. Net reconcile −(−165 + 156) = +9 off the flushed 0.
-    receipt_at(&pool, f.pool_id, 1, T09, 10, 100).await;
-    receipt_at(&pool, f.pool_id, 2, T10, 5, 200).await;
-    deplete_at(&pool, f.pool_id, 3, T11, 5).await;
-    receipt_at(&pool, f.pool_id, 4, T12, 2, 500).await;
-    deplete_at(&pool, f.pool_id, 5, T13, 12).await;
+        // 2000 received, 5 issued at the average 133, 1000 received, 12 issued at
+        // the average 195: 3000 - 665 - 2340 = -5.
+        receipt_at(&pool, f.pool_id, 1, T09, 10, 100).await;
+        receipt_at(&pool, f.pool_id, 2, T10, 5, 200).await;
+        deplete_at(&pool, f.pool_id, 3, T11, 5).await;
+        receipt_at(&pool, f.pool_id, 4, T12, 2, 500).await;
+        deplete_at(&pool, f.pool_id, 5, T13, 12).await;
+        assert_eq!(aggregate(&pool, f.pool_id).await, Some((0, 195, -5)));
 
-    let report = close_period(&pool, 1, "closer", true).await;
-    assert_eq!(report["sweep"]["residues"][0]["residue"], json!(9));
-
-    let (qty, _, value_sum) = aggregate(&pool, f.pool_id).await.unwrap();
-    assert_eq!((qty, value_sum), (0, 0));
-    assert_eq!(layer_value(&pool, f.pool_id).await, 0);
+        let report = close_period(&pool, 1, "closer", true).await;
+        assert_eq!(report["closed"], json!(true));
+        assert_eq!(report["sweep"]["residue_abs_total"], json!(0));
+        let entries = average_entries(&pool, f.pool_id).await;
+        assert_strict_settled(&pool, f.pool_id, method == "lifo", &entries, "closed").await;
+        let (qty, _, value_sum) = aggregate(&pool, f.pool_id).await.unwrap();
+        assert_eq!((qty, value_sum), (0, 0));
+    }
 }
 
 /// A period cannot close while a pool is negative at its end, forced or not.
@@ -655,6 +651,7 @@ async fn sweep_missing_variance_account_fails_loud() {
     receipt_at(&pool, f.pool_id, 1, T09, 10, 100).await;
     receipt_at(&pool, f.pool_id, 2, T10, 5, 300).await;
     deplete_at(&pool, f.pool_id, 3, T11, 12).await;
+    sqlx::query("UPDATE pool_state SET value_sum = value_sum + 4").execute(&pool).await.unwrap();
 
     let failed = sqlx::query_scalar::<_, Value>("SELECT ledger_close_period(1, 'x', true)")
         .fetch_one(&pool)

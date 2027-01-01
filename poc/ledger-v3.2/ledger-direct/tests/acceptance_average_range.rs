@@ -295,9 +295,9 @@ async fn an_adjustment_needs_a_period_average() {
     set_average_range(&pool, 1, "2026-07-01", "1").await.unwrap();
     assert!(adjust_at(&pool, p, 9, &at("2026-06-30"), 50).await.is_err(), "June is moving");
     for bad in [
-        json!({"pool_id": p, "line_type": "manual_adjustment_line", "qty": 1, "unit_cost": 0, "value": 5}),
-        json!({"pool_id": p, "line_type": "manual_adjustment_line", "qty": 0, "unit_cost": 3, "value": 5}),
-        json!({"pool_id": p, "line_type": "inv_adjustment_line", "qty": 0, "unit_cost": 0, "value": 5}),
+        json!({"pool_id": p, "line_type": "manual_adjustment_line", "qty": -1, "value": 5}),
+        json!({"pool_id": p, "line_type": "manual_adjustment_line", "qty": 0, "unit_cost": 3}),
+        json!({"pool_id": p, "line_type": "inv_adjustment_line", "qty": 0, "value": 5}),
     ] {
         let err = submit(&pool, "manual_adjustment", 9, json!([bad])).await.unwrap_err();
         assert_eq!(sqlstate(&err), "22023", "{err}");

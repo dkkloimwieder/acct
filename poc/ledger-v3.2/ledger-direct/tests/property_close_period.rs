@@ -17,11 +17,8 @@
 //!   C2  oracle equivalence survives the close — an independent in-test layer
 //!       walk (only banker_div shared) matches every settled depletion's
 //!       max-generation authoritative cost on swept pools
-//!   C3  sweep exactness — per swept pool, aggregate value_sum == Σ open-layer
-//!       value less the open next-period shortage EXACTLY, and equals the hot
-//!       path's commit-order fold minus the telescoped generation deltas minus
-//!       the swept residue (both residue sources — banker rounding and the
-//!       exact-empty flush — land in the residue GL)
+//!   C3  exact values — per swept pool, aggregate value_sum == Σ open-layer
+//!       value less the open next-period shortage, and the sweep finds nothing
 //!   C4  immutability — random backdate attempts into the closed period all
 //!       reject with PeriodClosed (SQLSTATE 55000), for every pool method
 //!   C5  re-close is a no-op — no new GL, no new settlement generations
@@ -55,7 +52,7 @@ const AVERAGE_RANGES: [&str; 5] = ["moving", "1", "3", "7", "period"];
 
 #[derive(Clone, Debug)]
 enum Op {
-    Receipt { pool_idx: usize, ts_idx: usize, qty: i64, unit_cost: i64 },
+    Receipt { pool_idx: usize, ts_idx: usize, qty: i64, value: i64 },
     Deplete { pool_idx: usize, ts_idx: usize, qty: i64 },
     Ingest,
     Step,
@@ -64,8 +61,8 @@ enum Op {
 
 fn op_strategy(n_pools: usize) -> impl Strategy<Value = Op> {
     prop_oneof![
-        4 => (0..n_pools, 0..TS_GRID.len(), 1i64..=40, 1i64..=400)
-            .prop_map(|(p, t, qty, unit_cost)| Op::Receipt { pool_idx: p, ts_idx: t, qty, unit_cost }),
+        4 => (0..n_pools, 0..TS_GRID.len(), 1i64..=40, 0i64..=9_000)
+            .prop_map(|(p, t, qty, value)| Op::Receipt { pool_idx: p, ts_idx: t, qty, value }),
         3 => (0..n_pools, 0..TS_GRID.len(), 1i64..=50)
             .prop_map(|(p, t, qty)| Op::Deplete { pool_idx: p, ts_idx: t, qty }),
         2 => Just(Op::Ingest),
@@ -87,19 +84,6 @@ fn case_strategy() -> impl Strategy<Value = (usize, &'static str, Vec<Op>, Vec<(
     })
 }
 
-/// The pool's physical stream in R-1 order.
-async fn physical_events(pool: &PgPool, pid: i64) -> Vec<(i64, i64, i64)> {
-    sqlx::query_as(
-        "SELECT id, qty, unit_cost FROM trx_line \
-          WHERE pool_id = $1 AND line_type <> 'cost_adjustment_line' \
-          ORDER BY posted_at, id",
-    )
-    .bind(pid)
-    .fetch_all(pool)
-    .await
-    .unwrap()
-}
-
 /// Signed swept residue for a pool: zero-qty cost_adjustment_lines, positive
 /// when the sweep moved value out of inventory into variance.
 async fn swept_residue(pool: &PgPool, pid: i64) -> i128 {
@@ -115,37 +99,6 @@ async fn swept_residue(pool: &PgPool, pid: i64) -> i128 {
     rows.iter()
         .map(|&(amount, debit)| if debit == VAR_ACCT { amount as i128 } else { -(amount as i128) })
         .sum()
-}
-
-/// Oracle-equivalence + derivable-settlement check over a pool's full stream.
-async fn assert_oracle_equivalence(pool: &PgPool, pid: i64, method: &str, tag: &str) {
-    let events = physical_events(pool, pid).await;
-    let reference = reference_walk(method == "lifo", &events);
-    let (ref_costings, ref_layers) = (reference.costings, reference.layers);
-    for &(dep_id, ref_auth) in &ref_costings {
-        assert_eq!(
-            authoritative_of(pool, dep_id).await,
-            Some(ref_auth),
-            "{tag}: authoritative mismatch pool {pid} ({method}) depletion {dep_id}"
-        );
-    }
-    let mut layers: Vec<(i64, i64, i64)> = sqlx::query_as(
-        "SELECT layer_id, qty, unit_cost FROM pool_state \
-          WHERE pool_id = $1 AND layer_id > 0 ORDER BY layer_id",
-    )
-    .bind(pid)
-    .fetch_all(pool)
-    .await
-    .unwrap();
-    let mut expected = ref_layers.clone();
-    layers.sort();
-    expected.sort();
-    assert_eq!(layers, expected, "{tag}: layer materialization pool {pid}");
-    assert_eq!(
-        open_shortage(pool, pid).await,
-        (reference.short_qty, reference.short_value),
-        "{tag}: open shortage pool {pid}"
-    );
 }
 
 async fn run_case(
@@ -168,14 +121,14 @@ async fn run_case(
     for (i, op) in ops.iter().enumerate() {
         let source_id = 1000 + i as i64;
         match *op {
-            Op::Receipt { pool_idx, ts_idx, qty, unit_cost } => {
+            Op::Receipt { pool_idx, ts_idx, qty, value } => {
                 let pid = (pool_idx + 1) as i64;
                 submit_at(
                     pool,
                     "po_receipt",
                     source_id,
                     TS_GRID[ts_idx],
-                    json!([line(pid, "po_receipt_line", qty, unit_cost)]),
+                    json!([value_line(pid, "po_receipt_line", qty, value)]),
                 )
                 .await;
             }
@@ -281,7 +234,6 @@ async fn run_case(
             continue;
         }
 
-        let events = physical_events(pool, pid).await;
         let in_scope = sqlx::query_scalar::<_, bool>(
             "SELECT EXISTS (SELECT 1 FROM trx_line t \
               WHERE t.pool_id = $1 AND t.line_type <> 'cost_adjustment_line' \
@@ -302,55 +254,10 @@ async fn run_case(
             continue;
         }
 
-        // C1 — swept pools are drained to head: every depletion settled.
-        for &(dep_id, qty, _) in events.iter().filter(|(_, q, _)| *q < 0) {
-            assert!(
-                authoritative_of(pool, dep_id).await.is_some(),
-                "C1 depletion {dep_id} (qty {qty}) of swept pool {pid} is settled"
-            );
-        }
-
-        // C2 — the reference walk still matches after the close's drain.
-        assert_oracle_equivalence(pool, pid, method, "C2").await;
-
-        // C3 — sweep exactness: value_sum == Σ layer value less the value of a
-        // shortage that a next-period issue opened, and the full
-        // conservation identity including the swept residue holds.
-        let (_, _, value_sum) = aggregate(pool, pid).await.expect("aggregate exists");
-        assert_eq!(
-            value_sum,
-            layer_value(pool, pid).await - open_shortage(pool, pid).await.1,
-            "C3 value_sum exact at layer value less shortage: pool {pid}"
-        );
-
-        let ref_costings = reference_walk(method == "lifo", &events).costings;
-        let mut by_commit = events.clone();
-        by_commit.sort_by_key(|(id, _, _)| *id);
-        let mut hot_qty: i64 = 0;
-        let mut hot_value: i128 = 0;
-        for &(_, q, c) in &by_commit {
-            hot_qty += q;
-            if q > 0 {
-                hot_value += q as i128 * c as i128;
-            } else if hot_qty == 0 {
-                hot_value = 0;
-            } else {
-                hot_value -= (-q) as i128 * c as i128;
-            }
-        }
-        let deltas: i128 = ref_costings
-            .iter()
-            .map(|&(dep_id, auth)| {
-                let (_, q, observed) = *events.iter().find(|(id, _, _)| *id == dep_id).unwrap();
-                (auth - observed) as i128 * (-q) as i128
-            })
-            .sum();
-        let residue = swept_residue(pool, pid).await;
-        assert_eq!(
-            value_sum as i128,
-            hot_value - deltas - residue,
-            "C3 conservation incl. sweep: pool {pid}"
-        );
+        // C1 to C3 — drained to the head, equal to the reference, nothing swept.
+        let entries = average_entries(pool, pid).await;
+        assert_strict_settled(pool, pid, method == "lifo", &entries, "C2").await;
+        assert_eq!(swept_residue(pool, pid).await, 0, "C3 no residue: pool {pid}");
     }
 
     // C9 — journal dates.
@@ -427,7 +334,8 @@ async fn run_case(
         if method == "wac" {
             assert_average_settled(pool, pid, "C6").await;
         } else {
-            assert_oracle_equivalence(pool, pid, method, "C6").await;
+            let entries = average_entries(pool, pid).await;
+            assert_strict_settled(pool, pid, method == "lifo", &entries, "C6").await;
         }
     }
 }

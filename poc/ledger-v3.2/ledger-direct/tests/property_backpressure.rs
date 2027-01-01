@@ -25,9 +25,8 @@
 //!       engine to empty, to a fixpoint), every counter is 0, the throttled
 //!       set is empty, no recost floor survives, and the queue is empty —
 //!       backpressure can wedge nothing shut
-//!
-//! The aggregate value identity (R3 in property_recalc_engine) is
-//! deliberately NOT asserted here — its known divergence is acct-qm7o.9.
+//!   B7  exact values — the recalculated pools at rest equal an independent
+//!       calculation
 
 mod common;
 
@@ -46,11 +45,11 @@ const POOLS: [(i64, &str); 4] = [(1, "fifo"), (2, "lifo"), (3, "wac"), (4, "std"
 #[derive(Clone, Debug)]
 enum Op {
     /// Direct single-line receipt (any pool).
-    Receipt { pool_idx: usize, ts_idx: usize, qty: i64, unit_cost: i64 },
+    Receipt { pool_idx: usize, ts_idx: usize, qty: i64, value: i64 },
     /// Direct single-line depletion (fifo/lifo only — unconditional appends).
     Deplete { fl_idx: usize, ts_idx: usize, qty: i64 },
     /// Staging enqueue of a receipt (recalculated pools only).
-    Enqueue { pool_idx: usize, qty: i64, unit_cost: i64 },
+    Enqueue { pool_idx: usize, qty: i64, value: i64 },
     /// One ledger_staging_drain sweep.
     Drain,
     Ingest,
@@ -61,12 +60,12 @@ enum Op {
 
 fn op_strategy() -> impl Strategy<Value = Op> {
     prop_oneof![
-        5 => (0..4usize, 0..TS_GRID.len(), 1i64..=20, 1i64..=300)
-            .prop_map(|(p, t, qty, unit_cost)| Op::Receipt { pool_idx: p, ts_idx: t, qty, unit_cost }),
+        5 => (0..4usize, 0..TS_GRID.len(), 1i64..=20, 0i64..=5_000)
+            .prop_map(|(p, t, qty, value)| Op::Receipt { pool_idx: p, ts_idx: t, qty, value }),
         3 => (0..2usize, 0..TS_GRID.len(), 1i64..=15)
             .prop_map(|(p, t, qty)| Op::Deplete { fl_idx: p, ts_idx: t, qty }),
-        2 => (0..3usize, 1i64..=20, 1i64..=300)
-            .prop_map(|(p, qty, unit_cost)| Op::Enqueue { pool_idx: p, qty, unit_cost }),
+        2 => (0..3usize, 1i64..=20, 0i64..=5_000)
+            .prop_map(|(p, qty, value)| Op::Enqueue { pool_idx: p, qty, value }),
         2 => Just(Op::Drain),
         3 => Just(Op::Ingest),
         3 => Just(Op::Step),
@@ -126,13 +125,13 @@ async fn run_case(pool: &PgPool, bound: i64, low: i64, ops: &[Op]) {
     let mut source_id = 1_000i64;
     // Physical fifo/lifo/wac events committed but not yet ingested, per pool.
     let mut pending_feed: HashMap<i64, i64> = HashMap::new();
-    // Enqueued-but-undrained staging envelopes: (pool_id, qty, unit_cost).
+    // Enqueued-but-undrained staging envelopes: (pool_id, qty, value).
     let mut inbox: Vec<(i64, i64, i64)> = Vec::new();
 
     for op in ops {
         let prev = bp_state(pool).await;
         match op {
-            Op::Receipt { pool_idx, ts_idx, qty, unit_cost } => {
+            Op::Receipt { pool_idx, ts_idx, qty, value } => {
                 let (pid, method) = POOLS[*pool_idx];
                 source_id += 1;
                 let res = submit_lines(
@@ -140,7 +139,7 @@ async fn run_case(pool: &PgPool, bound: i64, low: i64, ops: &[Op]) {
                     "po_receipt",
                     source_id,
                     TS_GRID[*ts_idx],
-                    json!([line(pid, "po_receipt_line", *qty, *unit_cost)]),
+                    json!([value_line(pid, "po_receipt_line", *qty, *value)]),
                 )
                 .await;
                 assert_admission(pool, &prev, pid, res, "Receipt").await;
@@ -164,7 +163,7 @@ async fn run_case(pool: &PgPool, bound: i64, low: i64, ops: &[Op]) {
                     *pending_feed.entry(pid).or_insert(0) += 1;
                 }
             }
-            Op::Enqueue { pool_idx, qty, unit_cost } => {
+            Op::Enqueue { pool_idx, qty, value } => {
                 let (pid, _) = POOLS[*pool_idx];
                 source_id += 1;
                 let inbox_before = count(pool, "SELECT count(*) FROM ledger_inbox").await;
@@ -174,7 +173,7 @@ async fn run_case(pool: &PgPool, bound: i64, low: i64, ops: &[Op]) {
                 )
                 .bind(source_id)
                 .bind(TS)
-                .bind(json!([line(pid, "po_receipt_line", *qty, *unit_cost)]))
+                .bind(json!([value_line(pid, "po_receipt_line", *qty, *value)]))
                 .execute(pool)
                 .await;
                 if prev.throttled.contains_key(&pid) {
@@ -187,7 +186,7 @@ async fn run_case(pool: &PgPool, bound: i64, low: i64, ops: &[Op]) {
                     );
                 } else {
                     res.expect("B4 enqueue to an open pool");
-                    inbox.push((pid, *qty, *unit_cost));
+                    inbox.push((pid, *qty, *value));
                 }
             }
             Op::Drain => {
@@ -285,6 +284,16 @@ async fn run_case(pool: &PgPool, bound: i64, low: i64, ops: &[Op]) {
         assert_eq!(*c, 0, "B6 pool {pid} counter nonzero at rest");
     }
     assert_global(&end, bound, "at rest");
+    for (pid, method) in POOLS {
+        match method {
+            "std" => {}
+            "wac" => assert_average_settled(pool, pid, "B7").await,
+            _ => {
+                let entries = average_entries(pool, pid).await;
+                assert_strict_settled(pool, pid, method == "lifo", &entries, "B7").await;
+            }
+        }
+    }
 
     drop_feed_slot(pool).await;
 }

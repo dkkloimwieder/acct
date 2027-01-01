@@ -29,7 +29,7 @@ const POOLS: [i64; 3] = [1, 2, 3];
 
 #[derive(Clone, Debug)]
 enum Op {
-    Receipt { pool: i64, day: u32, qty: i64, unit_cost: i64 },
+    Receipt { pool: i64, day: u32, qty: i64, value: i64 },
     Issue { pool: i64, day: u32, qty: i64 },
     Adjust { pool: i64, day: u32, value: i64 },
     Ship { pool: i64, day: u32, qty: i64 },
@@ -47,8 +47,8 @@ fn op_strategy() -> impl Strategy<Value = Op> {
     let pool = proptest::sample::select(&POOLS[..]);
     let range = proptest::sample::select(&RANGES[..]);
     prop_oneof![
-        4 => (pool.clone(), 0u32..15, 1i64..=30, 0i64..=400)
-            .prop_map(|(pool, day, qty, unit_cost)| Op::Receipt { pool, day, qty, unit_cost }),
+        4 => (pool.clone(), 0u32..15, 1i64..=30, 0i64..=9_000)
+            .prop_map(|(pool, day, qty, value)| Op::Receipt { pool, day, qty, value }),
         3 => (pool.clone(), 0u32..15, 1i64..=15).prop_map(|(pool, day, qty)| Op::Issue { pool, day, qty }),
         1 => (pool.clone(), 0u32..15, -500i64..=900)
             .prop_map(|(pool, day, value)| Op::Adjust { pool, day, value }),
@@ -103,8 +103,8 @@ async fn apply(
 ) {
     let id = op_no as i64;
     match *op {
-        Op::Receipt { pool: p, day, qty, unit_cost } => {
-            let line = line(p, "po_receipt_line", qty, unit_cost);
+        Op::Receipt { pool: p, day, qty, value } => {
+            let line = value_line(p, "po_receipt_line", qty, value);
             allow(submit_line(pool, "po_receipt", id, &stamp(day, op_no), line).await, &["55000"], "receipt");
         }
         Op::Issue { pool: p, day, qty } => {
@@ -217,7 +217,7 @@ async fn quiesce(
             if case.method == "wac" {
                 assert_average_settled(pool, p, tag).await;
             } else {
-                assert_strict_settled(pool, p, case.method, &streams[&p], tag).await;
+                assert_strict_settled(pool, p, case.method == "lifo", &streams[&p], tag).await;
             }
             let again = settle_pool(pool, p).await;
             assert_eq!(again["settlements_written"], json!(0), "X3 {tag}: pool {p}");
@@ -228,36 +228,6 @@ async fn quiesce(
         return on_circle;
     }
     panic!("{tag}: the engine does not come to rest");
-}
-
-async fn assert_strict_settled(
-    pool: &PgPool,
-    pool_id: i64,
-    method: &str,
-    entries: &[AverageEntry],
-    tag: &str,
-) {
-    if entries.is_empty() {
-        return;
-    }
-    let reference = reference_walk(method == "lifo", &strict_events(entries));
-    for (id, cost) in reference.costings {
-        assert_eq!(authoritative_of(pool, id).await, Some(cost), "X2 {tag}: issue {id}");
-    }
-    let mut layers: Vec<(i64, i64, i64)> = sqlx::query_as(
-        "SELECT layer_id, qty, unit_cost FROM pool_state WHERE pool_id = $1 AND layer_id > 0",
-    )
-    .bind(pool_id)
-    .fetch_all(pool)
-    .await
-    .unwrap();
-    let mut expected = reference.layers;
-    layers.sort_unstable();
-    expected.sort_unstable();
-    assert_eq!(layers, expected, "X2 {tag}: layers, pool {pool_id}");
-    let short = open_shortage(pool, pool_id).await;
-    assert_eq!(short, (reference.short_qty, reference.short_value), "X2 {tag}: pool {pool_id}");
-    assert_transfer_receipts(pool, pool_id, entries, tag).await;
 }
 
 /// X6, from the final values. For average cost also from the journal.

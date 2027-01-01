@@ -67,9 +67,9 @@ pub struct OpSpec {
     pub line_type: &'static str,
     /// Signed: positive receipt, negative depletion.
     pub qty: i64,
-    /// Receipt cost from the profile; 0 for depletions (running_avg basis
-    /// derives the observed cost from the aggregate).
-    pub unit_cost: i64,
+    /// The total value of a receipt, from the cost profile. It is seldom a multiple
+    /// of the quantity. None on a depletion.
+    pub value: Option<i64>,
     pub posted_at: DateTime<Utc>,
     pub backdated: bool,
 }
@@ -108,17 +108,19 @@ impl Workload {
                 trx_type: "inv_adjustment",
                 line_type: "inv_adjustment_line",
                 qty: -rng.random_range(1..=self.deplete_qty_max),
-                unit_cost: 0,
+                value: None,
                 posted_at,
                 backdated,
             }
         } else {
+            let qty = rng.random_range(1..=self.receipt_qty_max);
+            let unit_cost = self.profile.sample(rng, self.base_cost, progress);
             OpSpec {
                 pool_id,
                 trx_type: "po_receipt",
                 line_type: "po_receipt_line",
-                qty: rng.random_range(1..=self.receipt_qty_max),
-                unit_cost: self.profile.sample(rng, self.base_cost, progress),
+                qty,
+                value: Some(qty * unit_cost + rng.random_range(0..qty)),
                 posted_at,
                 backdated,
             }
@@ -203,16 +205,16 @@ mod tests {
     }
 
     #[test]
-    fn depletions_carry_zero_cost_receipts_positive() {
+    fn only_receipts_carry_a_value() {
         let w = workload(CostProfile::Med, 0);
         let mut rng = StdRng::seed_from_u64(7);
         for _ in 0..1000 {
             let op = w.next_op(&mut rng, 0.5);
             if op.qty < 0 {
-                assert_eq!(op.unit_cost, 0);
+                assert_eq!(op.value, None);
                 assert_eq!(op.trx_type, "inv_adjustment");
             } else {
-                assert!(op.unit_cost > 0);
+                assert!(op.value > Some(0));
                 assert_eq!(op.trx_type, "po_receipt");
             }
         }

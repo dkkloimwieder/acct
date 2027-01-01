@@ -22,11 +22,11 @@ use common::*;
 use serde_json::json;
 use sqlx::PgPool;
 
-/// Authoritative unit cost per depletion from the independent FIFO walk over
+/// Authoritative value per depletion from the independent FIFO walk over
 /// the pool's physical stream in R-1 order.
 async fn oracle_costs(pool: &PgPool, pool_id: i64) -> Vec<(i64, i64)> {
     let events = sqlx::query_as::<_, (i64, i64, i64)>(
-        "SELECT id, qty, unit_cost FROM trx_line \
+        "SELECT id, qty, COALESCE(value_amount, unit_cost) FROM trx_line \
           WHERE pool_id = $1 AND line_type <> 'cost_adjustment_line' \
           ORDER BY posted_at, id",
     )
@@ -39,7 +39,7 @@ async fn oracle_costs(pool: &PgPool, pool_id: i64) -> Vec<(i64, i64)> {
 
 async fn engine_costs(pool: &PgPool, pool_id: i64) -> Vec<(i64, i64)> {
     sqlx::query_as::<_, (i64, i64)>(
-        "SELECT cs.depletion_trx_line_id, cs.authoritative_unit_cost \
+        "SELECT cs.depletion_trx_line_id, cs.authoritative_value \
            FROM cost_settlement cs \
            JOIN trx_line t ON t.id = cs.depletion_trx_line_id \
           WHERE t.pool_id = $1 \

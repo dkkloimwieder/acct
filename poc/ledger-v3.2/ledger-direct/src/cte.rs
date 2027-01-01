@@ -52,8 +52,8 @@ thread_local! {
 
 /// $1 pool_id, $2 qty(>0), $3 unit_cost, $4 trx_id, $5 line_type, $6 line
 /// source_id, $7 posted_at, $8 debit, $9 credit, $10 value, $11 shipment
-/// line (NULL unless a transfer receipt). The value of a transfer receipt is not
-/// always a whole unit cost times the quantity.
+/// line (NULL unless a transfer receipt). The value is the cost of the receipt,
+/// and the unit cost is its rounded display.
 const WAC_RECEIPT: &str = "\
 WITH mv AS ( \
   INSERT INTO pool_state (pool_id, layer_id, qty, unit_cost, value_sum) \
@@ -65,8 +65,8 @@ WITH mv AS ( \
   RETURNING 1 AS ok \
 ), \
 ins_tl AS ( \
-  INSERT INTO trx_line (trx_id, pool_id, line_type, source_id, qty, unit_cost, shipment_line_id, posted_at) \
-  SELECT $4, $1, $5::line_type, $6, $2, $3, $11, $7::timestamptz FROM mv \
+  INSERT INTO trx_line (trx_id, pool_id, line_type, source_id, qty, unit_cost, value_amount, shipment_line_id, posted_at) \
+  SELECT $4, $1, $5::line_type, $6, $2, $3, $10, $11, $7::timestamptz FROM mv \
   RETURNING id \
 ), \
 ins_pl AS ( \
@@ -137,26 +137,26 @@ ins_pl AS ( \
 SELECT id FROM ins_tl";
 
 /// $1 pool_id, $2 qty(>0), $3 unit_cost, $4 trx_id, $5 line_type, $6 line
-/// source_id, $7 posted_at, $8 shipment line (NULL unless a transfer receipt). No
-/// posting_line (alt C); the unit_cost derivation
+/// source_id, $7 posted_at, $8 shipment line (NULL unless a transfer receipt), $9
+/// value. No posting_line (alt C); the unit_cost derivation
 /// preserves the prior average when the receipt lands on a still-short pool
 /// (new qty <= 0).
 const FL_RECEIPT: &str = "\
 WITH mv AS ( \
   INSERT INTO pool_state (pool_id, layer_id, qty, unit_cost, value_sum) \
-  VALUES ($1, 0, $2, banker_div($2::numeric * $3::numeric, $2), ($2::numeric * $3::numeric)::bigint) \
+  VALUES ($1, 0, $2, $3, $9) \
   ON CONFLICT (pool_id, layer_id) DO UPDATE \
      SET qty       = pool_state.qty + $2, \
-         value_sum = (pool_state.value_sum::numeric + $2::numeric * $3::numeric)::bigint, \
+         value_sum = pool_state.value_sum + $9, \
          unit_cost = CASE WHEN pool_state.qty + $2 > 0 \
-                          THEN banker_div(pool_state.value_sum::numeric + $2::numeric * $3::numeric, \
+                          THEN banker_div(pool_state.value_sum::numeric + $9::numeric, \
                                           pool_state.qty + $2) \
                           ELSE pool_state.unit_cost END \
   RETURNING 1 AS ok \
 ), \
 ins_tl AS ( \
-  INSERT INTO trx_line (trx_id, pool_id, line_type, source_id, qty, unit_cost, shipment_line_id, posted_at) \
-  SELECT $4, $1, $5::line_type, $6, $2, $3, $8, $7::timestamptz FROM mv \
+  INSERT INTO trx_line (trx_id, pool_id, line_type, source_id, qty, unit_cost, value_amount, shipment_line_id, posted_at) \
+  SELECT $4, $1, $5::line_type, $6, $2, $3, $9, $8, $7::timestamptz FROM mv \
   RETURNING id \
 ) \
 SELECT id FROM ins_tl";
@@ -177,7 +177,9 @@ SELECT id FROM ins_tl";
 /// recalc assigns the authoritative cost). The clamped cost also drives the
 /// value_sum decrement — on BOTH arms, so the missing-row upsert can never
 /// move value_sum by a cost the line does not record — keeping value_sum ==
-/// Σ signed qty×recorded-cost reconcilable to the lines. (Negative standard
+/// Σ receipt values − Σ issue qty×recorded-cost. An emptied pool can therefore hold
+/// a value until the engine corrects its issues, and that value is exactly what the
+/// corrections remove. (Negative standard
 /// costs are additionally unrepresentable: `standard_cost` CHECKs
 /// unit_cost >= 0.)
 const FL_DEPLETE: &str = "\
@@ -187,9 +189,8 @@ WITH mv AS ( \
           (($2::numeric * GREATEST(COALESCE($3, $8, 0), 0)::numeric) * -1)::bigint) \
   ON CONFLICT (pool_id, layer_id) DO UPDATE \
      SET qty       = pool_state.qty - $2, \
-         value_sum = CASE WHEN pool_state.qty - $2 = 0 THEN 0 \
-                          ELSE (pool_state.value_sum::numeric \
-                                - $2::numeric * GREATEST(COALESCE($3, pool_state.unit_cost), 0)::numeric)::bigint END, \
+         value_sum = (pool_state.value_sum::numeric \
+                      - $2::numeric * GREATEST(COALESCE($3, pool_state.unit_cost), 0)::numeric)::bigint, \
          unit_cost = CASE WHEN pool_state.qty - $2 > 0 \
                           THEN banker_div(pool_state.value_sum::numeric \
                                           - $2::numeric * GREATEST(COALESCE($3, pool_state.unit_cost), 0)::numeric, \
@@ -324,13 +325,14 @@ pub(crate) fn fl_receipt(
     pool_id: i64,
     qty: i64,
     unit_cost: i64,
+    value: i64,
     shipment_line_id: Option<i64>,
     trx_id: i64,
     line_type: &str,
     line_source_id: Option<i64>,
     posted_at_rfc3339: &str,
 ) -> Result<Option<i64>, pgrx::spi::Error> {
-    let args: [DatumWithOid<'_>; 8] = [
+    let args: [DatumWithOid<'_>; 9] = [
         pool_id.into(),
         qty.into(),
         unit_cost.into(),
@@ -339,11 +341,12 @@ pub(crate) fn fl_receipt(
         line_source_id.into(),
         posted_at_rfc3339.to_string().into(),
         shipment_line_id.into(),
+        value.into(),
     ];
     run_cte(
         &PLAN_FL_RECEIPT,
         FL_RECEIPT,
-        &pgrx::oids_of![Int8, Int8, Int8, Int8, Text, Int8, Text, Int8],
+        &pgrx::oids_of![Int8, Int8, Int8, Int8, Text, Int8, Text, Int8, Int8],
         &args,
     )
 }

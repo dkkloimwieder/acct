@@ -28,7 +28,7 @@ const POOLS: [i64; 2] = [1, 2];
 
 #[derive(Clone, Debug)]
 enum Op {
-    Receipt { pool: i64, day: u32, qty: i64, unit_cost: i64 },
+    Receipt { pool: i64, day: u32, qty: i64, value: i64 },
     Issue { pool: i64, day: u32, qty: i64 },
     Adjust { pool: i64, day: u32, value: i64 },
     /// From 2026-06-01 or 2026-07-08. Refused if no open period starts there.
@@ -46,8 +46,8 @@ fn op_strategy() -> impl Strategy<Value = Op> {
     let pool = proptest::sample::select(&POOLS[..]);
     let range = proptest::sample::select(&RANGES[..]);
     prop_oneof![
-        5 => (pool.clone(), 0u32..17, 1i64..=30, 0i64..=400)
-            .prop_map(|(pool, day, qty, unit_cost)| Op::Receipt { pool, day, qty, unit_cost }),
+        5 => (pool.clone(), 0u32..17, 1i64..=30, 0i64..=9_000)
+            .prop_map(|(pool, day, qty, value)| Op::Receipt { pool, day, qty, value }),
         5 => (pool.clone(), 0u32..17, 1i64..=25).prop_map(|(pool, day, qty)| Op::Issue { pool, day, qty }),
         2 => (pool, 0u32..17, -900i64..=900)
             .prop_map(|(pool, day, value)| Op::Adjust { pool, day, value }),
@@ -79,8 +79,8 @@ fn allow<T>(res: Result<T, sqlx::Error>, codes: &[&str], what: &str) -> bool {
 async fn apply(pool: &PgPool, consumer: &ledger_feed::FeedConsumer, source_id: usize, op: &Op) {
     let id = source_id as i64;
     match *op {
-        Op::Receipt { pool: p, day, qty, unit_cost } => {
-            let res = submit_raw(pool, id, &stamp(day, source_id), p, qty, unit_cost).await;
+        Op::Receipt { pool: p, day, qty, value } => {
+            let res = submit_raw(pool, id, &stamp(day, source_id), p, qty, value).await;
             allow(res, &["55000"], "receipt"); // a closed date, after the close
         }
         Op::Issue { pool: p, day, qty } => {
@@ -126,12 +126,12 @@ async fn submit_raw(
     posted_at: &str,
     pool_id: i64,
     qty: i64,
-    unit_cost: i64,
+    value: i64,
 ) -> Result<i64, sqlx::Error> {
     sqlx::query_scalar("SELECT ledger_submit_trx('inv_adjustment', $1, $2, $3::jsonb)")
         .bind(source_id)
         .bind(posted_at)
-        .bind(json!([line(pool_id, "inv_adjustment_line", qty, unit_cost)]))
+        .bind(json!([value_line(pool_id, "inv_adjustment_line", qty, value)]))
         .fetch_one(pool)
         .await
 }

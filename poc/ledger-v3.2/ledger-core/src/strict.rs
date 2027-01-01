@@ -3,7 +3,7 @@
 //! acct-0at4.7 oracle's `StrictPool`).
 //!
 //! The fold is pure: given the pool's opening layer state and its physical
-//! event stream, it produces per depletion the authoritative unit_cost + the
+//! event stream, it produces per depletion the authoritative value + the
 //! per-consumed-layer draws (the `cost_layer_consumption` basis, recalc-d D3),
 //! and the final open-layer state (the `pool_state.layer_id > 0`
 //! materialization, recalc-b §6). FIFO consumes the oldest layer first; LIFO
@@ -16,37 +16,42 @@
 //! Replaying the same stream in commit order instead is exactly the oracle's
 //! §1b falsification case.
 //!
+//! A layer holds the exact value of its receipt. A draw takes its share of the
+//! value that is left, rounded once, and the draw that empties the layer takes the
+//! rest. So the draws of a layer add up to the value of its receipt.
+//!
 //! Shortages (alt-C allow-negative): when the walk exhausts every layer, the
 //! rest of the depletion stays open as a shortage, costed at the depletion's
 //! own observed `unit_cost`. Every later receipt fills open shortages, oldest
 //! depletion first under both methods, before the remainder opens a layer. The
-//! receipt's cost then replaces the observed cost for the quantity it fills.
+//! receipt's share of value then replaces the observed cost for the quantity it fills.
 //! So a pool never holds an open shortage and an open layer together, and its
 //! layers hold stock only when the pool is not short.
 
 use std::collections::VecDeque;
 
-use crate::numeric::banker_div;
+use crate::numeric::{banker_div, take_share};
 
 /// One open layer: `layer_id` is the trx_line.id of the receipt that created
-/// it (the `pool_state.layer_id > 0` convention), `qty` the remaining quantity.
+/// it (the `pool_state.layer_id > 0` convention), `qty` and `value` what is left.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct StrictLayer {
     pub layer_id: i64,
     pub qty: i64,
-    pub unit_cost: i64,
+    pub value: i128,
 }
 
 /// One physical `trx_line` event in R-1 order. `qty` is signed: positive =
 /// receipt (fills shortages, then opens a layer), negative = depletion (consumes
-/// layers). `unit_cost`
-/// is the recorded cost — asserted for receipts, the observed provisional for
-/// depletions.
+/// layers).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct StrictEvent {
     pub trx_line_id: i64,
     pub qty: i64,
+    /// The observed cost of a depletion. 0 on a receipt.
     pub unit_cost: i64,
+    /// The total value of a receipt. 0 on a depletion.
+    pub value: i128,
 }
 
 /// Quantity one receipt supplied to one depletion — a `cost_layer_consumption`
@@ -56,11 +61,11 @@ pub struct StrictEvent {
 pub struct LayerDraw {
     pub layer_trx_line_id: i64,
     pub qty: i64,
-    pub unit_cost: i64,
+    pub value: i128,
 }
 
-/// The fold's per-depletion output: `authoritative_unit_cost =
-/// banker_div(Σ draw qty·cost + uncovered_qty·observed, |qty|)`.
+/// The fold's per-depletion output: `authoritative_value = Σ draw value +
+/// uncovered_qty·observed`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DepletionCosting {
     pub depletion_trx_line_id: i64,
@@ -68,10 +73,9 @@ pub struct DepletionCosting {
     pub qty: i64,
     /// The recorded provisional cost on the depletion line.
     pub observed_unit_cost: i64,
+    /// The value divided by the quantity, rounded. For display.
     pub authoritative_unit_cost: i64,
-    /// What the journal must carry for this depletion. FIFO and LIFO post the
-    /// rounded unit cost times the quantity. An average cost pool posts the
-    /// exact value, and its unit cost is for display.
+    /// What the journal must carry for this depletion.
     pub authoritative_value: i128,
     /// Quantity that no receipt in the stream supplied: the shortage that is
     /// still open at the end of the stream. Costed at `observed_unit_cost`.
@@ -112,6 +116,7 @@ pub fn strict_fold(
     for ev in events {
         if ev.qty > 0 {
             let mut available = ev.qty;
+            let mut value = ev.value;
             while available > 0 {
                 let Some(&idx) = short.front() else { break };
                 let c = &mut costings[idx];
@@ -119,20 +124,15 @@ pub fn strict_fold(
                 c.draws.push(LayerDraw {
                     layer_trx_line_id: ev.trx_line_id,
                     qty: take,
-                    unit_cost: ev.unit_cost,
+                    value: take_share(&mut available, &mut value, take),
                 });
                 c.uncovered_qty -= take;
-                available -= take;
                 if c.uncovered_qty == 0 {
                     short.pop_front();
                 }
             }
             if available > 0 {
-                layers.push_back(StrictLayer {
-                    layer_id: ev.trx_line_id,
-                    qty: available,
-                    unit_cost: ev.unit_cost,
-                });
+                layers.push_back(StrictLayer { layer_id: ev.trx_line_id, qty: available, value });
             }
             continue;
         }
@@ -148,9 +148,8 @@ pub fn strict_fold(
             draws.push(LayerDraw {
                 layer_trx_line_id: layer.layer_id,
                 qty: take,
-                unit_cost: layer.unit_cost,
+                value: take_share(&mut layer.qty, &mut layer.value, take),
             });
-            layer.qty -= take;
             remaining -= take;
             if layer.qty == 0 {
                 if newest_first {
@@ -177,10 +176,9 @@ pub fn strict_fold(
     }
 
     for c in &mut costings {
-        let value = c.draws.iter().map(|d| d.qty as i128 * d.unit_cost as i128).sum::<i128>()
+        c.authoritative_value = c.draws.iter().map(|d| d.value).sum::<i128>()
             + c.uncovered_qty as i128 * c.observed_unit_cost as i128;
-        c.authoritative_unit_cost = banker_div(value, c.qty);
-        c.authoritative_value = c.authoritative_unit_cost as i128 * c.qty as i128;
+        c.authoritative_unit_cost = banker_div(c.authoritative_value, c.qty);
     }
 
     StrictFoldOutput { costings, layers: layers.into_iter().collect() }
@@ -191,11 +189,11 @@ mod tests {
     use super::*;
 
     fn receipt(id: i64, qty: i64, cost: i64) -> StrictEvent {
-        StrictEvent { trx_line_id: id, qty, unit_cost: cost }
+        StrictEvent { trx_line_id: id, qty, unit_cost: 0, value: qty as i128 * cost as i128 }
     }
 
     fn deplete(id: i64, qty: i64, observed: i64) -> StrictEvent {
-        StrictEvent { trx_line_id: id, qty: -qty, unit_cost: observed }
+        StrictEvent { trx_line_id: id, qty: -qty, unit_cost: observed, value: 0 }
     }
 
     #[test]
@@ -209,9 +207,9 @@ mod tests {
         assert_eq!(out.costings[0].authoritative_unit_cost, 100);
         assert_eq!(
             out.costings[0].draws,
-            vec![LayerDraw { layer_trx_line_id: 1, qty: 10, unit_cost: 100 }]
+            vec![LayerDraw { layer_trx_line_id: 1, qty: 10, value: 1000 }]
         );
-        assert_eq!(out.layers, vec![StrictLayer { layer_id: 2, qty: 10, unit_cost: 200 }]);
+        assert_eq!(out.layers, vec![StrictLayer { layer_id: 2, qty: 10, value: 2000 }]);
     }
 
     #[test]
@@ -224,20 +222,21 @@ mod tests {
         assert_eq!(out.costings[0].authoritative_unit_cost, 200);
         assert_eq!(
             out.costings[0].draws,
-            vec![LayerDraw { layer_trx_line_id: 2, qty: 10, unit_cost: 200 }]
+            vec![LayerDraw { layer_trx_line_id: 2, qty: 10, value: 2000 }]
         );
-        assert_eq!(out.layers, vec![StrictLayer { layer_id: 1, qty: 10, unit_cost: 100 }]);
+        assert_eq!(out.layers, vec![StrictLayer { layer_id: 1, qty: 10, value: 1000 }]);
     }
 
     #[test]
-    fn multi_layer_draw_weighted_average_uses_banker_rounding() {
-        // 1@1 + 1@2, deplete 2: value 3 over qty 2 = 1.5 -> banker rounds to 2.
+    fn a_draw_from_two_layers_takes_their_exact_value() {
+        // 1@1 + 1@2, deplete 2: value 3. The unit cost 1.5 rounds to 2 for display.
         let out = strict_fold(
             false,
             vec![],
             &[receipt(1, 1, 1), receipt(2, 1, 2), deplete(3, 2, 0)],
         );
         let c = &out.costings[0];
+        assert_eq!(c.authoritative_value, 3);
         assert_eq!(c.authoritative_unit_cost, 2);
         assert_eq!(c.draws.len(), 2);
         assert!(out.layers.is_empty());
@@ -246,16 +245,16 @@ mod tests {
     #[test]
     fn partial_layer_decrement_survives_into_final_state() {
         let out = strict_fold(false, vec![], &[receipt(1, 10, 100), deplete(2, 4, 0)]);
-        assert_eq!(out.layers, vec![StrictLayer { layer_id: 1, qty: 6, unit_cost: 100 }]);
+        assert_eq!(out.layers, vec![StrictLayer { layer_id: 1, qty: 6, value: 600 }]);
     }
 
     #[test]
     fn opening_layers_are_consumed_before_new_receipts_under_fifo() {
-        let opening = vec![StrictLayer { layer_id: 7, qty: 5, unit_cost: 50 }];
+        let opening = vec![StrictLayer { layer_id: 7, qty: 5, value: 250 }];
         let out = strict_fold(false, opening, &[receipt(9, 5, 500), deplete(10, 5, 0)]);
         assert_eq!(out.costings[0].authoritative_unit_cost, 50);
         assert_eq!(out.costings[0].draws[0].layer_trx_line_id, 7);
-        assert_eq!(out.layers, vec![StrictLayer { layer_id: 9, qty: 5, unit_cost: 500 }]);
+        assert_eq!(out.layers, vec![StrictLayer { layer_id: 9, qty: 5, value: 2500 }]);
     }
 
     /// Oracle §1b vignette A: the backdated cheaper receipt. In business order
@@ -298,7 +297,7 @@ mod tests {
         let c = &out.costings[0];
         assert_eq!(c.authoritative_unit_cost, 60);
         assert_eq!(c.uncovered_qty, 5);
-        assert_eq!(c.draws, vec![LayerDraw { layer_trx_line_id: 1, qty: 10, unit_cost: 50 }]);
+        assert_eq!(c.draws, vec![LayerDraw { layer_trx_line_id: 1, qty: 10, value: 500 }]);
     }
 
     /// Issue 10 from an empty pool, then receive 10 at 100: nothing is on
@@ -310,7 +309,7 @@ mod tests {
             let c = &out.costings[0];
             assert_eq!(c.authoritative_unit_cost, 100);
             assert_eq!(c.uncovered_qty, 0);
-            assert_eq!(c.draws, vec![LayerDraw { layer_trx_line_id: 2, qty: 10, unit_cost: 100 }]);
+            assert_eq!(c.draws, vec![LayerDraw { layer_trx_line_id: 2, qty: 10, value: 1000 }]);
             assert!(out.layers.is_empty());
             assert_eq!(open_shortage(&out.costings), (0, 0));
         }
@@ -333,7 +332,7 @@ mod tests {
         assert_eq!(filled.costings[0].authoritative_unit_cost, 120);
         assert_eq!(filled.costings[0].draws.len(), 3);
         assert_eq!(open_shortage(&filled.costings), (0, 0));
-        assert_eq!(filled.layers, vec![StrictLayer { layer_id: 4, qty: 5, unit_cost: 200 }]);
+        assert_eq!(filled.layers, vec![StrictLayer { layer_id: 4, qty: 5, value: 1000 }]);
     }
 
     #[test]
@@ -375,5 +374,53 @@ mod tests {
         let a = strict_fold(false, vec![], &events);
         let b = strict_fold(false, vec![], &events);
         assert_eq!(a, b);
+    }
+
+    /// A receipt of 3 units worth 1,000, issued one by one.
+    #[test]
+    fn the_last_draw_takes_the_rest_of_the_layer() {
+        for newest_first in [false, true] {
+            let receipt = StrictEvent { trx_line_id: 1, qty: 3, unit_cost: 0, value: 1000 };
+            let events = [receipt, deplete(2, 1, 0), deplete(3, 1, 0), deplete(4, 1, 0)];
+            let out = strict_fold(newest_first, vec![], &events);
+            let values: Vec<i128> = out.costings.iter().map(|c| c.authoritative_value).collect();
+            assert_eq!(values, [333, 334, 333]);
+            assert!(out.layers.is_empty());
+        }
+    }
+
+    /// Every stream of five small entries: no value appears or disappears, an
+    /// empty pool has none, and a pass that starts at any checkpoint without a
+    /// shortage gives the same result.
+    #[test]
+    fn every_small_stream_conserves_value_and_resumes() {
+        const KINDS: [(i64, i128); 6] = [(1, 1), (3, 10), (3, 0), (-1, 0), (-2, 0), (-4, 0)];
+        for code in 0..KINDS.len().pow(5) {
+            let events: Vec<StrictEvent> = (0..5)
+                .map(|i| {
+                    let (qty, value) = KINDS[code / KINDS.len().pow(i) % KINDS.len()];
+                    let unit_cost = if qty < 0 { 3 } else { 0 };
+                    StrictEvent { trx_line_id: i as i64 + 1, qty, unit_cost, value }
+                })
+                .collect();
+            for newest_first in [false, true] {
+                let whole = strict_fold(newest_first, vec![], &events);
+                let (_, short) = open_shortage(&whole.costings);
+                let received: i128 = events.iter().map(|e| e.value).sum();
+                let issued: i128 = whole.costings.iter().map(|c| c.authoritative_value).sum();
+                let stock: i128 = whole.layers.iter().map(|l| l.value).sum();
+                assert_eq!(received, issued - short + stock, "{events:?}");
+                assert!(whole.layers.iter().all(|l| l.qty > 0 && l.value >= 0), "{events:?}");
+                for cut in 1..events.len() {
+                    let first = strict_fold(newest_first, vec![], &events[..cut]);
+                    if open_shortage(&first.costings).0 > 0 {
+                        continue;
+                    }
+                    let rest = strict_fold(newest_first, first.layers, &events[cut..]);
+                    let costings = [first.costings, rest.costings].concat();
+                    assert_eq!((costings, rest.layers), (whole.costings.clone(), whole.layers.clone()));
+                }
+            }
+        }
     }
 }

@@ -15,6 +15,7 @@ use chrono::{DateTime, Utc};
 
 use crate::error::LedgerError;
 use crate::method::PoolMethod;
+use crate::numeric::banker_div;
 use crate::plan::{
     PlanResult, PoolStateMutation, PostingEventType, PostingLineRequest, TrxLineOutput,
     TrxLineRequest,
@@ -64,11 +65,14 @@ fn receipt(
         .checked_add(line.qty)
         .ok_or_else(|| overflow(format!("specific receipt qty on pool {}", line.pool_id)))?;
 
+    // The pool was empty, so the layer and the aggregate both hold this receipt.
+    let unit_cost = banker_div(line.value as i128, line.qty);
     let trx_line_idx = result.trx_lines.len();
     result.trx_lines.push(TrxLineOutput {
         pool_id: line.pool_id,
         qty: line.qty,
-        unit_cost: line.unit_cost,
+        unit_cost,
+        value: Some(line.value),
         source_trx_line_id: None,
         line_type: line.line_type,
         source_id: line.source_id,
@@ -77,36 +81,25 @@ fn receipt(
 
     // Materialize the layer. layer_id = this receipt's trx_line.id, resolved by
     // the caller from INSERT ... RETURNING (the idx points at trx_lines).
-    let layer_value_sum: i64 = (line.qty as i128 * line.unit_cost as i128)
-        .try_into()
-        .map_err(|_| overflow(format!("specific layer value_sum on pool {}", line.pool_id)))?;
     result.pool_state_mutations.push(PoolStateMutation::InsertLayer {
         pool_id: line.pool_id,
         layer_trx_line_idx: trx_line_idx,
         qty: line.qty,
-        unit_cost: line.unit_cost,
-        value_sum: layer_value_sum,
+        unit_cost,
+        value_sum: line.value,
     });
-    // Aggregate qty tracking (unit_cost + value_sum mirror are informational for
-    // specific: book value = qty * the single layer's cost).
-    let value_sum: i64 = (new_qty as i128 * line.unit_cost as i128)
-        .try_into()
-        .map_err(|_| overflow(format!("specific receipt value_sum on pool {}", line.pool_id)))?;
     result.pool_state_mutations.push(PoolStateMutation::UpsertAggregate {
         pool_id: line.pool_id,
         qty: new_qty,
-        unit_cost: line.unit_cost,
-        value_sum,
+        unit_cost,
+        value_sum: line.value,
     });
-    snapshot.put_aggregate(line.pool_id, new_qty, line.unit_cost, value_sum);
+    snapshot.put_aggregate(line.pool_id, new_qty, unit_cost, line.value);
 
-    let amount: i64 = (line.qty as i128 * line.unit_cost as i128)
-        .try_into()
-        .map_err(|_| overflow(format!("specific receipt amount on pool {}", line.pool_id)))?;
     result.posting_lines.push(PostingLineRequest {
         trx_line_idx,
         event_type: PostingEventType::InventoryReceipt,
-        amount,
+        amount: line.value,
         debit_account,
         credit_account,
         posted_at,
@@ -163,6 +156,7 @@ fn deplete(
         pool_id: line.pool_id,
         qty: line.qty,
         unit_cost: layer.unit_cost,
+        value: None,
         source_trx_line_id: Some(layer.layer_id), // consumes this specific layer
         line_type: line.line_type,
         source_id: line.source_id,
@@ -174,14 +168,10 @@ fn deplete(
         pool_id: line.pool_id,
         layer_id: layer.layer_id,
     });
-    // Aggregate qty decrement (cannot go below zero — guarded by the check above
-    // plus the aggregate invariant).
-    let (agg_qty, agg_uc, _agg_vs, _) = snapshot.read_aggregate(line.pool_id);
+    // Aggregate decrement by the whole layer.
+    let (agg_qty, agg_uc, agg_vs, _) = snapshot.read_aggregate(line.pool_id);
     let new_agg_qty = (agg_qty - qty_to_deplete).max(0);
-    // K=1 full consumption empties the pool: book value follows qty to 0.
-    let new_value_sum: i64 = (new_agg_qty as i128 * agg_uc as i128)
-        .try_into()
-        .map_err(|_| overflow(format!("specific deplete value_sum on pool {}", line.pool_id)))?;
+    let new_value_sum = agg_vs - layer.value_sum;
     result.pool_state_mutations.push(PoolStateMutation::UpsertAggregate {
         pool_id: line.pool_id,
         qty: new_agg_qty,
@@ -196,13 +186,10 @@ fn deplete(
     }
     snapshot.put_aggregate(line.pool_id, new_agg_qty, agg_uc, new_value_sum);
 
-    let amount: i64 = (qty_to_deplete as i128 * layer.unit_cost as i128)
-        .try_into()
-        .map_err(|_| overflow(format!("specific deplete amount on pool {}", line.pool_id)))?;
     result.posting_lines.push(PostingLineRequest {
         trx_line_idx,
         event_type: PostingEventType::InventoryDepletion,
-        amount,
+        amount: layer.value_sum,
         debit_account,
         credit_account,
         posted_at,

@@ -89,10 +89,9 @@ pub struct TrxLineRequest {
     pub source_id: Option<i64>,
     /// Signed: positive = receipt, negative = depletion.
     pub qty: i64,
-    /// Caller-supplied actual cost. For receipts this is the asserted unit cost.
-    /// For WAC depletions plan_apply overrides the recorded cost with the
-    /// running average; for STD it uses the standard cost.
-    pub unit_cost: i64,
+    /// The total value of a receipt, or the signed value of a manual adjustment.
+    /// 0 on a depletion, which takes its cost from the pool.
+    pub value: i64,
     /// The shipment that a transfer receipt receives. None on other lines.
     pub shipment_line_id: Option<i64>,
 }
@@ -103,9 +102,11 @@ pub struct TrxLineOutput {
     pub pool_id: i64,
     /// Signed (positive receipt / negative depletion).
     pub qty: i64,
-    /// Recorded cost: actual for receipts; the running average for WAC
-    /// depletions; standard for STD; the layer's cost for specific.
+    /// Recorded cost: value divided by quantity for receipts; the running average
+    /// for WAC depletions; standard for STD; the layer's cost for specific.
     pub unit_cost: i64,
+    /// The total value of a receipt. None on a depletion.
+    pub value: Option<i64>,
     /// Set only for depletions against a specific receipt layer (specific-id):
     /// the originating receipt's trx_line.id (= the layer's `layer_id`). NULL for
     /// WAC/STD; FIFO/LIFO per-layer linkage is the recalc engine's
@@ -132,8 +133,7 @@ pub enum PoolStateMutation {
     /// New materialized layer (specific receipt). The layer's `layer_id` is the
     /// receipt's trx_line.id, unknown until INSERT — `layer_trx_line_idx` indexes
     /// into `PlanResult.trx_lines`; the caller resolves it from RETURNING.
-    /// `value_sum` is the layer's book value (`qty*unit_cost`), stored so every
-    /// pool_state row carries a non-null value_sum (acct-0qps).
+    /// `value_sum` is the value of the receipt, and `unit_cost` is derived from it.
     InsertLayer {
         pool_id: i64,
         layer_trx_line_idx: usize,

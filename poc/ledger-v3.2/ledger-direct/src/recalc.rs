@@ -186,7 +186,7 @@ struct Scanned {
     posted_at: String,
     /// The value of a receipt or of a manual average cost adjustment, else 0.
     value: i128,
-    /// A transfer receipt. `unit_cost` is what the line records, and `value` is
+    /// A transfer receipt. The line records the value at submission, and `value` is
     /// its share of the shipment's latest cost.
     transfer_receipt: bool,
     /// `average_range_start` of an average cost entry.
@@ -338,7 +338,8 @@ pub(crate) fn run_claimed_pass(claim: &Claim) -> PassOutcome {
             .map(|s| StrictEvent {
                 trx_line_id: s.id,
                 qty: s.qty,
-                unit_cost: if s.transfer_receipt { s.receipt_unit_cost() } else { s.unit_cost },
+                unit_cost: if s.qty < 0 { s.unit_cost } else { 0 },
+                value: s.value,
             })
             .collect();
         let opening = if full_replay { Vec::new() } else { hydrate_layers(claim.pool_id) };
@@ -362,7 +363,7 @@ pub(crate) fn run_claimed_pass(claim: &Claim) -> PassOutcome {
             depletion_trx_line_id: s.id,
             qty: s.qty,
             observed_unit_cost: s.unit_cost,
-            authoritative_unit_cost: s.receipt_unit_cost(),
+            authoritative_unit_cost: banker_div(s.value, s.qty),
             authoritative_value: s.value,
             uncovered_qty: 0,
             draws: Vec::new(),
@@ -501,12 +502,6 @@ pub(crate) fn run_claimed_pass(claim: &Claim) -> PassOutcome {
         requeued,
         escalated: None,
         circle: None,
-    }
-}
-
-impl Scanned {
-    fn receipt_unit_cost(&self) -> i64 {
-        banker_div(self.value, self.qty)
     }
 }
 
@@ -1224,7 +1219,7 @@ pub(crate) fn drop_queue_row(pool_id: i64) {
 fn hydrate_layers(pool_id: i64) -> Vec<StrictLayer> {
     Spi::connect(|client| -> Result<Vec<StrictLayer>, pgrx::spi::Error> {
         let mut t = client.select(
-            "SELECT s.layer_id, s.qty, s.unit_cost \
+            "SELECT s.layer_id, s.qty, s.value_sum \
                FROM pool_state s \
                JOIN trx_line t ON t.id = s.layer_id \
               WHERE s.pool_id = $1 AND s.layer_id > 0 \
@@ -1237,7 +1232,7 @@ fn hydrate_layers(pool_id: i64) -> Vec<StrictLayer> {
             out.push(StrictLayer {
                 layer_id: row.get::<i64>(1)?.expect("pool_state.layer_id NOT NULL"),
                 qty: row.get::<i64>(2)?.expect("pool_state.qty NOT NULL"),
-                unit_cost: row.get::<i64>(3)?.expect("pool_state.unit_cost NOT NULL"),
+                value: row.get::<i64>(3)?.expect("pool_state.value_sum NOT NULL") as i128,
             });
         }
         Ok(out)
@@ -1283,22 +1278,14 @@ fn scan_events(pool_id: i64, from: &ScanFrom) -> Vec<Scanned> {
         )?;
         let mut out = Vec::new();
         while let Some(row) = t.next() {
-            let qty = row.get::<i64>(2)?.expect("trx_line.qty NOT NULL");
-            let unit_cost = row.get::<i64>(3)?.expect("trx_line.unit_cost NOT NULL");
-            let transfer_receipt = row.get::<bool>(8)?.expect("IS NOT NULL is NOT NULL");
-            let own_value = row.get::<i64>(6)?.expect("value NOT NULL") as i128;
             out.push(Scanned {
                 id: row.get::<i64>(1)?.expect("trx_line.id NOT NULL"),
-                qty,
-                unit_cost,
+                qty: row.get::<i64>(2)?.expect("trx_line.qty NOT NULL"),
+                unit_cost: row.get::<i64>(3)?.expect("trx_line.unit_cost NOT NULL"),
                 line_type: row.get::<String>(4)?.expect("trx_line.line_type NOT NULL"),
                 posted_at: row.get::<String>(5)?.expect("trx_line.posted_at NOT NULL"),
-                value: if qty > 0 && !transfer_receipt {
-                    qty as i128 * unit_cost as i128
-                } else {
-                    own_value
-                },
-                transfer_receipt,
+                value: row.get::<i64>(6)?.expect("value NOT NULL") as i128,
+                transfer_receipt: row.get::<bool>(8)?.expect("IS NOT NULL is NOT NULL"),
                 range: row.get::<String>(7)?,
             });
         }
@@ -1310,8 +1297,9 @@ fn scan_events(pool_id: i64, from: &ScanFrom) -> Vec<Scanned> {
 }
 
 /// What the journal carries per depletion or transfer receipt: its
-/// max-generation `cost_settlement` row, else the cost leg that the hot path
-/// posted. A line with neither is absent.
+/// max-generation `cost_settlement` row, else the value of the receipt or the cost
+/// leg of the depletion. A FIFO or LIFO depletion has neither before its first
+/// settlement, and is absent.
 fn load_priors<'a>(costings: impl Iterator<Item = &'a DepletionCosting>) -> HashMap<i64, Prior> {
     let ids: Vec<i64> = costings.map(|c| c.depletion_trx_line_id).collect();
     if ids.is_empty() {
@@ -1321,10 +1309,12 @@ fn load_priors<'a>(costings: impl Iterator<Item = &'a DepletionCosting>) -> Hash
         let mut out = HashMap::new();
         for (sql, settled) in [
             (
-                "SELECT p.trx_line_id, t.unit_cost, p.amount \
-                   FROM posting_line p JOIN trx_line t ON t.id = p.trx_line_id \
-                  WHERE p.trx_line_id = ANY($1::bigint[]) \
-                    AND p.event_type IN ('inventory_depletion', 'inventory_receipt')",
+                "SELECT t.id, t.unit_cost, COALESCE(t.value_amount, p.amount) \
+                   FROM trx_line t \
+                   LEFT JOIN posting_line p \
+                     ON p.trx_line_id = t.id AND p.event_type = 'inventory_depletion' \
+                  WHERE t.id = ANY($1::bigint[]) \
+                    AND (t.value_amount IS NOT NULL OR p.id IS NOT NULL)",
                 false,
             ),
             (
@@ -1365,13 +1355,13 @@ fn write_generation(pool_id: i64, generation: i64, pending: &[Pending]) -> usize
     let mut dep_ids = Vec::new();
     let mut layer_ids = Vec::new();
     let mut qtys = Vec::new();
-    let mut costs = Vec::new();
+    let mut values = Vec::new();
     for p in pending {
         for d in &p.costing.draws {
             dep_ids.push(p.costing.depletion_trx_line_id);
             layer_ids.push(d.layer_trx_line_id);
             qtys.push(d.qty);
-            costs.push(d.unit_cost);
+            values.push(value_i64(d.value, pool_id));
         }
     }
 
@@ -1382,15 +1372,15 @@ fn write_generation(pool_id: i64, generation: i64, pending: &[Pending]) -> usize
         if !dep_ids.is_empty() {
             client.update(
                 "INSERT INTO cost_layer_consumption \
-                        (depletion_trx_line_id, layer_trx_line_id, recalc_generation, qty, unit_cost) \
-                 SELECT u.d, u.l, $5, u.q, u.c \
-                   FROM UNNEST($1::bigint[], $2::bigint[], $3::bigint[], $4::bigint[]) AS u(d, l, q, c)",
+                        (depletion_trx_line_id, layer_trx_line_id, recalc_generation, qty, value) \
+                 SELECT u.d, u.l, $5, u.q, u.v \
+                   FROM UNNEST($1::bigint[], $2::bigint[], $3::bigint[], $4::bigint[]) AS u(d, l, q, v)",
                 None,
                 &[
                     dep_ids.into(),
                     layer_ids.into(),
                     qtys.into(),
-                    costs.into(),
+                    values.into(),
                     generation.into(),
                 ],
             )?;
@@ -1604,7 +1594,7 @@ fn pair_for(accounts: &ledger_core::PostingAccounts, line_type: &str) -> (i64, i
 fn materialize_layers(pool_id: i64, layers: &[StrictLayer]) {
     let layer_ids: Vec<i64> = layers.iter().map(|l| l.layer_id).collect();
     let qtys: Vec<i64> = layers.iter().map(|l| l.qty).collect();
-    let costs: Vec<i64> = layers.iter().map(|l| l.unit_cost).collect();
+    let values: Vec<i64> = layers.iter().map(|l| value_i64(l.value, pool_id)).collect();
     Spi::connect_mut(|client| -> Result<(), pgrx::spi::Error> {
         client.update(
             "DELETE FROM pool_state WHERE pool_id = $1 AND layer_id > 0",
@@ -1614,10 +1604,10 @@ fn materialize_layers(pool_id: i64, layers: &[StrictLayer]) {
         if !layer_ids.is_empty() {
             client.update(
                 "INSERT INTO pool_state (pool_id, layer_id, qty, unit_cost, value_sum) \
-                 SELECT $1, u.l, u.q, u.c, (u.q::numeric * u.c::numeric)::bigint \
-                   FROM UNNEST($2::bigint[], $3::bigint[], $4::bigint[]) AS u(l, q, c)",
+                 SELECT $1, u.l, u.q, banker_div(u.v::numeric, u.q), u.v \
+                   FROM UNNEST($2::bigint[], $3::bigint[], $4::bigint[]) AS u(l, q, v)",
                 None,
-                &[pool_id.into(), layer_ids.into(), qtys.into(), costs.into()],
+                &[pool_id.into(), layer_ids.into(), qtys.into(), values.into()],
             )?;
         }
         Ok(())

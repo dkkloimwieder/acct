@@ -3,10 +3,9 @@
 //! pool_state has exactly one row per pool at `layer_id = 0` carrying total
 //! `qty`, the cumulative book value `value_sum`, and the running-average
 //! `unit_cost` derived from them as `banker_div(value_sum, qty)`. Receipts
-//! accumulate `value_sum += qty × unit_cost` exactly (i128 product, no
-//! intermediate rounding); the average is a rounded view of `value_sum`, not an
+//! add their total value to `value_sum` exactly; the average is a rounded view of `value_sum`, not an
 //! independent accumulator, so a receipts-only pool's final unit_cost is exactly
-//! `banker_div(Σ qty×cost, Σ qty)` and order-independent (§3.0/§3.1).
+//! `banker_div(Σ value, Σ qty)` and order-independent (§3.0/§3.1).
 //!
 //! An issue takes its share of the book value, `value_sum × issue qty / pool
 //! qty`, rounded once (design-v3.2 §3.3). It never multiplies the rounded
@@ -23,7 +22,7 @@ use chrono::{DateTime, Utc};
 
 use crate::error::LedgerError;
 use crate::method::PoolMethod;
-use crate::numeric::banker_div;
+use crate::numeric::{banker_div, take_share};
 use crate::plan::{
     PlanResult, PoolStateMutation, PostingEventType, PostingLineRequest, TrxLineOutput,
     TrxLineRequest,
@@ -127,11 +126,8 @@ pub fn average_fold<'a>(opening: AverageStock, events: &[AverageEvent<'a>]) -> A
                 let Some(&idx) = short.front() else { break };
                 let c = &mut costings[idx];
                 let take = available.min(c.uncovered_qty);
-                let share = banker_div(value * take as i128, available) as i128;
-                c.authoritative_value += share;
+                c.authoritative_value += take_share(&mut available, &mut value, take);
                 c.uncovered_qty -= take;
-                value -= share;
-                available -= take;
                 if c.uncovered_qty == 0 {
                     short.pop_front();
                 }
@@ -156,13 +152,7 @@ pub fn average_fold<'a>(opening: AverageStock, events: &[AverageEvent<'a>]) -> A
         for ev in range.iter().filter(|ev| ev.qty < 0) {
             let qty = ev.qty.unsigned_abs() as i64;
             let take = qty.min(stock.qty);
-            let share = if take == 0 {
-                0
-            } else {
-                banker_div(stock.value * take as i128, stock.qty) as i128
-            };
-            stock.qty -= take;
-            stock.value -= share;
+            let share = take_share(&mut stock.qty, &mut stock.value, take);
             if take < qty {
                 short.push_back(costings.len());
             }
@@ -236,12 +226,12 @@ pub(crate) fn aggregate_receipt(
         .ok_or_else(|| overflow(format!("receipt qty on pool {}", line.pool_id)))?;
 
     // value_sum accumulates the EXACT book value (§3.0): old book value plus this
-    // receipt's qty*cost. The i128 cast is mandatory — i64*i64 overflows here. The
+    // receipt's value. The
     // running-average unit_cost is then DERIVED from the exact value_sum, never
     // re-rounded off the prior (already-rounded) average — so a receipts-only pool
-    // lands unit_cost == banker_div(Σ qty*cost, Σ qty), exact and order-independent.
+    // lands unit_cost == banker_div(Σ value, Σ qty), exact and order-independent.
     let new_value_sum_i128: i128 =
-        (old_value_sum as i128) + (line.qty as i128) * (line.unit_cost as i128);
+        old_value_sum as i128 + line.value as i128;
     let new_value_sum: i64 = new_value_sum_i128
         .try_into()
         .map_err(|_| overflow(format!("receipt value_sum on pool {}", line.pool_id)))?;
@@ -254,7 +244,8 @@ pub(crate) fn aggregate_receipt(
     result.trx_lines.push(TrxLineOutput {
         pool_id: line.pool_id,
         qty: line.qty,
-        unit_cost: line.unit_cost, // receipts record the actual asserted cost
+        unit_cost: banker_div(line.value as i128, line.qty),
+        value: Some(line.value),
         source_trx_line_id: None,
         line_type: line.line_type,
         source_id: line.source_id,
@@ -269,13 +260,10 @@ pub(crate) fn aggregate_receipt(
     });
     snapshot.put_aggregate(line.pool_id, new_qty, new_unit_cost, new_value_sum);
 
-    let amount = (line.qty as i128 * line.unit_cost as i128)
-        .try_into()
-        .map_err(|_| overflow(format!("receipt amount on pool {}", line.pool_id)))?;
     result.posting_lines.push(PostingLineRequest {
         trx_line_idx,
         event_type: PostingEventType::InventoryReceipt,
-        amount,
+        amount: line.value,
         debit_account,
         credit_account,
         posted_at,
@@ -319,6 +307,7 @@ pub(crate) fn aggregate_deplete(
         pool_id: line.pool_id,
         qty: line.qty,
         unit_cost: current_unit_cost.max(0),
+        value: None,
         source_trx_line_id: None,
         line_type: line.line_type,
         source_id: line.source_id,

@@ -46,8 +46,8 @@ pub async fn reset(pool: &PgPool) -> Result<(), sqlx::Error> {
 /// [today − period_back_days, today].
 pub async fn seed(pool: &PgPool, n_pools: i64, period_back_days: i64) -> Result<(), sqlx::Error> {
     sqlx::query(
-        "INSERT INTO sku (id, code, name) \
-         SELECT g, 'SKU-' || g, 'Bench SKU ' || g FROM generate_series(1, $1) g \
+        "INSERT INTO sku (id, code, name, stock_unit) \
+         SELECT g, 'SKU-' || g, 'Bench SKU ' || g, 'each' FROM generate_series(1, $1) g \
          ON CONFLICT DO NOTHING",
     )
     .bind(n_pools)

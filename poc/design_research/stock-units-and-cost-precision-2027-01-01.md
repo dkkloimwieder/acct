@@ -1,6 +1,7 @@
 # Stock units and cost precision: research and options
 
-Status: research and options. The owner did not decide yet. No code changed.
+Status: the owner accepted options 1A, 2A and 3A with the 10 rules on 2027-01-01. The costing rules are built:
+see `design-v3.2.md` section 3.4. The problem below describes the code before that change.
 Issue: `acct-zrju.18`. Related: `acct-zrju.13`.
 
 ## The problem
@@ -117,7 +118,7 @@ The step of a standard cost is 0.000001 for one stock unit. The choice of the st
 | 0.0001 | 0.5% |
 | 0.00001 | 5% |
 
-## Proposed rules
+## Accepted rules
 
 1. Each item has one stock unit. The ledger stores its name with the item.
 2. A quantity is a whole number of stock units. The stock unit is the smallest step in which the item moves.

@@ -158,6 +158,9 @@ racing the claim, which is precisely the soak's contribution.
 
 ## 6. Verify subtlety: the exact-empty flush wipes engine corrections
 
+> This section describes the code of the measured run. Since `acct-zrju.18` the hot path has no exact-empty flush, and
+> all values are exact. V2 compares every pool, and `v2_skipped_flush_wiped` does not exist. See design-v3.2 §3.4.
+
 At-scale finding the per-case property nets could not reach: the FL hot path's exact-empty flush
 (`qty − Δ = 0` ⇒ `value_sum := 0`) **discards whatever aggregate value corrections the recalc
 engine had folded in before it**. The offline identity `value_sum == commit-order fold − settlement

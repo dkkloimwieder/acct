@@ -37,7 +37,7 @@ fn inventory(location: i64) -> i64 {
 
 #[derive(Clone, Debug)]
 enum Op {
-    Receipt { at: i64, day: u32, qty: i64, unit_cost: i64 },
+    Receipt { at: i64, day: u32, qty: i64, value: i64 },
     Issue { at: i64, day: u32, percent: i64 },
     Ship { at: i64, day: u32, percent: i64 },
     /// Receive a part of an open shipment, some days later.
@@ -50,8 +50,8 @@ fn op_strategy() -> impl Strategy<Value = Op> {
     let at = proptest::sample::select(&LOCATIONS[..]);
     let percent = prop_oneof![Just(100i64), 1i64..=100];
     prop_oneof![
-        4 => (at.clone(), 0u32..15, 1i64..=40, 0i64..=300)
-            .prop_map(|(at, day, qty, unit_cost)| Op::Receipt { at, day, qty, unit_cost }),
+        4 => (at.clone(), 0u32..15, 1i64..=40, 0i64..=9_000)
+            .prop_map(|(at, day, qty, value)| Op::Receipt { at, day, qty, value }),
         3 => (at.clone(), 0u32..15, percent.clone())
             .prop_map(|(at, day, percent)| Op::Issue { at, day, percent }),
         3 => (at.clone(), 0u32..15, percent.clone())
@@ -71,7 +71,7 @@ fn stamp(day: u32, op: usize) -> String {
 
 #[derive(Clone, Copy)]
 enum Kind {
-    Receipt { unit_cost: i64 },
+    Receipt { value: i64 },
     Issue,
     Ship,
     /// The index of the shipment in the record.
@@ -130,9 +130,9 @@ impl Record {
                     match e.kind {
                         Kind::Issue => post(COGS_ACCT, day, -value),
                         Kind::Ship => post(TRANSIT_ACCT, day, -value),
-                        Kind::Receipt { unit_cost } => {
-                            post(AP_ACCT, day, -e.qty * unit_cost);
-                            post(VAR_ACCT, day, e.qty * unit_cost - value);
+                        Kind::Receipt { value: paid } => {
+                            post(AP_ACCT, day, -paid);
+                            post(VAR_ACCT, day, paid - value);
                         }
                         Kind::Arrive { shipment } => {
                             let sent = &self.entries[shipment];
@@ -190,7 +190,7 @@ async fn apply(pool: &PgPool, record: &mut Record, closed: bool, op_no: usize, o
             assert_eq!(res.is_err(), closed && day < JULY, "S3 {op:?}");
             return;
         }
-        Op::Receipt { at, day, qty, unit_cost } => (Kind::Receipt { unit_cost }, at, day, qty),
+        Op::Receipt { at, day, qty, value } => (Kind::Receipt { value }, at, day, qty),
         Op::Issue { at, day, percent } | Op::Ship { at, day, percent } => {
             let qty = record.stock(at) * percent / 100;
             if qty == 0 {
@@ -215,8 +215,9 @@ async fn apply(pool: &PgPool, record: &mut Record, closed: bool, op_no: usize, o
     let time = if op_no.is_multiple_of(4) && !matches!(kind, Kind::Arrive { .. }) { 0 } else { op_no };
     let when = stamp(day, time);
     let res = match kind {
-        Kind::Receipt { unit_cost } => {
-            submit_line(pool, "po_receipt", id, &when, line(at, "po_receipt_line", qty, unit_cost)).await
+        Kind::Receipt { value } => {
+            let line = value_line(at, "po_receipt_line", qty, value);
+            submit_line(pool, "po_receipt", id, &when, line).await
         }
         Kind::Issue => {
             submit_line(pool, "inv_adjustment", id, &when, line(at, "inv_adjustment_line", qty, 0)).await

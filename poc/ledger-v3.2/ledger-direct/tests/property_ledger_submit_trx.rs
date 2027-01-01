@@ -6,10 +6,10 @@
 //!
 //!   I1  every trx has ≥ 1 trx_line (one submission per op; failures roll the
 //!       whole submission back, so trx count == successful ops)
-//!   I2  posting amounts (variance legs excluded) — receipts and std issues
-//!       post |qty| × trx_line.unit_cost; a wac issue posts its share of the
-//!       pool value, value × issue qty / pool qty, so the amounts equal an
-//!       independent replay
+//!   I2  posting amounts — the payables account has exactly the value of the
+//!       receipts, a std line posts |qty| × standard cost, and a wac issue posts
+//!       its share of the pool value, value × issue qty / pool qty, so the
+//!       amounts equal an independent replay
 //!   I3  aggregate qty == Σ signed trx_line.qty
 //!   I4  zero layer rows (these methods never materialize layers on the hot
 //!       path; layers are specific's and, later, recalc's)
@@ -44,7 +44,7 @@ const STD_COST: i64 = 50;
 
 #[derive(Clone, Debug)]
 enum Op {
-    Receipt { qty: i64, unit_cost: i64 },
+    Receipt { qty: i64, value: i64 },
     Deplete { qty: i64 },
     /// Issue all the stock on hand (skipped when there is none).
     DepleteAll,
@@ -52,7 +52,7 @@ enum Op {
 
 fn op_strategy() -> impl Strategy<Value = Op> {
     prop_oneof![
-        (1i64..=50, 1i64..=100).prop_map(|(qty, unit_cost)| Op::Receipt { qty, unit_cost }),
+        (1i64..=50, 0i64..=4_000).prop_map(|(qty, value)| Op::Receipt { qty, value }),
         (1i64..=60).prop_map(|qty| Op::Deplete { qty }),
         Just(Op::DepleteAll),
     ]
@@ -75,6 +75,7 @@ async fn run_case(pool: &PgPool, method: &str, ops: &[Op]) {
     let strict = matches!(method, "wac" | "std");
     let mut expected_qty: i64 = 0;
     let mut expected_value: i64 = 0;
+    let mut received: i64 = 0;
     let mut expected_issues: Vec<i64> = Vec::new();
     let mut successes: i64 = 0;
 
@@ -87,17 +88,18 @@ async fn run_case(pool: &PgPool, method: &str, ops: &[Op]) {
         };
         match op {
             Op::DepleteAll => unreachable!("resolved above"),
-            Op::Receipt { qty, unit_cost } => {
+            Op::Receipt { qty, value } => {
                 submit(
                     pool,
                     "po_receipt",
                     source_id,
-                    json!([line(f.pool_id, "po_receipt_line", qty, unit_cost)]),
+                    json!([value_line(f.pool_id, "po_receipt_line", qty, value)]),
                 )
                 .await
                 .unwrap_or_else(|e| panic!("receipt must succeed ({method}, op {i}): {e}"));
                 expected_qty += qty;
-                expected_value += qty * if method == "std" { STD_COST } else { unit_cost };
+                expected_value += if method == "std" { qty * STD_COST } else { value };
+                received += value;
                 successes += 1;
             }
             Op::Deplete { qty } => {
@@ -160,18 +162,17 @@ async fn run_case(pool: &PgPool, method: &str, ops: &[Op]) {
         );
     }
 
-    // I2 — receipt/depletion posting amounts tie to their line.
-    assert_eq!(
-        count(
-            pool,
-            "SELECT count(*) FROM posting_line p JOIN trx_line t ON t.id = p.trx_line_id \
-              WHERE p.event_type = 'inventory_receipt' \
-                AND p.amount <> t.qty * t.unit_cost"
-        )
-        .await,
-        0,
-        "I2 receipt amount identity"
-    );
+    // I2 — the receipts and the issues post their exact values.
+    let payable: i64 = sqlx::query_scalar(
+        "SELECT COALESCE(sum(CASE WHEN credit_account = $1 THEN amount \
+                                  WHEN debit_account = $1 THEN -amount END), 0)::bigint \
+           FROM posting_line",
+    )
+    .bind(AP_ACCT)
+    .fetch_one(pool)
+    .await
+    .unwrap();
+    assert_eq!(payable, if strict { received } else { 0 }, "I2 receipts ({method})");
     let issues: Vec<i64> = sqlx::query_scalar(
         "SELECT amount FROM posting_line WHERE event_type = 'inventory_depletion' ORDER BY id",
     )

@@ -1,8 +1,9 @@
 //! Numeric helpers for ledger-core (design-v3.1 §3.0).
 //!
-//! All monetary values and quantities are BIGINT at 1e-6 fixed precision. Every
+//! Monetary values are BIGINT at 1e-6 fixed precision. Quantities are whole numbers
+//! of the item's stock unit (design-v3.2 §3.4). Every
 //! division goes through `banker_div`: the average derived from `value_sum`, and
-//! the share of value that a WAC issue takes. It uses banker's rounding
+//! the share of value that an issue takes ([`take_share`]). It uses banker's rounding
 //! (round-half-to-even) so that, over many fractional remainders, the rounding
 //! bias cancels to net-zero drift instead of accumulating.
 
@@ -42,6 +43,19 @@ pub fn banker_div(numerator: i128, denominator: i64) -> i64 {
     };
 
     i64::try_from(rounded).expect("banker_div: result overflows i64; pool value out of range")
+}
+
+/// Take `take` units out of a stock of `qty` units, with their share of its
+/// `value`, rounded once. The last unit takes all the value that is left.
+/// `take` must not be more than `qty`.
+pub(crate) fn take_share(qty: &mut i64, value: &mut i128, take: i64) -> i128 {
+    if take == 0 {
+        return 0;
+    }
+    let share = banker_div(*value * take as i128, *qty) as i128;
+    *qty -= take;
+    *value -= share;
+    share
 }
 
 #[cfg(test)]

@@ -29,14 +29,14 @@
 //!    aggregate first, so no physical event can commit on a swept pool until
 //!    this transaction resolves), drain to stream head, then true the
 //!    aggregate: `value_sum := Σ open-layer value − open shortage value` in
-//!    one statement whose `RETURNING old` yields the residue —
-//!    banker-rounding residue and the hot-path exact-empty flush — posted
+//!    one statement whose `RETURNING old` yields the residue. All
+//!    values are exact, so it is 0 unless the book value is wrong. It posts
 //!    as a single zero-qty `cost_adjustment_line` + `posting_line` against
 //!    `posting_account_map.variance_acct` (NULL ⇒ `MissingVarianceAccount`,
 //!    fail loud). The residue is only defined at full settlement, which is
 //!    why the sweep drains to head even when the period-scoped gate passed
 //!    (an unsettled next-period tail's provisional value is not separable
-//!    from the residue without replaying the hot-path fold).
+//!    from the residue).
 //! 4. **Fence + re-check + stamp** (the gate-to-stamp race, closed by
 //!    protocol with the admission trigger): take advisory `(32022, 0)` — the
 //!    global sentinel every physical insert holds the shared side of, which
@@ -785,7 +785,7 @@ fn gate_pools(end_date: &str) -> Vec<GatePool> {
                LEFT JOIN pool_settlement ps ON ps.pool_id = p.id \
                LEFT JOIN LATERAL ( \
                    SELECT count(*)::bigint AS cnt, \
-                          COALESCE(sum(abs(t.qty) * t.unit_cost + COALESCE(abs(t.value_amount), 0)), 0)::bigint AS gross \
+                          COALESCE(sum(COALESCE(abs(t.value_amount), abs(t.qty) * t.unit_cost)), 0)::bigint AS gross \
                      FROM trx_line t \
                     WHERE t.pool_id = p.id \
                       AND t.line_type <> 'cost_adjustment_line' \

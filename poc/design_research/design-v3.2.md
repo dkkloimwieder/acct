@@ -1,7 +1,7 @@
 # design-v3.2: cost-ledger spec-of-record — the surviving architecture
 
 > **Status: spec-of-record.** This describes the v3.2 costing plane **as built** on `main` through
-> migration `0040` (see §2 for the migration high-water mark) and the `acct-1vur` hardening lane. It is
+> migration `0041` (see §2 for the migration high-water mark) and the `acct-1vur` hardening lane. It is
 > the authoritative description of the costing plane; the code is the implementation of this document,
 > not the other way round. Authoring work item: `acct-476a.1`.
 >
@@ -10,7 +10,8 @@
 > approved 13 rules for average cost on 2027-01-01. See
 > [`average-cost-design-proposal-2027-01-01.md`](average-cost-design-proposal-2027-01-01.md). The
 > moving weighted average (§3.3, §3a, §5.1b), the period weighted average (§5.1c) and the correction of
-> transfers (§5.1d) are built. The change of a standard cost (§5.1e) is built too.
+> transfers (§5.1d) are built. The change of a standard cost (§5.1e) is built too. The owner also
+> approved 10 rules for stock units and cost precision on 2027-01-01. The rules for this plane are built (§3.4).
 >
 > Decided inputs are consolidated **by reference** from design-v3.1 §16 (posture) / §17 (feed) / §18
 > (gate verdict) / §19 (recalc risk) / §20 (alternatives) / §3.7 (wire contract), and from
@@ -62,7 +63,7 @@ dominated at the gate — by SPIKE-A, SPIKE-B, and the §16 alt-C endpoint respe
 
 ## 2. Schema
 
-Thirty-nine migrations under `poc/ledger-v3.2/db/migrations/`, all applied to database `poc_v3_2`.
+Forty migrations under `poc/ledger-v3.2/db/migrations/`, all applied to database `poc_v3_2`.
 The sequence skips `0025`: it was reserved for the documentation-only migration that eventually landed
 as `0029`, and because `sqlx` refuses a version below the highest applied one the gap is permanent and
 harmless.
@@ -110,6 +111,7 @@ as new migrations, never as edits.
 | `0038` | Transfer receipt cost | `trx_line.shipment_line_id`: the shipment that a transfer receipt receives. `transfer_receipt_value()`: the share of the shipment cost that a receipt carries. Adds `circle_trx_line_id` to `pool_settlement` and the view `transfer_circles`. See §5.1d |
 | `0039` | Range change while closing | The range of an item can change from the first day of a period in state `closing`, which still takes entries. See §5.1d |
 | `0040` | Standard cost history | `standard_cost` keeps every standard cost with its start in `start_at`, and it is append-only. `standard_cost_at(sku_id, location_id, at)`: the cost that is valid at a time. A later standard cost needs its revaluation trx. The date guard of `0033` also covers the event `revaluation`. See §5.1e |
+| `0041` | Receipt value and stock unit | `sku.stock_unit`: the name of the unit of every quantity. It cannot change after the first entry. `trx_line.value_amount` also holds the total value of every receipt. `cost_layer_consumption.value` replaces its `unit_cost`. See §3.4 |
 
 Two schema properties are load-bearing rather than incidental:
 
@@ -161,6 +163,8 @@ be used, because pgrx re-reports any SQLSTATE outside its enum as `XX000`.
 | `SpecificPoolOccupied` | `23000` | A second receipt to an occupied specific pool (K = 1) |
 | `SpecificPartialDepletion` | `23000` | A depletion for less than a specific pool's whole layer |
 | `IsolationLevel` | `0A000` | A write, recalc or close call above READ COMMITTED (§7.2) |
+| `LineValue` | `22023` | A receipt without a total value, a negative value, or a value on a line that takes none (§3.4) |
+| `StockUnit` | `55000` | A change of the stock unit, or a deletion, of an item with entries (§3.4) |
 | `UnknownPool` | `42704` | A line references a `pool_id` with no `pool` row — the most caller-facing of the set |
 | `MethodMismatch` | `22000` | A FIFO/LIFO pool reached `plan_apply` — a dispatch bug; their costing is the engine's |
 | `MissingStandardCost` | `22000` | STD pool (or standard-basis FIFO/LIFO depletion) with no `standard_cost` row |
@@ -227,6 +231,44 @@ estimate is `posting_line.amount`, and `qty × unit_cost` can differ from it. Th
 depletion formula of design-v3.1 §3.1, and the comment on `value_sum` in migration `0003` that permits
 a negative value on strict pools.
 
+### 3.4 Stock units and the value of a receipt
+
+Owner decision of 2027-01-01, `acct-zrju.18` and `acct-zrju.13`. The research and the 10 rules are in
+[`stock-units-and-cost-precision-2027-01-01.md`](stock-units-and-cost-precision-2027-01-01.md).
+
+**Quantity.** Each item has one stock unit, and `sku.stock_unit` holds its name. A quantity is a whole number of
+stock units. The stock unit is the smallest step in which the item moves, for example one gram of steel. Only amounts
+of money are in millionths. This replaces design-v3.1 §3.0, which says that quantities are in millionths too.
+
+The stock unit cannot change after the first entry of the item, and such an item cannot be deleted. Both attempts
+fail with `StockUnit:` (SQLSTATE `55000`). A different unit needs a new item. The change waits for submissions under
+way. It does not search `ledger_inbox`, so a caller makes sure that no envelope of the item is still pending.
+
+**Value.** A receipt sends its total value, and the ledger stores and posts exactly that value. It does not accept a
+unit cost. `trx_line.unit_cost` of a receipt is the value divided by the quantity, rounded, and it is for display.
+Example: 3,000 kg for 1,000.00 is 3,000,000 g. The ledger posts 1,000.00 and shows 0.000333 for one gram.
+
+| Method | What takes the value out again |
+|---|---|
+| WAC | The share of the pool value (§3.3) |
+| FIFO / LIFO | The share of the layer value: `layer value left × quantity taken / layer quantity left`, rounded once. The issue that empties the layer takes the rest |
+| Specific | The one issue takes the whole layer value |
+| STD | The stock has the quantity × standard cost. The receipt posts the difference from its value to the variance account |
+
+A receipt that fills a shortage gives each short issue its share in the same way. So no method loses value: at the head
+of the stream, the value of the receipts is the value of the issues, plus the value of the stock, plus the purchase
+variance of STD. A standard cost stays a
+whole number of millionths for one stock unit.
+
+**Rules for documents.** These four rules belong to the port of the document layer, and the ledger cannot enforce
+them:
+
+- A document converts its quantity with the exact factor and rounds once. It keeps its own quantity, unit and factor.
+- If a line arrives in parts, each part is the converted total up to now minus the earlier parts. The same rule
+  divides the value.
+- A line whose quantity rounds to zero stock units fails.
+- A document converts its value to the currency of the ledger before it submits (§9, Q7).
+
 ### 3a. The `posted_at` write contract
 
 **The contract.** Every submission carries `posted_at`, which lands on every `trx_line` it writes.
@@ -262,8 +304,7 @@ recost floor and loop the pool. These rows are excluded from replay, from the ga
 **The accounting date of a correction is on its journal row.** `posting_line.posted_at` of a correction
 is the `posted_at` of the issue that it corrects, so the cost stays in the period of the issue. The
 close sweep dates its residue in the last instant of the period that it closes, because a residue
-belongs to a pool and not to one issue. The sweep settles the pool to the head of its stream, so the
-residue also contains the rounding of next-period issues that are already in the ledger. A period report reads `posting_line.posted_at`. An audit of the
+belongs to a pool and not to one issue. A period report reads `posting_line.posted_at`. An audit of the
 run reads `posting_line.created_at`, or the `posted_at` of the adjustment's `trx`. `0033` rejects a
 correction dated at or before the closed-period frontier.
 
@@ -306,10 +347,11 @@ seeded `accounting_period` bounds from a session-dependent `current_date`, now p
 
 ## 4. SPI surface
 
-Callers send **inventory facts only**: `(pool_id, line_type, qty, unit_cost)` per line, plus the
+Callers send **inventory facts only**: `(pool_id, line_type, qty)` per line, plus the
 transaction's `trx_type`, `source_id`, and `posted_at`. Callers carry no chart-of-accounts knowledge.
-A manual adjustment of a period weighted average also has `value` (§5.1c). A transfer receipt also has
-`shipment_line_id`, and its `unit_cost` is 0 (§5.1d).
+A receipt also has `value`, its total value, which can be 0 (§3.4). A manual adjustment of a period weighted average
+has a signed `value` and `qty` 0 (§5.1c). A transfer receipt has `shipment_line_id` and no `value` (§5.1d). An issue
+has no `value`. A line with an unknown field fails, so an old `unit_cost` cannot pass unseen.
 
 - `ledger_submit_trx(trx_type, source_id, posted_at, lines) → trx_id` — the direct path. `posted_at`
   is RFC3339 text and is bound by §3a.
@@ -358,10 +400,8 @@ it will ever see an STD receipt. Only FIFO/LIFO pools are ever swept — the swe
 other method — so the rule is scoped to them, not to all pools.
 
 A FIFO or LIFO pool configured without one succeeds on every hot-path write and every recalc pass,
-then fails loud at the **first close that produces a nonzero residue** — correct, but late and
-load-dependent. The sweep posts the residue GL only when truing the aggregate actually moves it (and
-skips pools with no aggregate row at all), so a pool can sweep clean through several closes before the
-first rounding residue exposes the missing account. Do not rely on an early
+then fails loud at the **first close that produces a nonzero residue**. All values are exact (§3.4), so a residue
+exists only if the book value is wrong. Do not rely on a
 close to surface the misconfiguration: populate `variance_acct` for every pool at configuration time.
 
 > Migration `0006`'s header comment states the opposite ("pools that are never STD never need it"), as
@@ -434,12 +474,12 @@ carries the issue's observed cost. Owner decision, `acct-1vur.14`:
 - Every inbound line fills open shortages before it opens a layer. This applies to purchase receipts,
   work order output, transfers and adjustments alike. Only the quantity that remains opens a layer.
 - The oldest short issue fills first, under FIFO and under LIFO.
-- The receipt's cost replaces the observed cost for the quantity it fills. The pass posts the
+- The receipt's share of value (§3.4) replaces the observed cost for the quantity it fills. The pass posts the
   difference as an ordinary generation delta (§5.2), and `cost_layer_consumption` links the issue to
   the receipt.
 
 So a pool never holds an open shortage and an open layer together, and layer quantity less shortage is
-always the on-hand quantity. If a fill leaves the issue's unit cost unchanged, the pass writes no new
+always the on-hand quantity. If a fill leaves the value of the issue unchanged, the pass writes no new
 generation, so that fill has no consumption row.
 
 The checkpoint layers cannot express a shortage. `pool_settlement.short_qty` records that the pool was
@@ -467,8 +507,8 @@ issue. The pool keeps 15 units with the value 2,250.
 
 Three parts differ from FIFO and LIFO:
 
-- **Values, not unit costs.** The engine compares and posts `cost_settlement.authoritative_value`. The two
-  unit costs are for display. The first prior value is the amount that the hot path posted.
+- **First prior value.** It is the amount that the hot path posted. A FIFO or LIFO issue posted nothing, so its
+  first prior value is the quantity × the observed cost.
 - **Checkpoint.** `pool_settlement.settled_qty` and `settled_value` hold the stock at `settled_through_*`. A
   WAC pool has no layer rows and no `cost_layer_consumption` rows.
 - **No residue.** Every posting changes `value_sum` by its exact amount. So at the head of the stream
@@ -511,7 +551,7 @@ stock for its issues, the rest is a shortage until a receipt of a later range fi
 the last range in `resume_at`, and the stock before it in `resume_qty` and `resume_value`. The next pass reads
 the stream from there.
 
-**Manual adjustment.** The caller sends a `manual_adjustment_line` with `qty` 0, `unit_cost` 0 and a signed
+**Manual adjustment.** The caller sends a `manual_adjustment_line` with `qty` 0 and a signed
 `value`. The hot path posts the value to the adjustment accounts, and it adds the value to `value_sum`. The
 engine then gives every issue of the range, and the closing stock, a share of it. The submit rejects an adjustment
 of a pool that has no period weighted average on that date. An item cannot change to `moving` on dates that
@@ -631,7 +671,8 @@ deadlock with a change, and Postgres then aborts one of them. The caller repeats
 ### 5.2 Idempotency (generation-delta, Model 1)
 
 The authoritative cost of a depletion is its **max-generation `cost_settlement` row**;
-`prior_unit_cost` is generation N−1's authoritative (or the observed line cost at N = 1); the GL
+`prior_value` is the `authoritative_value` of generation N−1 (or the observed value at N = 1), and the two
+unit costs are for display. The GL
 posted is exactly the delta. This yields the re-run contract directly: a repeated pass over an
 unchanged stream computes identical costs, finds zero deltas, posts nothing, and does not bump the
 generation. A genuine re-cost posts exactly the inter-generation difference — never a double-post,
@@ -708,14 +749,9 @@ This is an **interface rule** for any consumer reading inventory value between c
   netting the two methods against each other would see it cancel, which is precisely why the gauges
   are per-pool rather than global. The trend profile is a different workload shape — 0.5×→1.5× rising
   cost at 10% backdating, not the ±40%/5% characterization run — and reaches 36.0% on FIFO.
-- **One divergence is known and bounded.** The hot path's exact-empty flush (`qty − Δ = 0 ⇒
-  value_sum := 0`) discards aggregate value corrections the engine folded in before it. For such a
-  pool the offline identity `value_sum == fold − settlement deltas − swept residue` is not
-  reconstructible from the stream alone, because the wiped amount depends on run-time interleaving.
-  The drift is bounded, surfaces in the close sweep's residue GL, and is covered exactly by the
-  post-close `value_sum == Σ open-layer value` check. The conservation verifier skips and **counts**
-  these pools as `v2_skipped_flush_wiped` (8 of 300 in the headline soak) — a concurrency concession,
-  not a semantic one.
+- **Every difference has an entry.** `value_sum` is always the value of the receipts, less the observed value of
+  the issues, less the corrections. An issue at a rounded observed cost can empty the pool and leave a small value in
+  `value_sum`. The next pass takes exactly this value out. So V2 compares every pool, without an exception.
 
 **Consequence for consumers:** any report that must tie out to the general ledger reads post-close, or
 reads layers. Mid-period aggregate reads are decision-support numbers with a known error band.
@@ -864,8 +900,8 @@ claimed by its queue row (waiting out workers), its aggregate row locked — eve
 statement touches the aggregate first, so no physical event can commit on a swept pool until this
 transaction resolves — drained to stream head, then trued: `value_sum := Σ open-layer value − open
 shortage value` in one statement whose `RETURNING old` yields the residue. The shortage term covers a
-next-period issue that is still short. That residue — banker-rounding remainder and the hot-path
-exact-empty flush — posts as a single zero-qty
+next-period issue that is still short. All values are exact (§3.4), so the residue is 0 unless the book value is
+wrong (`acct-zrju.12` decides if the close must then abort). A nonzero residue posts as a single zero-qty
 `cost_adjustment_line` + `posting_line` against `variance_acct` (NULL ⇒ `MissingVarianceAccount`, fail
 loud; §4.1), dated in the last instant of the period. A WAC pool has no residue (§5.1b), but an
 adjustment that no stock can carry aborts the close (§5.1c). A circle of transfers also aborts it (§5.1d). If a
@@ -990,12 +1026,12 @@ exist so the operator sees that number *before* forcing.
 
 ## 8. Testing estate
 
-Twenty-four test binaries, all against `poc_v3_2`. **One test run in flight at a time** — they share the
+Twenty-five test binaries, all against `poc_v3_2`. **One test run in flight at a time** — they share the
 database.
 
 | Layer | Coverage |
 |---|---|
-| Acceptance — core (`ledger-direct`) | `acceptance_direct_methods`, `acceptance_staging_drain`, `acceptance_recalc_engine` (14 cases), `acceptance_recalc_stale_claim` (two deterministic multi-session interleavings), `acceptance_recalc_backpressure` (7 cases), `acceptance_close_period` (20 cases), `acceptance_average_range` (9 cases), `acceptance_transfer` (11 cases), `acceptance_standard_cost` (11 cases) |
+| Acceptance — core (`ledger-direct`) | `acceptance_direct_methods`, `acceptance_staging_drain`, `acceptance_recalc_engine` (14 cases), `acceptance_recalc_stale_claim` (two deterministic multi-session interleavings), `acceptance_recalc_backpressure` (7 cases), `acceptance_close_period` (20 cases), `acceptance_average_range` (9 cases), `acceptance_transfer` (11 cases), `acceptance_standard_cost` (11 cases), `acceptance_receipt_value` (4 cases) |
 | Acceptance — hardening (`ledger-direct`) | `acceptance_period_admission` (8 cases: overlap/inversion rejected, gaps allowed, both uncovered-date holes closed, the frontier tracking the greatest closed `end_date`, and a two-session interleaving pinning the sentinel interlock), `acceptance_append_only` (6), `acceptance_timezone_independence`, `acceptance_posted_at_contract` (5), `acceptance_slot_recovery` |
 | Acceptance (`ledger-feed`) | `acceptance_feed_ingest` (10 cases) |
 | Property | `property_ledger_submit_trx`, `property_ledger_staging_drain` (100-case drain-vs-direct equivalence), `property_recalc_engine` (**R1–R12**), `property_close_period` (**C1–C10**), `property_average_range` (**A1–A4**), `property_transfer` (**X1–X6**), `property_standard_cost` (**S1–S4**), `property_backpressure`, `property_feed_ingest` |

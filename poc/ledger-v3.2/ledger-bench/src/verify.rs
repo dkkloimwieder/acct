@@ -6,11 +6,10 @@
 //!
 //! Whole-run invariants (all methods):
 //!   V1  qty conservation      aggregate qty == Σ trx_line.qty per pool
-//!   V2  value reconciliation  FL: value_sum == the hot path's commit-order
-//!                             fold over recorded costs (with the exact-empty
-//!                             flush) − the telescoped settlement deltas
-//!                             Σ (auth_maxgen − observed) × qty − the swept
-//!                             residue (zero-qty adjustment GL).
+//!   V2  value reconciliation  FL: value_sum == Σ receipt values − Σ observed
+//!                             issue values − the corrections (final value −
+//!                             observed value) − the swept residue (zero-qty
+//!                             adjustment GL).
 //!                             WAC: value_sum == the pool's net amount on the
 //!                             inventory account, corrections included
 //!   V5  structural integrity  every trx has ≥1 line; FL physical lines post
@@ -29,7 +28,7 @@
 //!   V3  oracle equivalence    per FL pool, an independent strict layer walk
 //!                             in (posted_at, id) order (shares only
 //!                             banker_div with the engine) matches every
-//!                             depletion's max-generation authoritative cost.
+//!                             depletion's max-generation authoritative value.
 //!                             Per wac pool, an independent weighted average in
 //!                             the same order matches every authoritative value
 //!   V4  layer materialization persisted layers == the walk's open layers;
@@ -67,10 +66,6 @@ pub struct VerifyReport {
     pub fl_pools: u64,
     pub events: u64,
     pub depletions_settled: u64,
-    /// Pools where the exact V2 identity is not offline-reconstructible (an
-    /// exact-empty flush wiped engine aggregate corrections); V4 post-close
-    /// still covers them exactly.
-    pub v2_skipped_flush_wiped: u64,
     pub failures: Vec<String>,
     pub drift: Vec<DriftStats>,
 }
@@ -96,56 +91,63 @@ pub struct AckCounts {
 
 /// What [`reference_walk`] derives from one pool's stream.
 struct ReferenceWalk {
-    /// (depletion id, authoritative unit cost), in stream order.
+    /// (depletion id, authoritative value), in stream order.
     costings: Vec<(i64, i64)>,
-    /// Open layers as (receipt id, qty, unit cost), oldest first.
+    /// Open layers as (receipt id, qty, value), oldest first.
     layers: Vec<(i64, i64, i64)>,
     /// Observed-cost value of the issued units that no receipt supplied.
     short_value: i64,
 }
 
-/// Independent strict walk (shares only banker_div with the engine). It tracks
-/// every unit on its own and does no quantity arithmetic: a receipt unit goes
-/// to the oldest issue that still waits for one, else into stock, and an issue
-/// unit takes one from stock, else waits. Events: (trx_line_id, signed qty,
-/// recorded unit_cost) in (posted_at, id) order.
+/// Independent strict walk (shares only banker_div with the engine). It moves
+/// every unit on its own: a receipt unit goes to the oldest issue that still waits
+/// for one, else into stock, and an issue unit takes one from stock, else waits.
+/// The units that one issue takes from one receipt then get their share of the
+/// value that the receipt has left. Events: (trx_line_id, signed qty, the value of
+/// a receipt or the observed unit cost of an issue) in (posted_at, id) order.
 fn reference_walk(newest_first: bool, events: &[(i64, i64, i64)]) -> ReferenceWalk {
-    let mut stock: VecDeque<(i64, i64)> = VecDeque::new(); // (receipt id, cost) per unit
+    let mut stock: VecDeque<i64> = VecDeque::new(); // receipt id per unit
     let mut waiting: VecDeque<usize> = VecDeque::new(); // issue index per missing unit
-    let mut issues: Vec<(i64, i64, i64, i128)> = Vec::new(); // (id, qty, observed, supplied value)
-    for &(id, qty, cost) in events {
+    let mut left: HashMap<i64, (i64, i64)> = HashMap::new(); // receipt id → (qty, value)
+    let mut issues: Vec<(i64, i64, i64)> = Vec::new(); // (id, observed, value)
+    for &(id, qty, amount) in events {
+        let mut taken: Vec<(usize, i64)> = Vec::new(); // (issue index, receipt id) per unit
+        if qty > 0 {
+            left.insert(id, (qty, amount));
+        } else {
+            issues.push((id, amount, 0));
+        }
         for _ in 0..qty.abs() {
             if qty > 0 {
                 match waiting.pop_front() {
-                    Some(i) => issues[i].3 += cost as i128,
-                    None => stock.push_back((id, cost)),
+                    Some(issue) => taken.push((issue, id)),
+                    None => stock.push_back(id),
                 }
                 continue;
             }
-            if issues.last().map(|i| i.0) != Some(id) {
-                issues.push((id, -qty, cost, 0));
-            }
-            let unit = if newest_first { stock.pop_back() } else { stock.pop_front() };
-            match unit {
-                Some((_, c)) => issues.last_mut().unwrap().3 += c as i128,
+            match if newest_first { stock.pop_back() } else { stock.pop_front() } {
+                Some(receipt) => taken.push((issues.len() - 1, receipt)),
                 None => waiting.push_back(issues.len() - 1),
             }
         }
-    }
-    let short_value: i64 = waiting.iter().map(|&i| issues[i].2).sum();
-    for &i in &waiting {
-        issues[i].3 += issues[i].2 as i128;
-    }
-    let mut layers: Vec<(i64, i64, i64)> = Vec::new();
-    for (id, cost) in stock {
-        match layers.last_mut() {
-            Some(l) if l.0 == id => l.1 += 1,
-            _ => layers.push((id, 1, cost)),
+        for units in taken.chunk_by(|a, b| a == b) {
+            let (issue, receipt) = units[0];
+            let (qty, value) = left[&receipt];
+            let n = units.len() as i64;
+            let share = banker_div(value as i128 * n as i128, qty);
+            issues[issue].2 += share;
+            left.insert(receipt, (qty - n, value - share));
         }
     }
+    let short_value: i64 = waiting.iter().map(|&i| issues[i].1).sum();
+    for &i in &waiting {
+        issues[i].2 += issues[i].1;
+    }
+    let mut open: Vec<i64> = stock.into();
+    open.dedup();
     ReferenceWalk {
-        costings: issues.iter().map(|&(id, qty, _, v)| (id, banker_div(v, qty))).collect(),
-        layers,
+        costings: issues.iter().map(|&(id, _, value)| (id, value)).collect(),
+        layers: open.into_iter().map(|id| (id, left[&id].0, left[&id].1)).collect(),
         short_value,
     }
 }
@@ -228,34 +230,6 @@ fn arrival_values(mut arrivals: Vec<Arrival>) -> HashMap<i64, i64> {
     out
 }
 
-/// The FL hot path's commit-order fold over recorded costs, including the
-/// exact-empty flush (qty hitting 0 flushes value_sum to 0). Also reports
-/// whether any depletion flushed: a flush wipes whatever recalc value
-/// corrections the engine had folded into the live aggregate by that point,
-/// so the offline `fold − deltas` identity is not reconstructible for a
-/// flushed pool that also has settlement deltas (the wiped amount depends on
-/// the run-time interleaving of engine passes and hot-path commits, which the
-/// stream does not record). The drift is bounded and self-heals: the close
-/// sweep re-trues the aggregate to Σ open-layer value, absorbing the wiped
-/// amount into the residue GL.
-fn hot_fold(events_by_id: &[(i64, i64, i64)]) -> (i128, bool) {
-    let mut qty: i64 = 0;
-    let mut value: i128 = 0;
-    let mut flushed = false;
-    for &(_, q, c) in events_by_id {
-        qty += q;
-        if q > 0 {
-            value += q as i128 * c as i128;
-        } else if qty == 0 {
-            value = 0;
-            flushed = true;
-        } else {
-            value -= (-q) as i128 * c as i128;
-        }
-    }
-    (value, flushed)
-}
-
 pub async fn run_verify(
     pool: &PgPool,
     expect_settled: bool,
@@ -289,17 +263,18 @@ pub async fn run_verify(
     .into_iter()
     .collect();
 
-    // Physical events per pool in R-1 (posted_at, id) order.
+    // Physical events per pool in R-1 (posted_at, id) order: the value of a receipt
+    // or the observed unit cost of an issue.
     let mut events_r1: HashMap<i64, Vec<(i64, i64, i64)>> = HashMap::new();
-    for (pid, id, qty, cost) in sqlx::query_as::<_, (i64, i64, i64, i64)>(
-        "SELECT pool_id, id, qty, unit_cost FROM trx_line \
+    for (pid, id, qty, amount) in sqlx::query_as::<_, (i64, i64, i64, i64)>(
+        "SELECT pool_id, id, qty, CASE WHEN qty < 0 THEN unit_cost ELSE COALESCE(value_amount, 0) END FROM trx_line \
           WHERE line_type <> 'cost_adjustment_line' ORDER BY pool_id, posted_at, id",
     )
     .fetch_all(pool)
     .await?
     {
         report.events += 1;
-        events_r1.entry(pid).or_default().push((id, qty, cost));
+        events_r1.entry(pid).or_default().push((id, qty, amount));
     }
 
     let arrivals = arrival_values(
@@ -327,22 +302,16 @@ pub async fn run_verify(
         .fetch_all(pool)
         .await?
     {
-        let value = match arrivals.get(&id) {
-            Some(&value) => value,
-            None if qty > 0 => qty * cost,
-            None => value,
-        };
+        let value = arrivals.get(&id).copied().unwrap_or(value);
         average_entries.entry(pid).or_default().push((id, qty, cost, value, range));
     }
 
     // Max-generation settlement per depletion.
     let mut settlements: HashMap<i64, Vec<(i64, i64)>> = HashMap::new();
-    let mut settled_values: HashMap<i64, i64> = HashMap::new();
-    for (pid, dep_id, auth, value) in sqlx::query_as::<_, (i64, i64, i64, i64)>(
-        "SELECT tl.pool_id, cs.depletion_trx_line_id, cs.authoritative_unit_cost, \
-                cs.authoritative_value \
+    for (pid, dep_id, value) in sqlx::query_as::<_, (i64, i64, i64)>(
+        "SELECT tl.pool_id, cs.depletion_trx_line_id, cs.authoritative_value \
            FROM (SELECT DISTINCT ON (depletion_trx_line_id) \
-                        depletion_trx_line_id, authoritative_unit_cost, authoritative_value \
+                        depletion_trx_line_id, authoritative_value \
                    FROM cost_settlement \
                   ORDER BY depletion_trx_line_id, recalc_generation DESC) cs \
            JOIN trx_line tl ON tl.id = cs.depletion_trx_line_id",
@@ -351,20 +320,19 @@ pub async fn run_verify(
     .await?
     {
         report.depletions_settled += 1;
-        settlements.entry(pid).or_default().push((dep_id, auth));
-        settled_values.insert(dep_id, value);
+        settlements.entry(pid).or_default().push((dep_id, value));
     }
 
     // Persisted open layers per pool.
     let mut layers_db: HashMap<i64, Vec<(i64, i64, i64)>> = HashMap::new();
-    for (pid, lid, qty, cost) in sqlx::query_as::<_, (i64, i64, i64, i64)>(
-        "SELECT pool_id, layer_id, qty, unit_cost FROM pool_state \
+    for (pid, lid, qty, value) in sqlx::query_as::<_, (i64, i64, i64, i64)>(
+        "SELECT pool_id, layer_id, qty, value_sum FROM pool_state \
           WHERE layer_id > 0 ORDER BY pool_id, layer_id",
     )
     .fetch_all(pool)
     .await?
     {
-        layers_db.entry(pid).or_default().push((lid, qty, cost));
+        layers_db.entry(pid).or_default().push((lid, qty, value));
     }
 
     // Signed swept residue per pool (zero-qty adjustment GL; positive = value
@@ -420,6 +388,7 @@ pub async fn run_verify(
 
         // V7 — method isolation.
         let pool_settlements = settlements.remove(pid).unwrap_or_default();
+        let settled_of: HashMap<i64, i64> = pool_settlements.iter().copied().collect();
         if !is_fl && method != "wac" {
             if !pool_settlements.is_empty() {
                 report.fail(format!("V7 pool {pid} ({method}): unexpected settlement state"));
@@ -445,7 +414,7 @@ pub async fn run_verify(
             let by_id: HashMap<i64, (i64, i64)> =
                 events.iter().map(|&(id, q, c)| (id, (q, c))).collect();
             for (dep_id, value) in reference {
-                let settled = settled_values.get(&dep_id).copied();
+                let settled = settled_of.get(&dep_id).copied();
                 if settled != Some(value) {
                     report.fail(format!(
                         "V3 pool {pid} (wac) depletion {dep_id}: authoritative value {settled:?} \
@@ -460,29 +429,34 @@ pub async fn run_verify(
             continue;
         }
 
-        // V2 — value reconciliation. Skipped (and counted) when an exact-empty
-        // flush coexists with settlement deltas: the flush wiped an
-        // interleaving-dependent share of the engine's aggregate corrections
-        // (see hot_fold docs); post-close V4 covers those pools exactly.
-        let mut by_commit = events.clone();
-        by_commit.sort_by_key(|(id, _, _)| *id);
-        let (fold, flushed) = hot_fold(&by_commit);
-        let observed_of: HashMap<i64, (i64, i64)> =
-            events.iter().map(|&(id, q, c)| (id, (q, c))).collect();
-        let deltas: i128 = pool_settlements
+        // V2 — value reconciliation: the receipts, less the observed value of the
+        // issues, less the corrections, less the sweep.
+        let fold: i128 = events
             .iter()
-            .map(|&(dep_id, auth)| {
-                let (q, observed) = observed_of.get(&dep_id).copied().unwrap_or((0, 0));
-                (auth - observed) as i128 * (-q) as i128
+            .map(|&(_, q, amount)| {
+                if q < 0 { q as i128 * amount as i128 } else { amount as i128 }
+            })
+            .sum();
+        let observed_of: HashMap<i64, (i64, i64)> = events
+            .iter()
+            .filter(|e| e.1 < 0)
+            .map(|&(id, q, observed)| (id, (-q, observed)))
+            .collect();
+        let recorded_of: HashMap<i64, i64> =
+            events.iter().filter(|e| e.1 > 0).map(|&(id, _, value)| (id, value)).collect();
+        // A receipt gains by a correction, and an issue takes more out.
+        let corrections: i128 = pool_settlements
+            .iter()
+            .map(|(id, value)| match observed_of.get(id) {
+                Some(&(q, observed)) => q as i128 * observed as i128 - *value as i128,
+                None => (*value - recorded_of[id]) as i128,
             })
             .sum();
         let residue = swept.get(pid).copied().unwrap_or(0);
-        if flushed && deltas != 0 {
-            report.v2_skipped_flush_wiped += 1;
-        } else if agg_value as i128 != fold - deltas - residue {
+        if agg_value as i128 != fold + corrections - residue {
             report.fail(format!(
-                "V2 pool {pid} ({method}): value_sum {agg_value} != fold {fold} − deltas \
-                 {deltas} − swept {residue}"
+                "V2 pool {pid} ({method}): value_sum {agg_value} != fold {fold} + corrections \
+                 {corrections} − swept {residue}"
             ));
         }
 
@@ -493,21 +467,21 @@ pub async fn run_verify(
         // V3/V4 + drift — settled-state invariants.
         let final_events: Vec<(i64, i64, i64)> = events
             .iter()
-            .map(|&(id, qty, cost)| (id, qty, arrivals.get(&id).map_or(cost, |v| v / qty)))
+            .map(|&(id, qty, amount)| (id, qty, arrivals.get(&id).copied().unwrap_or(amount)))
             .collect();
         let reference = reference_walk(method == "lifo", &final_events);
         let (ref_costings, ref_layers) = (reference.costings, reference.layers);
-        let settled_of: HashMap<i64, i64> = pool_settlements.iter().copied().collect();
-        for &(dep_id, ref_auth) in &ref_costings {
+        for &(dep_id, ref_value) in &ref_costings {
             match settled_of.get(&dep_id) {
-                Some(&auth) if expect_settled => {
-                    if auth != ref_auth {
+                Some(&value) if expect_settled => {
+                    if value != ref_value {
                         report.fail(format!(
-                            "V3 pool {pid} ({method}) depletion {dep_id}: authoritative {auth} \
-                             != reference {ref_auth}"
+                            "V3 pool {pid} ({method}) depletion {dep_id}: authoritative value \
+                             {value} != reference {ref_value}"
                         ));
                     }
-                    let (_, observed) = observed_of[&dep_id];
+                    let (qty, observed) = observed_of[&dep_id];
+                    let auth = banker_div(value as i128, qty);
                     drift_by_method.entry(method.clone()).or_default().push(auth - observed);
                     *auth_sums.entry(method.clone()).or_default() += auth as i128;
                 }
@@ -531,7 +505,7 @@ pub async fn run_verify(
                 ));
             }
             if expect_swept {
-                let layer_value: i128 = expected.iter().map(|&(_, q, c)| q as i128 * c as i128).sum();
+                let layer_value: i128 = expected.iter().map(|l| l.2 as i128).sum();
                 let short_value = reference.short_value;
                 if agg_value as i128 != layer_value - short_value as i128 {
                     report.fail(format!(
@@ -650,28 +624,38 @@ mod tests {
     fn reference_walk_prices_fifo_and_lifo() {
         // 10 @ 100, 5 @ 200; deplete 12 → fifo consumes 10@100 + 2@200,
         // lifo consumes 5@200 + 7@100.
-        let events = [(1, 10, 100), (2, 5, 200), (3, -12, 0)];
+        let events = [(1, 10, 1000), (2, 5, 1000), (3, -12, 0)];
         let ReferenceWalk { costings: fifo, layers: fifo_layers, .. } = reference_walk(false, &events);
-        assert_eq!(fifo, vec![(3, banker_div(10 * 100 + 2 * 200, 12))]);
-        assert_eq!(fifo_layers, vec![(2, 3, 200)]);
+        assert_eq!(fifo, vec![(3, 1400)]);
+        assert_eq!(fifo_layers, vec![(2, 3, 600)]);
         let ReferenceWalk { costings: lifo, layers: lifo_layers, .. } = reference_walk(true, &events);
-        assert_eq!(lifo, vec![(3, banker_div(5 * 200 + 7 * 100, 12))]);
-        assert_eq!(lifo_layers, vec![(1, 3, 100)]);
+        assert_eq!(lifo, vec![(3, 1700)]);
+        assert_eq!(lifo_layers, vec![(1, 3, 300)]);
     }
 
     #[test]
     fn reference_walk_fills_a_shortage_before_it_opens_a_layer() {
-        let events = [(1, 5, 100), (2, -8, 20), (3, 4, 300)];
+        let events = [(1, 5, 500), (2, -8, 20), (3, 4, 1200)];
         // 5 covered at 100, 3 short at the observed 20.
         let short = reference_walk(false, &events[..2]);
-        assert_eq!(short.costings, vec![(2, banker_div(560, 8))]);
+        assert_eq!(short.costings, vec![(2, 560)]);
         assert!(short.layers.is_empty());
         assert_eq!(short.short_value, 60);
         // The receipt supplies the 3 and keeps 1.
         let filled = reference_walk(false, &events);
-        assert_eq!(filled.costings, vec![(2, banker_div(1400, 8))]);
+        assert_eq!(filled.costings, vec![(2, 1400)]);
         assert_eq!(filled.layers, vec![(3, 1, 300)]);
         assert_eq!(filled.short_value, 0);
+    }
+
+    /// 1,000 for 3 units: 333, 334 and the rest.
+    #[test]
+    fn reference_walk_takes_the_share_of_value() {
+        let events = [(1, 3, 1000), (2, -1, 0), (3, -1, 0), (4, -1, 0)];
+        let all = reference_walk(false, &events);
+        assert_eq!(all.costings, vec![(2, 333), (3, 334), (4, 333)]);
+        assert!(all.layers.is_empty());
+        assert_eq!(reference_walk(true, &events[..3]).layers, vec![(1, 1, 333)]);
     }
 
     #[test]
@@ -713,16 +697,5 @@ mod tests {
         let entry = |(id, qty, cost, value): (i64, i64, i64, i64)| (id, qty, cost, value, None);
         let events = [(1, -2, 9, 0), (2, 3, 333, 1000)].map(entry);
         assert_eq!(reference_average(&events), (vec![(1, 667)], 333));
-    }
-
-    #[test]
-    fn hot_fold_flushes_on_exact_empty() {
-        // Receipt 10@100 (=1000), deplete 10 at observed 99 (990) → qty 0
-        // flushes value to 0 (not 10) and flags the wipe hazard.
-        let events = [(1, 10, 100), (2, -10, 99)];
-        assert_eq!(hot_fold(&events), (0, true));
-        // Without the flush: 3 remaining at cost, no hazard.
-        let events = [(1, 10, 100), (2, -7, 100)];
-        assert_eq!(hot_fold(&events), (300, false));
     }
 }

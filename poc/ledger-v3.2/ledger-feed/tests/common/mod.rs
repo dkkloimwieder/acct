@@ -101,7 +101,7 @@ pub async fn seed_pool(
     method: &str,
     basis: &str,
 ) -> Fixture {
-    sqlx::query("INSERT INTO sku (id, code, name) VALUES ($1, $2, $3) ON CONFLICT DO NOTHING")
+    sqlx::query("INSERT INTO sku (id, code, name, stock_unit) VALUES ($1, $2, $3, 'each') ON CONFLICT DO NOTHING")
         .bind(sku_id)
         .bind(format!("SKU-{sku_id}"))
         .bind(format!("Test SKU {sku_id}"))
@@ -167,10 +167,15 @@ pub async fn seed_pool(
     Fixture { sku_id, loc_id, pool_id }
 }
 
-/// One-line JSONB payload builder.
+/// One-line JSONB payload builder. A receipt sends `qty * unit_cost` as its value.
 pub fn line(pool_id: i64, line_type: &str, qty: i64, unit_cost: i64) -> Value {
-    json!({"pool_id": pool_id, "line_type": line_type, "source_id": 1,
-           "qty": qty, "unit_cost": unit_cost})
+    value_line(pool_id, line_type, qty, qty * unit_cost)
+}
+
+/// The same with the total value of a receipt. An issue sends none.
+pub fn value_line(pool_id: i64, line_type: &str, qty: i64, value: i64) -> Value {
+    let value = (qty > 0).then_some(value);
+    json!({"pool_id": pool_id, "line_type": line_type, "source_id": 1, "qty": qty, "value": value})
 }
 
 /// Call ledger_submit_trx with an explicit posted_at; returns the trx id.

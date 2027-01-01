@@ -100,7 +100,7 @@ pub async fn seed_pool(
     method: &str,
     basis: &str,
 ) -> Fixture {
-    sqlx::query("INSERT INTO sku (id, code, name) VALUES ($1, $2, $3) ON CONFLICT DO NOTHING")
+    sqlx::query("INSERT INTO sku (id, code, name, stock_unit) VALUES ($1, $2, $3, 'each') ON CONFLICT DO NOTHING")
         .bind(sku_id)
         .bind(format!("SKU-{sku_id}"))
         .bind(format!("Test SKU {sku_id}"))
@@ -194,10 +194,15 @@ pub async fn change_standard_cost(
         .await
 }
 
-/// One-line JSONB payload builder.
+/// One-line JSONB payload builder. A receipt sends `qty * unit_cost` as its value.
 pub fn line(pool_id: i64, line_type: &str, qty: i64, unit_cost: i64) -> Value {
-    json!({"pool_id": pool_id, "line_type": line_type, "source_id": 1,
-           "qty": qty, "unit_cost": unit_cost})
+    value_line(pool_id, line_type, qty, qty * unit_cost)
+}
+
+/// The same with the total value of a receipt. An issue sends none.
+pub fn value_line(pool_id: i64, line_type: &str, qty: i64, value: i64) -> Value {
+    let value = (qty > 0).then_some(value);
+    json!({"pool_id": pool_id, "line_type": line_type, "source_id": 1, "qty": qty, "value": value})
 }
 
 /// Call ledger_submit_trx; Ok(trx_id) or the raw sqlx error.
@@ -590,57 +595,64 @@ pub async fn throttled(pool: &PgPool, pool_id: i64) -> Option<i64> {
 
 /// What [`reference_walk`] derives from one pool's stream.
 pub struct ReferenceWalk {
-    /// (depletion id, authoritative unit cost), in stream order.
+    /// (depletion id, authoritative value), in stream order.
     pub costings: Vec<(i64, i64)>,
-    /// Open layers as (receipt id, qty, unit cost), oldest first.
+    /// Open layers as (receipt id, qty, value), oldest first.
     pub layers: Vec<(i64, i64, i64)>,
     /// Issued units that no receipt supplied, and their observed-cost value.
     pub short_qty: i64,
     pub short_value: i64,
 }
 
-/// Independent strict walk (shares only banker_div with the engine). It tracks
-/// every unit on its own and does no quantity arithmetic: a receipt unit goes
-/// to the oldest issue that still waits for one, else into stock, and an issue
-/// unit takes one from stock, else waits. Events: (trx_line_id, signed qty,
-/// recorded unit_cost) in (posted_at, id) order.
+/// Independent strict walk (shares only banker_div with the engine). It moves
+/// every unit on its own: a receipt unit goes to the oldest issue that still waits
+/// for one, else into stock, and an issue unit takes one from stock, else waits.
+/// The units that one issue takes from one receipt then get their share of the
+/// value that the receipt has left. Events: (trx_line_id, signed qty, the value of
+/// a receipt or the observed unit cost of an issue) in (posted_at, id) order.
 pub fn reference_walk(newest_first: bool, events: &[(i64, i64, i64)]) -> ReferenceWalk {
-    let mut stock: VecDeque<(i64, i64)> = VecDeque::new(); // (receipt id, cost) per unit
+    let mut stock: VecDeque<i64> = VecDeque::new(); // receipt id per unit
     let mut waiting: VecDeque<usize> = VecDeque::new(); // issue index per missing unit
-    let mut issues: Vec<(i64, i64, i64, i128)> = Vec::new(); // (id, qty, observed, supplied value)
-    for &(id, qty, cost) in events {
+    let mut left: HashMap<i64, (i64, i64)> = HashMap::new(); // receipt id → (qty, value)
+    let mut issues: Vec<(i64, i64, i64)> = Vec::new(); // (id, observed, value)
+    for &(id, qty, amount) in events {
+        let mut taken: Vec<(usize, i64)> = Vec::new(); // (issue index, receipt id) per unit
+        if qty > 0 {
+            left.insert(id, (qty, amount));
+        } else {
+            issues.push((id, amount, 0));
+        }
         for _ in 0..qty.abs() {
             if qty > 0 {
                 match waiting.pop_front() {
-                    Some(i) => issues[i].3 += cost as i128,
-                    None => stock.push_back((id, cost)),
+                    Some(issue) => taken.push((issue, id)),
+                    None => stock.push_back(id),
                 }
                 continue;
             }
-            if issues.last().map(|i| i.0) != Some(id) {
-                issues.push((id, -qty, cost, 0));
-            }
-            let unit = if newest_first { stock.pop_back() } else { stock.pop_front() };
-            match unit {
-                Some((_, c)) => issues.last_mut().unwrap().3 += c as i128,
+            match if newest_first { stock.pop_back() } else { stock.pop_front() } {
+                Some(receipt) => taken.push((issues.len() - 1, receipt)),
                 None => waiting.push_back(issues.len() - 1),
             }
         }
-    }
-    let short_value: i64 = waiting.iter().map(|&i| issues[i].2).sum();
-    for &i in &waiting {
-        issues[i].3 += issues[i].2 as i128;
-    }
-    let mut layers: Vec<(i64, i64, i64)> = Vec::new();
-    for (id, cost) in stock {
-        match layers.last_mut() {
-            Some(l) if l.0 == id => l.1 += 1,
-            _ => layers.push((id, 1, cost)),
+        for units in taken.chunk_by(|a, b| a == b) {
+            let (issue, receipt) = units[0];
+            let (qty, value) = left[&receipt];
+            let n = units.len() as i64;
+            let share = banker_div(value as i128 * n as i128, qty);
+            issues[issue].2 += share;
+            left.insert(receipt, (qty - n, value - share));
         }
     }
+    let short_value: i64 = waiting.iter().map(|&i| issues[i].1).sum();
+    for &i in &waiting {
+        issues[i].2 += issues[i].1;
+    }
+    let mut open: Vec<i64> = stock.into();
+    open.dedup();
     ReferenceWalk {
-        costings: issues.iter().map(|&(id, qty, _, v)| (id, banker_div(v, qty))).collect(),
-        layers,
+        costings: issues.iter().map(|&(id, _, value)| (id, value)).collect(),
+        layers: open.into_iter().map(|id| (id, left[&id].0, left[&id].1)).collect(),
         short_qty: waiting.len() as i64,
         short_value,
     }
@@ -788,14 +800,7 @@ pub async fn item_entries(pool: &PgPool, sku_id: i64) -> BTreeMap<i64, Vec<Avera
         for (id, method) in &pools {
             costings.extend(match method.as_str() {
                 "wac" => reference_average(&streams[id]).costings,
-                _ => {
-                    let events: Vec<(i64, i64, i64)> = strict_events(&streams[id]);
-                    reference_walk(method == "lifo", &events)
-                        .costings
-                        .into_iter()
-                        .map(|(id, cost)| (id, cost * shipped[&id]))
-                        .collect()
-                }
+                _ => reference_walk(method == "lifo", &strict_events(&streams[id])).costings,
             });
         }
         let mut receipts: Vec<&mut AverageEntry> =
@@ -809,7 +814,7 @@ pub async fn item_entries(pool: &PgPool, sku_id: i64) -> BTreeMap<i64, Vec<Avera
 pub fn strict_events(entries: &[AverageEntry]) -> Vec<(i64, i64, i64)> {
     entries
         .iter()
-        .map(|e| (e.id, e.qty, if e.qty > 0 { e.value / e.qty } else { e.unit_cost }))
+        .map(|e| (e.id, e.qty, if e.qty > 0 { e.value } else { e.unit_cost }))
         .collect()
 }
 
@@ -869,7 +874,7 @@ pub fn circle_pools(streams: &BTreeMap<i64, Vec<AverageEntry>>) -> Vec<i64> {
         .collect()
 }
 
-/// The stream of one pool, with the recorded cost of each receipt. The ranges
+/// The stream of one pool, with the recorded value of each receipt. The ranges
 /// come from the configuration tables, in days since 1970, and not from the SQL
 /// function that the engine uses.
 async fn pool_entries(pool: &PgPool, pool_id: i64) -> Vec<AverageEntry> {
@@ -911,7 +916,7 @@ async fn pool_entries(pool: &PgPool, pool_id: i64) -> Vec<AverageEntry> {
     };
     let rows: Vec<(i64, i64, i64, i64, i64, Option<i64>)> = sqlx::query_as(
         "SELECT id, qty, unit_cost, \
-                CASE WHEN qty > 0 THEN qty * unit_cost ELSE COALESCE(value_amount, 0) END, \
+                COALESCE(value_amount, 0), \
                 floor(extract(epoch FROM posted_at) / 86400)::bigint, shipment_line_id \
            FROM trx_line WHERE pool_id = $1 AND line_type <> 'cost_adjustment_line' \
           ORDER BY posted_at, id",
@@ -959,7 +964,7 @@ pub async fn set_average_range(
 /// The payload of a manual average cost adjustment.
 pub fn adjustment_line(pool_id: i64, value: i64) -> Value {
     json!({"pool_id": pool_id, "line_type": "manual_adjustment_line",
-           "qty": 0, "unit_cost": 0, "value": value})
+           "qty": 0, "value": value})
 }
 
 /// Submit a manual average cost adjustment.
@@ -1011,7 +1016,7 @@ pub async fn ship_at(
 /// The payload of a transfer receipt.
 pub fn arrival_line(pool_id: i64, shipment: i64, qty: i64) -> Value {
     json!({"pool_id": pool_id, "line_type": "transfer_receipt_line", "source_id": 1,
-           "qty": qty, "unit_cost": 0, "shipment_line_id": shipment})
+           "qty": qty, "shipment_line_id": shipment})
 }
 
 /// Receive `qty` units of a shipment into a pool; returns the receipt line.
@@ -1027,6 +1032,89 @@ pub async fn arrive_at(
     submit_line(pool, "transfer_receipt", source_id, posted_at, line).await
 }
 
+/// Every settled-state rule of a FIFO or LIFO pool that the engine brought to the
+/// head of its stream `entries`. All values are exact.
+pub async fn assert_strict_settled(
+    pool: &PgPool,
+    pool_id: i64,
+    newest_first: bool,
+    entries: &[AverageEntry],
+    tag: &str,
+) {
+    if entries.is_empty() {
+        return;
+    }
+    let reference = reference_walk(newest_first, &strict_events(entries));
+    for &(id, value) in &reference.costings {
+        let issue = entries.iter().find(|e| e.id == id).unwrap();
+        let qty = -issue.qty;
+        let observed = qty * issue.unit_cost;
+        let what = format!("{tag}: pool {pool_id} issue {id}");
+        // Every generation: cost, previous cost, and whether it has a journal row.
+        let chain: Vec<(i64, i64, i64, bool)> = sqlx::query_as(
+            "SELECT authoritative_value, authoritative_unit_cost, prior_value, \
+                    adjustment_posting_line_id IS NOT NULL \
+               FROM cost_settlement WHERE depletion_trx_line_id = $1 ORDER BY recalc_generation",
+        )
+        .bind(id)
+        .fetch_all(pool)
+        .await
+        .unwrap();
+        let last = chain.last().unwrap_or_else(|| panic!("{what}: not settled"));
+        assert_eq!((last.0, last.1), (value, banker_div(value as i128, qty)), "{what}: cost");
+        let mut prior = observed;
+        for &(cost, _, before, posted) in &chain {
+            assert_eq!(before, prior, "{what}: previous cost");
+            assert_eq!(posted, cost != before, "{what}: a journal row if the cost moved");
+            prior = cost;
+        }
+        let journal: i64 = sqlx::query_scalar(
+            "SELECT COALESCE(sum(CASE WHEN g.credit_account = $2 THEN g.amount ELSE -g.amount END), 0)::bigint \
+               FROM trx_line l JOIN posting_line g ON g.trx_line_id = l.id \
+              WHERE l.source_trx_line_id = $1 AND l.line_type = 'cost_adjustment_line'",
+        )
+        .bind(id)
+        .bind(INV_ACCT)
+        .fetch_one(pool)
+        .await
+        .unwrap();
+        assert_eq!(journal, value - observed, "{what}: journal");
+        let (drawn, draws): (i64, i64) = sqlx::query_as(
+            "SELECT COALESCE(sum(qty), 0)::bigint, COALESCE(sum(value), 0)::bigint \
+               FROM cost_layer_consumption \
+              WHERE depletion_trx_line_id = $1 \
+                AND recalc_generation = (SELECT max(recalc_generation) FROM cost_settlement \
+                                          WHERE depletion_trx_line_id = $1)",
+        )
+        .bind(id)
+        .fetch_one(pool)
+        .await
+        .unwrap();
+        assert_eq!(draws + (qty - drawn) * issue.unit_cost, value, "{what}: draws");
+    }
+    let mut layers: Vec<(i64, i64, i64)> = sqlx::query_as(
+        "SELECT layer_id, qty, value_sum FROM pool_state WHERE pool_id = $1 AND layer_id > 0",
+    )
+    .bind(pool_id)
+    .fetch_all(pool)
+    .await
+    .unwrap();
+    let mut expected = reference.layers;
+    layers.sort_unstable();
+    expected.sort_unstable();
+    assert_eq!(layers, expected, "{tag}: layers, pool {pool_id}");
+    let short = (reference.short_qty, reference.short_value);
+    assert_eq!(open_shortage(pool, pool_id).await, short, "{tag}: shortage, pool {pool_id}");
+    assert!(short.0 == 0 || expected.is_empty(), "{tag}: short with a layer, pool {pool_id}");
+    let (qty, _, value) = aggregate(pool, pool_id).await.expect("aggregate");
+    let stock: (i64, i64) =
+        expected.iter().fold((0, 0), |sum, l| (sum.0 + l.1, sum.1 + l.2));
+    assert_eq!((qty, value), (stock.0 - short.0, stock.1 - short.1), "{tag}: stock, pool {pool_id}");
+    let settled = settlement_of(pool, pool_id).await.expect("settled pool has a row");
+    assert_eq!((settled.1, settled.2), (entries.last().map(|e| e.id), false), "{tag}: frontier, pool {pool_id}");
+    assert_transfer_receipts(pool, pool_id, entries, tag).await;
+}
+
 /// The journal rows of each transfer receipt of a pool, with the corrections, add
 /// up to the value that `entries` gives it. FIFO and LIFO post only corrections.
 pub async fn assert_transfer_receipts(
@@ -1037,7 +1125,7 @@ pub async fn assert_transfer_receipts(
 ) {
     let mut booked: Vec<(i64, i64)> = sqlx::query_as(
         "SELECT r.id, COALESCE(j.value, 0)::bigint \
-                      + CASE WHEN p.method = 'wac' THEN 0 ELSE r.qty * r.unit_cost END \
+                      + CASE WHEN p.method = 'wac' THEN 0 ELSE r.value_amount END \
            FROM trx_line r JOIN pool p ON p.id = r.pool_id \
            LEFT JOIN LATERAL ( \
                SELECT sum(CASE WHEN g.debit_account = $2 THEN g.amount ELSE -g.amount END) AS value \

@@ -20,7 +20,7 @@ from design-v3.1 §16 (posture) / §17 (feed) / §18 (gate) / §19 (recalc risk)
   event, optionally fire the commutative qty aggregate; quantity is a **flagged running signal**
   (negative allowed, not rejected).
 - **Feed** — a logical-decoding replication slot (§17), commit-ordered, `confirmed_flush_lsn`-cursored.
-- **Wire contract** (§3.7) — callers send inventory facts only (`pool_id, line_type, qty, unit_cost`);
+- **Wire contract** (§3.7) — callers send inventory facts only (`pool_id, line_type, qty`, and the total `value` of a receipt);
   the ledger resolves debit/credit/variance accounts from `posting_account_map`.
 - **Recalc = the sole costing engine** (the hard core): (a) per-pool strict layer-walk + R-1
   chronological re-sort + R-2 backdated re-cost, (b) cross-pool claim-driven scheduler +
@@ -142,10 +142,8 @@ a parked claim waking to a deleted queue row must retry, not error; `pg_stat_act
 polling is the rendezvous) + `property_recalc_engine` (100 random interleavings of
 submits/ingests/steps/crash-steps over a random business-date grid, checked against an independent
 in-test layer walk: R1 oracle equivalence, R2 layer materialization, R3 exact value reconciliation
-(an apply-order fold over physical lines + per-adjustment engine reconciles — exact even through
-exact-empty flush wipes, which sequential execution makes reconstructible from trx_line id order —
-plus a reference-anchored settlement-chain telescope so a self-consistent engine cannot satisfy the
-fold alone; acct-qm7o.9), R4 frontier at rest, R5 idempotency, R6 derivability from consumption rows, R7 method
+(the aggregate equals the open layers less the shortage, and each settlement chain and its journal rows
+go from the observed value to the reference value), R4 frontier at rest, R5 idempotency, R6 derivability from consumption rows, R7 method
 isolation, R8 generation monotonicity sampled after every op; bounded quiesce = livelock detection).
 
 **Phase 5 (close, acct-qm7o.5) SHIPPED**: close-time finalize (recalc-e). `ledger_close_period(period_id,
@@ -159,8 +157,7 @@ the G2b gross value so no forced close is silent), **drain + sweep** (force = dr
 skip — there is no provisional cost leg to fall back on; every gate-scoped pool is claimed via its queue
 row, its aggregate row locked — every hot-path FL statement touches the aggregate first, so no event can
 commit on a swept pool mid-sweep — drained to stream head, then trued: `value_sum := Σ open-layer value`
-in one `RETURNING old` statement whose difference — banker residue and the exact-empty flush
-— posts as a zero-qty `cost_adjustment_line` against `posting_account_map.variance_acct`),
+in one `RETURNING old` statement whose difference, 0 unless the book value is wrong, posts as a zero-qty `cost_adjustment_line` against `posting_account_map.variance_acct`),
 then **fence + re-check + stamp**: advisory `(32022, period)` exclusive waits out in-flight inserts into
 the period and blocks new ones, the gate re-runs on a fresh snapshot (stragglers can only be on unswept
 pools; one more round converges), and `closed_at`/`closed_by`/`state = 'closed'` stamps. Finalize is
@@ -177,12 +174,12 @@ report carries `feed_lag_bytes` (G1): the gate reads feed-maintained floor state
 as the slot — the documented premise is a running feed at close; an undelivered backdated straggler
 surfaces post-close as a loud settlement-guard reject (G2a/G2c alarm), never a silent mis-valuation.
 Tests: `acceptance_close_period` (12 cases: gate block/pass + closing-allows-backdates, idempotent
-re-close, concurrent closer serialization, forced synchronous drain with G2b in the report, all three
-sweep residue sources pinned separately with GL direction, next-period-tail drain on a passing gate,
+re-close, concurrent closer serialization, forced synchronous drain with G2b in the report, exact values with
+nothing to sweep, the GL direction of a residue, next-period-tail drain on a passing gate,
 immutability rejects + next-period flow, guard rails, settle_pool, MissingVarianceAccount fail-loud) +
 `property_close_period` (100 random workloads over a two-day grid straddling the period boundary, closed
 amid arbitrary unsettled state: C1 completeness, C2 oracle equivalence across the close, C3 sweep
-exactness `value_sum == Σ layer value` + conservation including the swept residue, C4 random backdates all
+exactness `value_sum == Σ layer value` with no residue, C4 random backdates all
 reject, C5 re-close no-op, C6 post-close life with `settle_pool` + prefix stability across the closed
 boundary, C7 method isolation).
 
@@ -204,12 +201,7 @@ isolation) plus, at quiesce, at-scale oracle equivalence (V3/V4: an independent 
 only `banker_div`), and emits the provisional-vs-authoritative drift distribution per method — the
 oracle's variance table measured on the live engine. `scripts/soak.sh` and `scripts/slo-sweep.sh`
 (throughput-at-SLO ramp, acct-0at4.8 methodology) are the operator entry points; results in
-[`bench/soak-results.md`](bench/soak-results.md). One invariant-formulation subtlety the soak surfaced
-(small-case property nets can't reach it): the FL exact-empty flush wipes engine aggregate value
-corrections applied before it, so the offline `fold − deltas` identity is not reconstructible for a
-flushed pool with settlements — the drift is bounded, surfaces in the close sweep's residue GL, and the
-post-close `value_sum == Σ open-layer value` check covers those pools exactly (the verify skips-and-counts
-them pre-close as `v2_skipped_flush_wiped`).
+[`bench/soak-results.md`](bench/soak-results.md).
 
 **Backpressure (acct-qm7o.7) SHIPPED**: the recalc-c §5 lever — the deliberate, lazily-engaged
 re-coupling that stops the physical (qty) plane running arbitrarily far ahead of authoritative cost on
@@ -279,6 +271,12 @@ circle search in `ledger-core`.
 entry uses the one of its own date. `ledger_change_standard_cost()` starts a new cost at any time in an open period.
 It revalues the stock at that time and corrects the later entries. Migration `0040`. See design-v3.2 §5.1e. Tests:
 `acceptance_standard_cost`, and S1 to S4 in `property_standard_cost`.
+
+**Receipt values and stock units (acct-zrju.18, acct-zrju.13) SHIPPED**: a receipt sends its total value, and the
+ledger posts exactly that value. FIFO, LIFO and specific issues take a share of the layer value, so an empty pool has
+no value and the close finds no residue. Each item has one stock unit, which cannot change after the first entry.
+Migration `0041`. See design-v3.2 §3.4. Tests: `acceptance_receipt_value`, and random total values in every property
+test.
 
 ## Stack
 

@@ -13,7 +13,7 @@
 //! through the same dispatch, so the two passes must be EQUIVALENT:
 //!
 //!   E1  identical pool_state (per pool: qty, unit_cost, value_sum, layers)
-//!   E2  identical trx_line multiset (pool, line_type, qty, unit_cost)
+//!   E2  identical trx_line multiset (pool, line_type, qty, unit_cost, value)
 //!   E3  identical posting_line multiset (event, amount, debit, credit)
 //!   E4  drain 'failed' rows == direct-path errors, and every inbox row ends
 //!       done or failed (none stuck pending)
@@ -39,19 +39,19 @@ const METHODS: [&str; 4] = ["wac", "fifo", "lifo", "std"];
 struct OpSpec {
     pool_idx: usize, // 0..3
     qty: i64,        // signed: receipt > 0, depletion < 0
-    unit_cost: i64,
+    value: i64,
 }
 
 fn case_strategy() -> impl Strategy<Value = (Vec<usize>, Vec<OpSpec>, u8)> {
     (
         proptest::collection::vec(0usize..METHODS.len(), 3), // per-pool method pick
         proptest::collection::vec(
-            (0usize..3, prop_oneof![1i64..=40, -40i64..=-1], 1i64..=90),
+            (0usize..3, prop_oneof![1i64..=40, -40i64..=-1], 0i64..=3_000),
             1..=MAX_OPS,
         )
         .prop_map(|v| {
             v.into_iter()
-                .map(|(pool_idx, qty, unit_cost)| OpSpec { pool_idx, qty, unit_cost })
+                .map(|(pool_idx, qty, value)| OpSpec { pool_idx, qty, value })
                 .collect()
         }),
         2u8..=5, // drain batch size
@@ -75,7 +75,7 @@ async fn seed_case(pool: &PgPool, method_picks: &[usize]) -> Vec<Fixture> {
 fn op_payload(fixtures: &[Fixture], op: &OpSpec) -> (&'static str, serde_json::Value) {
     let pool_id = fixtures[op.pool_idx].pool_id;
     if op.qty > 0 {
-        ("po_receipt", json!([line(pool_id, "po_receipt_line", op.qty, op.unit_cost)]))
+        ("po_receipt", json!([value_line(pool_id, "po_receipt_line", op.qty, op.value)]))
     } else {
         ("inv_adjustment", json!([line(pool_id, "inv_adjustment_line", op.qty, 0)]))
     }
@@ -84,7 +84,7 @@ fn op_payload(fixtures: &[Fixture], op: &OpSpec) -> (&'static str, serde_json::V
 #[derive(Debug, PartialEq)]
 struct StateSnapshot {
     pool_state: Vec<(i64, i64, i64, i64, i64)>,
-    trx_lines: Vec<(i64, String, i64, i64)>,
+    trx_lines: Vec<(i64, String, i64, i64, Option<i64>)>,
     postings: Vec<(String, i64, i64, i64)>,
 }
 
@@ -96,9 +96,9 @@ async fn snapshot(pool: &PgPool) -> StateSnapshot {
     .fetch_all(pool)
     .await
     .expect("pool_state snapshot");
-    let trx_lines = sqlx::query_as::<_, (i64, String, i64, i64)>(
-        "SELECT pool_id, line_type::text, qty, unit_cost FROM trx_line \
-          ORDER BY pool_id, line_type, qty, unit_cost, id",
+    let trx_lines = sqlx::query_as::<_, (i64, String, i64, i64, Option<i64>)>(
+        "SELECT pool_id, line_type::text, qty, unit_cost, value_amount FROM trx_line \
+          ORDER BY pool_id, line_type, qty, unit_cost, value_amount, id",
     )
     .fetch_all(pool)
     .await

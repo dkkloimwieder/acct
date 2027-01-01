@@ -2,7 +2,7 @@
 //! shared `apply_submission` the staging drain reuses.
 //!
 //! Wire contract (§4): callers send inventory facts only — `(pool_id,
-//! line_type, qty, unit_cost)` per line. The ledger resolves debit/credit (and
+//! line_type, qty)` per line, and the total `value` of each receipt. The ledger resolves debit/credit (and
 //! the STD variance account) from `posting_account_map`; a touched pool with no
 //! row there fails loud (MissingPostingAccounts) regardless of method — FIFO/
 //! LIFO appends post no journal row on the hot path, but the recalc engine
@@ -36,7 +36,7 @@
 //! weighted average on that date (design-v3.2 §5.1c).
 //!
 //! A `transfer_receipt_line` names the shipment that it receives in
-//! `shipment_line_id`, with `unit_cost` 0. It takes its cost from that shipment
+//! `shipment_line_id`, and has no `value`. It takes its cost from that shipment
 //! (design-v3.2 §5.1d).
 //!
 //! Any line failure raises ereport(ERROR) and aborts the whole submission —
@@ -57,18 +57,21 @@ use ledger_spi_common::line_type::decode_line_type;
 use ledger_spi_common::{bulk_write, hydration, pool_row_lock};
 
 /// JSONB element shape for `lines[]` (and `ledger_inbox.lines`). Posting
-/// accounts are NOT on the line (§3.7/§4).
+/// accounts are NOT on the line (§3.7/§4). An unknown field is an error, so a
+/// misspelled `value` cannot pass as a missing one.
 #[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
 pub(crate) struct LineJson {
     pub pool_id: i64,
     pub line_type: String,
     #[serde(default)]
     pub source_id: Option<i64>,
+    /// Whole stock units of the item (design-v3.2 §3.4).
     pub qty: i64,
-    pub unit_cost: i64,
-    /// The signed value of a manual average cost adjustment.
+    /// The total value of a receipt, or the signed value of a manual average cost
+    /// adjustment.
     #[serde(default)]
-    pub value: i64,
+    pub value: Option<i64>,
     /// The `trx_line.id` of the shipment that a transfer receipt receives.
     #[serde(default)]
     pub shipment_line_id: Option<i64>,
@@ -90,9 +93,9 @@ struct PoolCfg {
 /// `posted_at` is RFC3339 text and MUST be the true business/effective time —
 /// it lands on every trx_line as the recalc engine's R-1 ordering key
 /// (recalc-d D1).
-/// `lines` is a JSONB array of `{pool_id, line_type, source_id?, qty, unit_cost}`.
-/// A manual average cost adjustment also has `value`, with `qty` 0. A transfer
-/// receipt also has `shipment_line_id`, with `unit_cost` 0.
+/// `lines` is a JSONB array of `{pool_id, line_type, source_id?, qty}`. A receipt also
+/// has its total `value`. A manual average cost adjustment has a `value` and `qty` 0.
+/// A transfer receipt has `shipment_line_id` and no `value`.
 ///
 /// Returns the new trx.id. Raises ereport!(ERROR, ...) on any failure; the
 /// caller's user-tx then aborts.
@@ -137,12 +140,11 @@ pub(crate) fn apply_submission(
         );
     }
 
-    // Decode lines; a line with no quantity and no value is a no-op.
-    // `adjustments` holds the value of each adjustment line, by line index.
-    let mut adjustments: HashMap<usize, i64> = HashMap::new();
-    let mut lines: Vec<(usize, TrxLineRequest)> = Vec::with_capacity(line_jsons.len());
-    for (idx, l) in line_jsons.iter().enumerate() {
-        if l.qty == 0 && l.value == 0 {
+    // Decode lines; a line with no quantity and no value is a no-op. So a line with
+    // quantity 0 below is a manual adjustment.
+    let mut lines: Vec<TrxLineRequest> = Vec::with_capacity(line_jsons.len());
+    for l in line_jsons {
+        if l.qty == 0 && l.value.unwrap_or(0) == 0 {
             continue;
         }
         let lt = match decode_line_type(&l.line_type) {
@@ -152,48 +154,48 @@ pub(crate) fn apply_submission(
                 format!("ledger_submit_trx: unknown line_type '{}'", l.line_type),
             ),
         };
-        if l.value != 0 {
-            if lt != LineType::ManualAdjustmentLine || l.qty != 0 || l.unit_cost != 0 {
-                bail(
-                    PgSqlErrorCode::ERRCODE_INVALID_PARAMETER_VALUE,
-                    format!(
-                        "ledger_submit_trx: pool {}: a value needs a manual_adjustment_line with \
-                         qty 0 and unit_cost 0",
-                        l.pool_id
-                    ),
-                );
-            }
-            adjustments.insert(idx, l.value);
-        }
-        if (lt == LineType::TransferReceiptLine) != l.shipment_line_id.is_some()
-            || (l.shipment_line_id.is_some() && (l.qty < 0 || l.unit_cost != 0))
+        let is_transfer_receipt = lt == LineType::TransferReceiptLine;
+        if is_transfer_receipt != l.shipment_line_id.is_some()
+            || (is_transfer_receipt && (l.qty < 0 || l.value.is_some()))
         {
             bail(
                 PgSqlErrorCode::ERRCODE_INVALID_PARAMETER_VALUE,
                 format!(
                     "TransferReceipt: pool {}: a transfer_receipt_line, and no other line, needs \
-                     a shipment_line_id, a positive qty and unit_cost 0",
+                     a shipment_line_id, a positive qty and no value",
                     l.pool_id
                 ),
             );
         }
-        lines.push((
-            idx,
-            TrxLineRequest {
-                pool_id: l.pool_id,
-                line_type: lt,
-                source_id: l.source_id,
-                qty: l.qty,
-                unit_cost: l.unit_cost,
-                shipment_line_id: l.shipment_line_id,
-            },
-        ));
+        let value_fits = match l.value {
+            Some(value) if l.qty > 0 => value >= 0,
+            Some(_) => l.qty == 0 && lt == LineType::ManualAdjustmentLine,
+            None => l.qty < 0 || is_transfer_receipt,
+        };
+        if !value_fits {
+            bail(
+                PgSqlErrorCode::ERRCODE_INVALID_PARAMETER_VALUE,
+                format!(
+                    "LineValue: pool {}: a receipt needs its total value, which is not negative. \
+                     A manual_adjustment_line with qty 0 needs a value. No other line has one",
+                    l.pool_id
+                ),
+            );
+        }
+        lines.push(TrxLineRequest {
+            pool_id: l.pool_id,
+            line_type: lt,
+            source_id: l.source_id,
+            qty: l.qty,
+            value: l.value.unwrap_or(0),
+            shipment_line_id: l.shipment_line_id,
+        });
     }
 
     // 1. Unlocked reference-data read for every touched pool. Fails loud on an
     //    unknown pool or a missing posting_account_map row (§4).
     let touched: Vec<i64> =
-        lines.iter().map(|(_, l)| l.pool_id).collect::<BTreeSet<i64>>().into_iter().collect();
+        lines.iter().map(|l| l.pool_id).collect::<BTreeSet<i64>>().into_iter().collect();
     if enforce_backpressure {
         check_backpressure(&touched);
     }
@@ -217,8 +219,8 @@ pub(crate) fn apply_submission(
         }
     }
 
-    for (idx, line) in &lines {
-        if adjustments.contains_key(idx) {
+    for line in &lines {
+        if line.qty == 0 {
             require_period_average(line.pool_id, &cfgs[&line.pool_id], posted_at);
         }
     }
@@ -243,16 +245,22 @@ pub(crate) fn apply_submission(
     };
 
     // 3. Ledger-core phase (STD / specific), original submission order.
+    // The units of each shipment that earlier lines of this batch receive.
+    let mut planned: HashMap<i64, i64> = HashMap::new();
     let core_lines: Vec<TrxLineRequest> = lines
         .iter()
-        .filter(|(_, l)| is_core(l.pool_id))
-        .map(|(_, l)| {
-            // The cost of a std or specific shipment is a whole unit cost.
-            let unit_cost = match l.shipment_line_id {
-                Some(_) => next_transfer_share(l) / l.qty,
-                None => l.unit_cost,
+        .filter(|l| is_core(l.pool_id))
+        .map(|l| {
+            let value = match l.shipment_line_id {
+                Some(shipment) => {
+                    let before = planned.entry(shipment).or_default();
+                    let share = next_transfer_share(l, *before);
+                    *before += l.qty;
+                    share
+                }
+                None => l.value,
             };
-            TrxLineRequest { unit_cost, ..l.clone() }
+            TrxLineRequest { value, ..l.clone() }
         })
         .collect();
     if !core_lines.is_empty() {
@@ -293,16 +301,17 @@ pub(crate) fn apply_submission(
 
     // 4. Commutative phase (WAC / FIFO / LIFO), sorted by (pool_id, submission
     //    index) — the tier-2 ascending tuple-lock order.
-    let mut cte_lines: Vec<&(usize, TrxLineRequest)> =
-        lines.iter().filter(|(_, l)| !is_core(l.pool_id)).collect();
-    cte_lines.sort_by_key(|(idx, l)| (l.pool_id, *idx));
+    let mut cte_lines: Vec<&TrxLineRequest> =
+        lines.iter().filter(|l| !is_core(l.pool_id)).collect();
+    cte_lines.sort_by_key(|l| l.pool_id);
 
     let posted_at_txt = posted_at.to_rfc3339();
-    for (idx, line) in cte_lines {
+    for line in cte_lines {
         let cfg = cfgs.get(&line.pool_id).expect("validated above");
-        match adjustments.get(idx) {
-            Some(&value) => dispatch_adjustment(line, value, cfg, trx_id, &posted_at_txt),
-            None => dispatch_cte_line(line, cfg, trx_id, &posted_at_txt),
+        if line.qty == 0 {
+            dispatch_adjustment(line, cfg, trx_id, &posted_at_txt);
+        } else {
+            dispatch_cte_line(line, cfg, trx_id, &posted_at_txt);
         }
     }
 
@@ -337,15 +346,16 @@ fn require_period_average(pool_id: i64, cfg: &PoolCfg, posted_at: DateTime<Utc>)
 }
 
 /// The value that a transfer receipt takes, after the receipts of the same
-/// shipment that are already in the ledger.
-fn next_transfer_share(line: &TrxLineRequest) -> i64 {
+/// shipment that are already in the ledger and `planned` units of this submission
+/// that are not.
+fn next_transfer_share(line: &TrxLineRequest, planned: i64) -> i64 {
     Spi::connect_mut(|client| -> Result<Option<i64>, pgrx::spi::Error> {
         client
             .update(
                 "SELECT transfer_share($1, (SELECT COALESCE(sum(qty), 0)::bigint FROM trx_line \
-                                             WHERE shipment_line_id = $1), $2)",
+                                             WHERE shipment_line_id = $1) + $3, $2)",
                 None,
-                &[line.shipment_line_id.into(), line.qty.into()],
+                &[line.shipment_line_id.into(), line.qty.into(), planned.into()],
             )?
             .first()
             .get::<i64>(1)
@@ -364,12 +374,12 @@ fn next_transfer_share(line: &TrxLineRequest) -> i64 {
 /// units than the shipment still has. The row locks, in ascending order, keep two
 /// receipts of one shipment apart.
 fn require_shipments(
-    lines: &[(usize, TrxLineRequest)],
+    lines: &[TrxLineRequest],
     cfgs: &HashMap<i64, PoolCfg>,
     posted_at: DateTime<Utc>,
 ) {
     let mut by_shipment: BTreeMap<i64, Vec<&TrxLineRequest>> = BTreeMap::new();
-    for (_, line) in lines {
+    for line in lines {
         if let Some(shipment) = line.shipment_line_id {
             by_shipment.entry(shipment).or_default().push(line);
         }
@@ -445,17 +455,16 @@ fn require_shipments(
 /// a negative value.
 fn dispatch_adjustment(
     line: &TrxLineRequest,
-    value: i64,
     cfg: &PoolCfg,
     trx_id: i64,
     posted_at_txt: &str,
 ) {
     let accounts = cfg.accounts.as_ref().expect("validated in apply_submission");
     let (rcv_debit, rcv_credit) = accounts.pair_for(line.line_type);
-    let (debit, credit) = if value > 0 { (rcv_debit, rcv_credit) } else { (rcv_credit, rcv_debit) };
+    let (debit, credit) = if line.value > 0 { (rcv_debit, rcv_credit) } else { (rcv_credit, rcv_debit) };
     let res = cte::wac_adjust(
         line.pool_id,
-        value,
+        line.value,
         trx_id,
         line.line_type.as_sql(),
         line.source_id,
@@ -473,18 +482,15 @@ fn dispatch_cte_line(line: &TrxLineRequest, cfg: &PoolCfg, trx_id: i64, posted_a
     let lt = line.line_type.as_sql();
     let accounts = cfg.accounts.as_ref().expect("validated in apply_submission");
 
+    let receipt_value = || match line.shipment_line_id {
+        Some(_) => next_transfer_share(line, 0),
+        None => line.value,
+    };
+
     match (cfg.method, line.qty > 0) {
         (PoolMethod::Wac, true) => {
             let (debit, credit) = accounts.pair_for(line.line_type);
-            let value = match line.shipment_line_id {
-                Some(_) => next_transfer_share(line),
-                None => line.qty.checked_mul(line.unit_cost).unwrap_or_else(|| {
-                    bail(
-                        PgSqlErrorCode::ERRCODE_NUMERIC_VALUE_OUT_OF_RANGE,
-                        format!("ledger_submit_trx: receipt value overflow on pool {}", line.pool_id),
-                    )
-                }),
-            };
+            let value = receipt_value();
             let res = cte::wac_receipt(
                 line.pool_id,
                 line.qty,
@@ -530,15 +536,12 @@ fn dispatch_cte_line(line: &TrxLineRequest, cfg: &PoolCfg, trx_id: i64, posted_a
             }
         }
         (PoolMethod::Fifo | PoolMethod::Lifo, true) => {
-            // The cost of a FIFO or LIFO shipment is a whole unit cost.
-            let unit_cost = match line.shipment_line_id {
-                Some(_) => next_transfer_share(line) / line.qty,
-                None => line.unit_cost,
-            };
+            let value = receipt_value();
             let res = cte::fl_receipt(
                 line.pool_id,
                 line.qty,
-                unit_cost,
+                banker_div(value as i128, line.qty),
+                value,
                 line.shipment_line_id,
                 trx_id,
                 lt,

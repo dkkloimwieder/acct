@@ -46,7 +46,7 @@ fn receipt(pool_id: i64, qty: i64, cost: i64) -> TrxLineRequest {
         line_type: LineType::PoReceiptLine,
         source_id: Some(1),
         qty,
-        unit_cost: cost,
+        value: qty * cost,
         shipment_line_id: None,
     }
 }
@@ -57,7 +57,7 @@ fn deplete(pool_id: i64, qty: i64) -> TrxLineRequest {
         line_type: LineType::InvAdjustmentLine,
         source_id: Some(2),
         qty: -qty,
-        unit_cost: 0,
+        value: 0,
         shipment_line_id: None,
     }
 }
@@ -378,6 +378,41 @@ fn specific_partial_depletion_is_rejected() {
         err,
         LedgerError::SpecificPartialDepletion { pool_id: 1, requested: 2, layer_qty: 5 }
     );
+}
+
+/// 3 units for 1,000: no unit cost gives this value, and every method posts it.
+#[test]
+fn a_receipt_posts_its_exact_value() {
+    let line = TrxLineRequest { value: 1000, ..receipt(1, 3, 0) };
+    for method in [PoolMethod::Wac, PoolMethod::Specific, PoolMethod::Std] {
+        let mut s = Snapshot::default();
+        pool(&mut s, 1, method);
+        s.standard_cost_of.insert(1, 300);
+        let r = plan_apply(&mut s, &[line.clone()], ts()).unwrap();
+        assert_eq!(r.trx_lines[0].value, Some(1000));
+        let legs: Vec<i64> = r.posting_lines.iter().map(|p| p.amount).collect();
+        if method == PoolMethod::Std {
+            assert_eq!(legs, [900, 100]);
+            continue;
+        }
+        assert_eq!((r.trx_lines[0].unit_cost, legs), (333, vec![1000]));
+        assert!(r.pool_state_mutations.iter().all(|m| matches!(
+            m,
+            PoolStateMutation::UpsertAggregate { value_sum: 1000, .. }
+                | PoolStateMutation::InsertLayer { value_sum: 1000, .. }
+        )));
+        // The issue takes all of it back.
+        if method == PoolMethod::Specific {
+            let layer = PoolStateRow { layer_id: 42, qty: 3, unit_cost: 333, value_sum: 1000 };
+            s.pools.get_mut(&1).unwrap().push(layer);
+        }
+        let out = plan_apply(&mut s, &[deplete(1, 3)], ts()).unwrap();
+        assert_eq!(out.posting_lines[0].amount, 1000);
+        assert!(matches!(
+            out.pool_state_mutations.last(),
+            Some(PoolStateMutation::UpsertAggregate { qty: 0, value_sum: 0, .. })
+        ));
+    }
 }
 
 // ---- FIFO/LIFO strict stubs ----

@@ -155,9 +155,9 @@ async fn a_receipt_must_match_its_shipment() {
     for bad in [
         line(2, "transfer_receipt_line", 1, 100),
         json!({"pool_id": 2, "line_type": "transfer_receipt_line", "source_id": 1, "qty": 1,
-               "unit_cost": 100, "shipment_line_id": s}),
+               "value": 100, "shipment_line_id": s}),
         json!({"pool_id": 2, "line_type": "po_receipt_line", "source_id": 1, "qty": 1,
-               "unit_cost": 0, "shipment_line_id": s}),
+               "value": 0, "shipment_line_id": s}),
     ] {
         let message = text(submit_line(&pool, "transfer_receipt", 3, T12, bad).await, "22023");
         assert!(message.contains("needs"), "{message}");

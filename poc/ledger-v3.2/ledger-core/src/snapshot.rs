@@ -53,7 +53,7 @@ impl PostingAccounts {
 ///    (banker-rounded). WAC and the Path C provisional basis for FIFO/LIFO.
 ///  - `layer_id > 0` materialized layer (specific pools only): `qty` = layer qty
 ///    (1 for specific), `unit_cost` = the layer's immutable per-unit cost,
-///    `value_sum` = `qty*unit_cost`. `layer_id` equals the receipt trx_line.id
+///    `value_sum` = the value of the receipt. `layer_id` equals the receipt trx_line.id
 ///    that created the layer.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PoolStateRow {
@@ -61,7 +61,7 @@ pub struct PoolStateRow {
     pub qty: i64,
     pub unit_cost: i64,
     /// Cumulative book value. `unit_cost == banker_div(value_sum, qty)` for the
-    /// aggregate; `qty*unit_cost` for layer rows (acct-0qps).
+    /// aggregate; the value of the receipt for layer rows.
     pub value_sum: i64,
 }
 

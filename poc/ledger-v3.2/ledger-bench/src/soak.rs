@@ -431,7 +431,7 @@ pub async fn run_soak(cfg: SoakCfg) -> Result<SoakReport, String> {
             .bind(source_id)
             .bind(chrono::Utc::now().to_rfc3339())
             .bind(json!([{"pool_id": pool_id, "line_type": "po_receipt_line",
-                          "source_id": source_id, "qty": -qty, "unit_cost": 100}]))
+                          "source_id": source_id, "qty": -qty, "value": -qty * 100}]))
             .execute(&pool)
             .await
             .map_err(|e| format!("fill negative pool {pool_id}: {e}"))?;
@@ -482,7 +482,7 @@ pub async fn run_soak(cfg: SoakCfg) -> Result<SoakReport, String> {
         .bind(probe_sid)
         .bind(chrono::Utc::now().to_rfc3339())
         .bind(json!([{"pool_id": 1, "line_type": "po_receipt_line", "source_id": probe_sid,
-                      "qty": 1, "unit_cost": 100}]))
+                      "qty": 1, "value": 100}]))
         .fetch_one(&pool)
         .await;
     let immutability_probe_sqlstate = match in_period {
@@ -496,7 +496,7 @@ pub async fn run_soak(cfg: SoakCfg) -> Result<SoakReport, String> {
             .bind(probe_sid + 1)
             .bind(&next_day)
             .bind(json!([{"pool_id": 1, "line_type": "po_receipt_line",
-                          "source_id": probe_sid + 1, "qty": 1, "unit_cost": 100}]))
+                          "source_id": probe_sid + 1, "qty": 1, "value": 100}]))
             .fetch_one(&pool)
             .await
             .is_ok();

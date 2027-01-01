@@ -34,7 +34,7 @@ const TS_GRID: [&str; 6] = [T09, T10, T11, T12, T13, T14];
 
 #[derive(Clone, Debug)]
 enum Op {
-    Receipt { pool_idx: usize, qty: i64, unit_cost: i64, ts_idx: usize },
+    Receipt { pool_idx: usize, qty: i64, value: i64, ts_idx: usize },
     Deplete { pool_idx: usize, qty: i64, ts_idx: usize },
     /// A full feed tick.
     Ingest,
@@ -48,9 +48,9 @@ type SettlementSeed = Option<(usize, i64)>;
 
 fn op_strategy(n_pools: usize) -> impl Strategy<Value = Op> {
     prop_oneof![
-        4 => (0..n_pools, 1i64..=50, 1i64..=200, 0..TS_GRID.len())
-            .prop_map(|(pool_idx, qty, unit_cost, ts_idx)| Op::Receipt {
-                pool_idx, qty, unit_cost, ts_idx
+        4 => (0..n_pools, 1i64..=50, 0i64..=9_000, 0..TS_GRID.len())
+            .prop_map(|(pool_idx, qty, value, ts_idx)| Op::Receipt {
+                pool_idx, qty, value, ts_idx
             }),
         2 => (0..n_pools, 1i64..=60, 0..TS_GRID.len())
             .prop_map(|(pool_idx, qty, ts_idx)| Op::Deplete { pool_idx, qty, ts_idx }),
@@ -95,7 +95,7 @@ async fn run_case(pool: &PgPool, n_pools: usize, settlements: &[SettlementSeed],
     let mut source_id = 1000i64;
     for op in ops {
         match op {
-            Op::Receipt { pool_idx, qty, unit_cost, ts_idx } => {
+            Op::Receipt { pool_idx, qty, value, ts_idx } => {
                 source_id += 1;
                 let pid = (*pool_idx + 1) as i64;
                 submit_at(
@@ -103,7 +103,7 @@ async fn run_case(pool: &PgPool, n_pools: usize, settlements: &[SettlementSeed],
                     "po_receipt",
                     source_id,
                     TS_GRID[*ts_idx],
-                    json!([line(pid, "po_receipt_line", *qty, *unit_cost)]),
+                    json!([value_line(pid, "po_receipt_line", *qty, *value)]),
                 )
                 .await;
             }

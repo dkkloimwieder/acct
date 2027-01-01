@@ -121,7 +121,6 @@ fn receipt(
     let (debit_account, credit_account) = accounts.pair_for(line.line_type);
 
     let q = line.qty; // > 0
-    let c_actual = line.unit_cost;
     let new_qty = old_qty
         .checked_add(q)
         .ok_or_else(|| overflow(format!("std receipt qty on pool {}", line.pool_id)))?;
@@ -131,6 +130,7 @@ fn receipt(
         pool_id: line.pool_id,
         qty: q,
         unit_cost: c_std, // STD records the standard, not the actual
+        value: Some(line.value),
         source_trx_line_id: None,
         line_type: line.line_type,
         source_id: line.source_id,
@@ -150,15 +150,14 @@ fn receipt(
         posted_at,
     });
 
-    // Variance leg: Q*(C_actual - C_std). Source's net credit becomes Q*C_actual.
-    let delta_unit = (c_actual as i128) - (c_std as i128);
-    if delta_unit != 0 {
+    // Variance leg: value - Q*C_std. Source's net credit becomes the exact value.
+    let variance = line.value as i128 - std_value as i128;
+    if variance != 0 {
         let variance_account = accounts
             .variance
             .ok_or(LedgerError::MissingVarianceAccount { pool_id: line.pool_id })?;
-        let variance: i128 = (q as i128) * delta_unit;
-        // delta > 0 (paid more than standard, unfavorable): debit variance,
-        // credit source (the contra). delta < 0 (favorable): debit source, credit variance.
+        // > 0 (paid more than standard, unfavorable): debit variance,
+        // credit source (the contra). < 0 (favorable): debit source, credit variance.
         let (var_debit, var_credit, amount) = if variance > 0 {
             (variance_account, credit_account, variance)
         } else {
@@ -212,6 +211,7 @@ fn deplete(
         pool_id: line.pool_id,
         qty: line.qty,
         unit_cost: c_std,
+        value: None,
         source_trx_line_id: None,
         line_type: line.line_type,
         source_id: line.source_id,

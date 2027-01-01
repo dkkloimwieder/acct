@@ -391,7 +391,7 @@ async fn direct_methods() {
     // Missing posting_account_map fails loud EVEN for an alt-C fifo append
     // (recalc needs the config later — §4 fail-loud at submit time).
     for stmt in [
-        "INSERT INTO sku (id, code, name) VALUES (9, 'SKU-9', 'no-map sku')",
+        "INSERT INTO sku (id, code, name, stock_unit) VALUES (9, 'SKU-9', 'no-map sku', 'each')",
         "INSERT INTO location (id, code, name) VALUES (9, 'LOC-9', 'no-map loc')",
         "INSERT INTO pool (id, sku_id, location_id, method) VALUES (9, 9, 9, 'fifo')",
     ] {

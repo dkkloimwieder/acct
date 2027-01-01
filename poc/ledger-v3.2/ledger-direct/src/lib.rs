@@ -6,8 +6,8 @@
 //! Two SPI entry points:
 //!
 //! - `ledger_submit_trx(trx_type, source_id, posted_at, lines)` — the direct
-//!   path. Callers send inventory facts only (`pool_id, line_type, qty,
-//!   unit_cost`); the ledger resolves GL accounts from `posting_account_map`
+//!   path. Callers send inventory facts only (`pool_id, line_type, qty`, and
+//!   the total `value` of a receipt); the ledger resolves GL accounts from `posting_account_map`
 //!   (§3.7). Dispatch is per pool method:
 //!     - WAC — SPIKE-B single-statement commutative CTEs (qty gate in the
 //!       UPDATE's WHERE, the issue takes its share of the pool value, cost
