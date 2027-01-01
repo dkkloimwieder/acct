@@ -150,7 +150,7 @@ impl FeedConsumer {
     /// Under the decided posture (acct-1vur.2b) that re-fold may find a
     /// CLOSED period was valued over the missing events. It then halts the
     /// pool into `recalc_escalation` rather than absorbing or skipping the
-    /// divergence; the exit is the reopen workflow (acct-1vur.9). Recovery
+    /// divergence; the exit is `ledger_reopen_period`. Recovery
     /// surfaces damage — it does not promise to repair it.
     ///
     /// A reseed that failed, or that the process did not live to run, stays

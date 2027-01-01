@@ -41,6 +41,9 @@
 //!   immutable finalize stamp (`state → closed`; the 0017 triggers make the
 //!   period lock a schema invariant; PeriodClosed = SQLSTATE 55000).
 //!
+//! - `ledger_reopen_period(period_id, actor, reason)` — open the latest closed
+//!   period again, and restart the pools that halted against it (§7.5).
+//!
 //! - `ledger_settle_pool(pool_id)` — force-drain ONE pool to its stream head
 //!   synchronously (the on-demand worker shape; recalc-e §7).
 //!
@@ -57,6 +60,7 @@
 //! - `drain`            — `ledger_staging_drain`
 //! - `recalc`           — `ledger_recalc_step` + the claimed-pass machinery
 //! - `close`            — `ledger_close_period` / `ledger_settle_pool`
+//! - `reopen`           — `ledger_reopen_period`
 //! - `revalue`          — `ledger_change_standard_cost`
 //! - `ledger_error_map` — LedgerError → ereport!(ERROR, ...) at the SPI boundary
 
@@ -71,6 +75,7 @@ pub(crate) mod cte;
 pub(crate) mod drain;
 pub(crate) mod ledger_error_map;
 pub(crate) mod recalc;
+pub(crate) mod reopen;
 pub(crate) mod revalue;
 pub(crate) mod submit;
 

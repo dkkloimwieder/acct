@@ -6,8 +6,8 @@
 //! plus a finalize stamp, not an adjustment storm (recalc-e §1). One call to
 //! `ledger_close_period(period_id, actor, force)` is one transaction:
 //!
-//! 1. **Closer mutex** — advisory `(32021, period_id)` exclusive serializes
-//!    concurrent close callers. Re-closing a closed period returns an
+//! 1. **Closer mutex** — advisory `(32021, 0)` exclusive serializes every
+//!    close and every reopen. Re-closing a closed period returns an
 //!    `already_closed` no-op report (idempotent). Periods close in
 //!    `start_date` order: an earlier still-open period fails loud — closing
 //!    out of order would let a backdate into the open earlier period re-cost
@@ -115,14 +115,16 @@ use serde_json::{json, Value};
 use crate::ledger_error_map;
 use crate::recalc::{
     circle_json, claim_pool, drain_pool_to_head, escalated_pools, lock_all_items, lock_item,
-    recalculated, resolve_accounts, DrainOutcome, DrainStats,
+    recalculated, resolve_accounts, DrainOutcome, DrainStats, REOPEN_REMEDY,
 };
 use crate::submit::{bail, require_read_committed};
 
-/// Advisory keyspace (database-local, int4 pair for pg_locks legibility):
-/// closer-vs-closer mutex and the stamp fence of 0017. Period ids must fit
-/// int4.
-const MUTEX_CLASS: i32 = 32021;
+/// The one advisory key that every close and every reopen holds exclusively. A
+/// key per period is not enough: the close of a later period reads that this one
+/// is closed, and a reopen must not commit between that read and the stamp.
+const CLOSE_MUTEX: (i32, i32) = (32021, 0);
+
+/// Advisory keyspace of the stamp fence of 0017. Period ids must fit int4.
 const FENCE_CLASS: i32 = 32022;
 
 /// The global stamp-fence slot (acct-1vur.3): every physical `trx_line`
@@ -137,11 +139,11 @@ const FENCE_SENTINEL: i32 = 0;
 /// fail-loud backstop.
 const MAX_RECHECK_ROUNDS: usize = 64;
 
-struct Period {
+pub(crate) struct Period {
     end: String,
-    state: String,
-    closed_at: Option<String>,
-    closed_by: Option<String>,
+    pub(crate) state: String,
+    pub(crate) closed_at: Option<String>,
+    pub(crate) closed_by: Option<String>,
 }
 
 /// One gate-scoped pool: fifo, lifo or wac with physical activity ≤ end-of-period.
@@ -179,7 +181,7 @@ struct SweepResult {
 fn ledger_close_period(period_id: i64, actor: &str, force: bool) -> pgrx::JsonB {
     require_read_committed("ledger_close_period");
     let key = advisory_key(period_id);
-    advisory_lock(MUTEX_CLASS, key);
+    lock_closes();
 
     let period = load_period(period_id);
     if period.state == "closed" {
@@ -231,7 +233,7 @@ fn ledger_close_period(period_id: i64, actor: &str, force: bool) -> pgrx::JsonB 
                 "pool_id": pool_id,
                 "closed_period_id": period_id,
                 "reason": "recalc halted: re-fold contradicts a closed period",
-                "remedy": "reopen the closed period (acct-1vur.9); see recalc_escalations",
+                "remedy": REOPEN_REMEDY,
             })
         })
         .collect();
@@ -488,7 +490,7 @@ fn ledger_settle_pool(pool_id: i64) -> pgrx::JsonB {
                     "depletion_trx_line_id": e.depletion_trx_line_id,
                     "diverging_depletions": e.diverging_depletions,
                     "reason": "recalc halted: re-fold contradicts frozen history",
-                    "remedy": "reopen the closed period (acct-1vur.9); see recalc_escalations",
+                    "remedy": REOPEN_REMEDY,
                 },
                 "passes": s.passes,
             })),
@@ -575,7 +577,7 @@ fn current_wal_lsn() -> String {
 /// that recovery SURFACES the damage and reopen REPAIRS it —
 /// `ledger_feed_reseed()` re-folds every strict pool, a pool whose re-fold
 /// contradicts a frozen period halts into `recalc_escalation` (named in this
-/// gate's `halted` arm), and the exit is the reopen workflow (acct-1vur.9).
+/// gate's `halted` arm), and the exit is `ledger_reopen_period`.
 /// The period-coverage side door is closed separately by acct-1vur.3.
 fn feed_currency(gate_lsn: &str) -> Option<String> {
     Spi::connect_mut(|client| -> Result<Option<String>, pgrx::spi::Error> {
@@ -699,6 +701,11 @@ fn advisory_key(period_id: i64) -> i32 {
     })
 }
 
+/// Wait until no other close or reopen runs, and keep them out.
+pub(crate) fn lock_closes() {
+    advisory_lock(CLOSE_MUTEX.0, CLOSE_MUTEX.1);
+}
+
 /// Take an exclusive xact-scope advisory lock. Runs as a mutable SPI
 /// statement deliberately: pgrx executes read-only SPI on the call-start
 /// snapshot until the transaction's first mutable statement, and everything
@@ -715,7 +722,7 @@ fn advisory_lock(class: i32, key: i32) {
     })
 }
 
-fn load_period(period_id: i64) -> Period {
+pub(crate) fn load_period(period_id: i64) -> Period {
     Spi::connect_mut(|client| -> Result<Option<Period>, pgrx::spi::Error> {
         let mut t = client.update(
             "SELECT end_date::text, state, closed_at::text, closed_by \
@@ -731,12 +738,12 @@ fn load_period(period_id: i64) -> Period {
         }))
     })
     .unwrap_or_else(|e| {
-        bail(PgSqlErrorCode::ERRCODE_INTERNAL_ERROR, format!("ledger_close_period: period load failed: {e}"))
+        bail(PgSqlErrorCode::ERRCODE_INTERNAL_ERROR, format!("accounting_period {period_id}: load failed: {e}"))
     })
     .unwrap_or_else(|| {
         bail(
             PgSqlErrorCode::ERRCODE_UNDEFINED_OBJECT,
-            format!("ledger_close_period: accounting_period {period_id} does not exist"),
+            format!("accounting_period {period_id} does not exist"),
         )
     })
 }
@@ -902,8 +909,7 @@ fn sweep_pool(
             format!(
                 "RecalcHalted: close aborted — pool {pool_id} re-folds against frozen \
                  history ({}), diverging depletions {}, exemplar trx_line {}. Costing on \
-                 this pool cannot proceed; repair requires reopening the period \
-                 (acct-1vur.9). Run ledger_recalc_step() to record it in \
+                 this pool cannot proceed; {REOPEN_REMEDY}. Run ledger_recalc_step() to record it in \
                  recalc_escalations.",
                 match e.closed_period_id {
                     Some(p) => format!("closed period {p}"),

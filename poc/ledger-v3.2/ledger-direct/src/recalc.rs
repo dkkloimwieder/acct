@@ -254,7 +254,7 @@ fn ledger_recalc_step() -> pgrx::JsonB {
             "depletion_trx_line_id": e.depletion_trx_line_id,
             "diverging_depletions": e.diverging_depletions,
             "reason": "recalc halted: re-fold contradicts frozen history",
-            "remedy": "reopen the closed period (acct-1vur.9); see recalc_escalations",
+            "remedy": REOPEN_REMEDY,
         })),
         "circle": out.circle.as_ref().map(circle_json),
         "requeued": out.requeued,
@@ -736,6 +736,10 @@ fn recost_receivers(shipments: &[i64], receivers: &[i64]) {
     })
 }
 
+/// What an operator does about a halted pool.
+pub(crate) const REOPEN_REMEDY: &str =
+    "reopen the closed period with ledger_reopen_period(); see recalc_escalations";
+
 /// One pool's re-fold contradicting a frozen period (acct-1vur.2b).
 pub(crate) struct Escalation {
     pub(crate) pool_id: i64,
@@ -943,8 +947,7 @@ pub(crate) fn claim_pool(pool_id: i64) -> Claim {
             PgSqlErrorCode::ERRCODE_OBJECT_NOT_IN_PREREQUISITE_STATE,
             format!(
                 "RecalcHalted: pool {pool_id} is halted — its re-fold contradicts {}. \
-                 Costing cannot proceed; repair requires reopening the period \
-                 (acct-1vur.9). See recalc_escalations.",
+                 Costing cannot proceed; {REOPEN_REMEDY}",
                 match period {
                     Some(p) => format!("closed period {p}"),
                     None => "frozen history below the closed-period frontier".to_string(),
@@ -1104,8 +1107,8 @@ fn claim_next() -> Option<Claim> {
             //
             // Pools halted by an unresolved escalation are not claimed: their fold
             // is known to contradict a frozen period, so a pass could only
-            // rediscover that and spin (acct-1vur.2b). The reopen workflow clears
-            // the escalation.
+            // rediscover that and spin (acct-1vur.2b). `ledger_reopen_period`
+            // clears the escalation.
             let candidate = {
                 let mut t = client.update(
                     "SELECT c.pool_id FROM ( \

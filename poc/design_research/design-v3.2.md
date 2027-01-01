@@ -1,12 +1,12 @@
 # design-v3.2: cost-ledger spec-of-record — the surviving architecture
 
 > **Status: spec-of-record.** This describes the v3.2 costing plane **as built** on `main` through
-> migration `0041` (see §2 for the migration high-water mark) and the `acct-1vur` hardening lane. It is
+> migration `0042` (see §2 for the migration high-water mark) and the `acct-1vur` hardening lane. It is
 > the authoritative description of the costing plane; the code is the implementation of this document,
 > not the other way round. Authoring work item: `acct-476a.1`.
 >
-> **Residual open work on the surfaces described here:** `acct-1vur.9` (the reopen workflow, §7.3)
-> and `acct-1vur.7` (the period-creation frontier check, §7.2) are named at their sites. The owner
+> **Residual open work on the surfaces described here:** `acct-1vur.7` (the
+> period-creation frontier check, §7.2) is named at its site. The owner
 > approved 13 rules for average cost on 2027-01-01. See
 > [`average-cost-design-proposal-2027-01-01.md`](average-cost-design-proposal-2027-01-01.md). The
 > moving weighted average (§3.3, §3a, §5.1b), the period weighted average (§5.1c) and the correction of
@@ -112,6 +112,7 @@ as new migrations, never as edits.
 | `0039` | Range change while closing | The range of an item can change from the first day of a period in state `closing`, which still takes entries. See §5.1d |
 | `0040` | Standard cost history | `standard_cost` keeps every standard cost with its start in `start_at`, and it is append-only. `standard_cost_at(sku_id, location_id, at)`: the cost that is valid at a time. A later standard cost needs its revaluation trx. The date guard of `0033` also covers the event `revaluation`. See §5.1e |
 | `0041` | Receipt value and stock unit | `sku.stock_unit`: the name of the unit of every quantity. It cannot change after the first entry. `trx_line.value_amount` also holds the total value of every receipt. `cost_layer_consumption.value` replaces its `unit_cost`. See §3.4 |
+| `0042` | Period reopen | `accounting_period_reopening`: one record for each reopen, with the actor, the reason and the close that it undoes. The transition guard permits `closed → open` only with that record, and only for the latest closed period. `recalc_escalations` names the function. See §7.5 |
 
 Two schema properties are load-bearing rather than incidental:
 
@@ -359,6 +360,7 @@ has no `value`. A line with an unknown field fails, so an old `unit_cost` cannot
 - `ledger_recalc_step()` — one claim-driven recalc worker tick (§5).
 - `ledger_settle_pool(pool_id)` — on-demand: drain one pool to its stream head synchronously.
 - `ledger_close_period(period_id, actor, force) → report` — see §7.
+- `ledger_reopen_period(period_id, actor, reason) → report` — see §7.5.
 - `ledger_change_standard_cost(sku_id, location_id, unit_cost, start_at) → standard_cost.id` — see §5.1e.
   `start_at` is RFC3339 text.
 
@@ -435,7 +437,7 @@ authoritative cost is needed — not merely when a correction lands.
    > are the only checkpoint; a pool with a floor replays from opening, O(depth). Historical
    > checkpoints keyed to prior period boundaries would only pay off for a backdate into an already-
    > closed period. Admission refuses that outright (§7.2's monotonic frontier), and after Q8 the one
-   > path that reaches it — reopen (`acct-1vur.9`) — is a rare, audited, operator-initiated act, not a
+   > path that reaches it — reopen (§7.5) — is a rare, audited, operator-initiated act, not a
    > steady-state shape. So the benefit stays unreachable in the steady state and the storage +
    > invalidation machinery is not warranted; revisit only if reopen-driven deep replay shows up on the
    > G2 gauges. Correctness is unaffected either way — full-opening replay is always correct, just
@@ -839,8 +841,8 @@ so `db/postgresql.conf` sets them and `scripts/check-cluster-prereqs.sh` verifie
 
 **The residual gap is accepted, not closed.** A slot dropped and re-created past an undelivered gap
 reads perfectly current: a fresh cursor satisfies the §7 feed-currency leg, so the close gate cannot
-distinguish it from a healthy feed. Recovery is what surfaces the resulting divergence, and the reopen
-workflow is what repairs it — recorded as an **escalation path** (§7), not an unfinished defect.
+distinguish it from a healthy feed. Recovery is what surfaces the resulting divergence, and reopen (§7.5)
+is what repairs it — recorded as an **escalation path** (§7), not an unfinished defect.
 
 ## 7. Close
 
@@ -853,7 +855,7 @@ period covers `posted_at ∈ [start_date, end_date + 1)`, with the bounds pinned
 
 ### 7.1 The four phases
 
-**1. Closer mutex.** Advisory `(32021, period_id)` exclusive serializes concurrent closers. Re-closing
+**1. Closer mutex.** Advisory `(32021, 0)` exclusive serializes every close and every reopen (§7.5). Re-closing
 a closed period returns an `already_closed` no-op report — close is idempotent. **Periods close in
 `start_date` order**: an earlier still-open period fails loud, because closing out of order would let a
 backdate into that earlier period re-cost this one's depletions and wedge the engine against the
@@ -901,7 +903,8 @@ statement touches the aggregate first, so no physical event can commit on a swep
 transaction resolves — drained to stream head, then trued: `value_sum := Σ open-layer value − open
 shortage value` in one statement whose `RETURNING old` yields the residue. The shortage term covers a
 next-period issue that is still short. All values are exact (§3.4), so the residue is 0 unless the book value is
-wrong (`acct-zrju.12` decides if the close must then abort). A nonzero residue posts as a single zero-qty
+wrong. One known case is a period that closed without an undelivered entry: its second close posts the opposite
+amount (§7.5). A nonzero residue posts as a single zero-qty
 `cost_adjustment_line` + `posting_line` against `variance_acct` (NULL ⇒ `MissingVarianceAccount`, fail
 loud; §4.1), dated in the last instant of the period. A WAC pool has no residue (§5.1b), but an
 adjustment that no stock can carry aborts the close (§5.1c). A circle of transfers also aborts it (§5.1d). If a
@@ -951,8 +954,8 @@ plus two table constraints (`0021`), rather than checks in the entry points:
 - **Append-only (`0023`).** `UPDATE`/`DELETE` are rejected on `trx_line`, `posting_line`,
   `cost_settlement`, `cost_layer_consumption` (`AppendOnly:`, SQLSTATE `55006`), and
   `accounting_period` transitions are confined to exactly `open → closing`, `open → closed`,
-  `closing → closed`. Closed rows reject every update — including audit touch-ups — and deletion,
-  because the frontier is monotonic *only* under the close API: `closed → open` lowers it wholesale,
+  `closing → closed`, and the recorded reopen of `0042` (§7.5). Closed rows reject every other update — including audit touch-ups — and deletion,
+  because the frontier is monotonic *only* under the close API: a free `closed → open` lowers it wholesale,
   and extending a closed `end_date` swallows unsettled events above it. A consequence kept
   deliberately: open periods' dates are immutable too, since moving `end_date` under an open period
   silently changes what a pending close will sweep. `pool_settlement` and `pool_state` stay exempt —
@@ -1009,11 +1012,8 @@ What that means concretely:
   exemplar, and remedy in the error text. Because the close is one transaction the escalation row rolls
   back with it — so the facts travel in the error, and the next worker tick records them durably.
 
-**The exit is reopen.** D14 is therefore **in scope**, not deferred: a controlled, audited
-`closed → open` transition through the `0023` transition guard, with re-admission semantics and
-`start_date`-order cascade rules, tracked as `acct-1vur.9`. Until it ships, an escalated pool is
-halted by design: its valuation is known to disagree with a frozen period, and no further costing
-happens on it.
+**The exit is reopen** (§7.5). Until the operator reopens the period, an escalated pool is halted by design: its
+valuation is known to disagree with a frozen period, and no further costing happens on it.
 
 ### 7.4 D12 as-built: forced-close cost
 
@@ -1024,17 +1024,43 @@ how large a move an operator should accept in one close) is deliberately unresol
 `acct-63qs.6` baseline, per the Q3a bounds in §9. The close report's per-pool lag and G2b gross value
 exist so the operator sees that number *before* forcing.
 
+### 7.5 Reopen
+
+Owner decision of 2027-01-01, `acct-1vur.9`. This resolves **D14**.
+
+`ledger_reopen_period(period_id, actor, reason)` changes a closed period back to `open`. An operator uses it in two
+cases. A late discovery changes the cost of a closed period (§7.3), or a document of that period is missing.
+
+- **Latest first.** If a later period is closed, the reopen fails with `PeriodReopen:` (SQLSTATE `55000`) and names the
+  latest closed period. A correction keeps the date of its issue (§3a), and it can change the cost of every later
+  issue, so no later period can stay closed. The operator reopens one period at a time and closes them again in date
+  order. Dynamics 365 inventory close and ERPNext have the same rule. Business Central and NetSuite reopen the later
+  periods automatically. The owner declined that, because one call can open many reported months.
+- **A record for each reopen.** `accounting_period_reopening` holds the actor, the reason, the time and the close that
+  the reopen undoes. It is append-only. The ledger does not decide who can reopen (`acct-gtp7.6`).
+- **The database enforces both rules.** The transition guard permits `closed → open` only with a record of exactly
+  this close, and only for the latest closed period. So a direct `UPDATE` fails.
+- **Halted pools restart.** The reopen resolves each escalation whose named issue is now after the frontier. An
+  escalation from an earlier closed period stays, and the report lists it in `halted`.
+- **No cost changes in the reopen itself.** The engine recalculates the pools, and the next close runs all its gates
+  again. If the first close posted a residue because an entry was missing, the next close posts the opposite amount.
+  A reopened period accepts new entries like any open period.
+
+A close and a reopen share one lock. With a lock for each period, a close of July could read that June is closed while
+a reopen of June commits, and July then closes over an open June. A reopen also waits for the running recalculation
+passes, because a pass that still sees the closed period can halt its pool. Above READ COMMITTED, a reopen fails.
+
 ## 8. Testing estate
 
-Twenty-five test binaries, all against `poc_v3_2`. **One test run in flight at a time** — they share the
+Twenty-six test binaries, all against `poc_v3_2`. **One test run in flight at a time** — they share the
 database.
 
 | Layer | Coverage |
 |---|---|
-| Acceptance — core (`ledger-direct`) | `acceptance_direct_methods`, `acceptance_staging_drain`, `acceptance_recalc_engine` (14 cases), `acceptance_recalc_stale_claim` (two deterministic multi-session interleavings), `acceptance_recalc_backpressure` (7 cases), `acceptance_close_period` (20 cases), `acceptance_average_range` (9 cases), `acceptance_transfer` (11 cases), `acceptance_standard_cost` (11 cases), `acceptance_receipt_value` (4 cases) |
+| Acceptance — core (`ledger-direct`) | `acceptance_direct_methods`, `acceptance_staging_drain`, `acceptance_recalc_engine` (14 cases), `acceptance_recalc_stale_claim` (two deterministic multi-session interleavings), `acceptance_recalc_backpressure` (7 cases), `acceptance_close_period` (20 cases), `acceptance_average_range` (9 cases), `acceptance_transfer` (11 cases), `acceptance_standard_cost` (11 cases), `acceptance_receipt_value` (4 cases), `acceptance_reopen_period` (5 cases) |
 | Acceptance — hardening (`ledger-direct`) | `acceptance_period_admission` (8 cases: overlap/inversion rejected, gaps allowed, both uncovered-date holes closed, the frontier tracking the greatest closed `end_date`, and a two-session interleaving pinning the sentinel interlock), `acceptance_append_only` (6), `acceptance_timezone_independence`, `acceptance_posted_at_contract` (5), `acceptance_slot_recovery` |
 | Acceptance (`ledger-feed`) | `acceptance_feed_ingest` (10 cases) |
-| Property | `property_ledger_submit_trx`, `property_ledger_staging_drain` (100-case drain-vs-direct equivalence), `property_recalc_engine` (**R1–R12**), `property_close_period` (**C1–C10**), `property_average_range` (**A1–A4**), `property_transfer` (**X1–X6**), `property_standard_cost` (**S1–S4**), `property_backpressure`, `property_feed_ingest` |
+| Property | `property_ledger_submit_trx`, `property_ledger_staging_drain` (100-case drain-vs-direct equivalence), `property_recalc_engine` (**R1–R12**), `property_close_period` (**C1–C11**), `property_average_range` (**A1–A4**), `property_transfer` (**X1–X6**), `property_standard_cost` (**S1–S4**), `property_backpressure`, `property_feed_ingest` |
 | At scale | `ledger-bench soak` (whole architecture concurrently, then quiesce → verify → close → immutability probes), `ledger-bench verify` (**V1–V7** conservation + at-quiesce oracle equivalence + the drift distribution), `scripts/soak.sh`, `scripts/slo-sweep.sh` |
 
 **The correctness anchor** is unchanged from the PoC line: the engine's output is validated equal to a
@@ -1117,9 +1143,6 @@ carrying it here would re-import the parity tax the whole line exists to avoid.
   no-TB-parity direction stands.
 - **Multi-currency** (Q7 fixes the seam instead), multi-tenant
   isolation, webhook delivery.
-- **Period reopen is no longer out of scope.** Convergence **Q8** resolved it *into* scope: the
-  escalation contract (§7.3) makes reopen the only exit from a halted pool, so D14 is required work,
-  tracked as `acct-1vur.9`. It is unbuilt, not excluded.
 - **Retention/pruning** of drained `ledger_inbox` rows and of superseded settlement generations —
   operational follow-ups (`acct-m0ab`).
 

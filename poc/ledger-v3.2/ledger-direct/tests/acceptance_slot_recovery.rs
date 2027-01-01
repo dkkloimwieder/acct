@@ -12,7 +12,7 @@
 //! Recovery ships under the decided posture (acct-1vur.2b): when a re-fold
 //! discovers a CLOSED period was valued over events the feed never delivered,
 //! correctness wins. The pool halts into a durable, named escalation state
-//! whose only exit is the reopen workflow (acct-1vur.9). So there are two
+//! whose only exit is `ledger_reopen_period`. So there are two
 //! outcomes to pin, and both are here: recovery CONVERGES when frozen history
 //! is not contradicted, and it ESCALATES LOUDLY when it is.
 
@@ -256,7 +256,7 @@ async fn closed_period_divergence_halts_loudly_and_stays_halted() {
     assert_eq!(report["escalated"]["closed_period_id"], json!(1), "names the period: {report}");
     assert_eq!(report["escalated"]["pool_id"], json!(f.pool_id));
     assert!(
-        report["escalated"]["remedy"].as_str().unwrap().contains("acct-1vur.9"),
+        report["escalated"]["remedy"].as_str().unwrap().contains("ledger_reopen_period"),
         "the pass report points at the exit: {report}"
     );
     assert_eq!(report["settlements_written"], json!(0), "nothing half-applied");
@@ -271,7 +271,7 @@ async fn closed_period_divergence_halts_loudly_and_stays_halted() {
         .await
         .expect("escalation is visible on the operator surface");
     assert_eq!((pool_id, period_id, frozen, recomputed), (f.pool_id, 1, 10, 5));
-    assert!(msg.contains("HALTED") && msg.contains("acct-1vur.9"), "names the remedy: {msg}");
+    assert!(msg.contains("HALTED") && msg.contains("ledger_reopen_period"), "names the remedy: {msg}");
 
     // The registered gauges must NOT read green: a halted pool keeps its queue
     // row precisely so queue depth and per-pool lag stay honest, and both
@@ -319,7 +319,7 @@ async fn closed_period_divergence_halts_loudly_and_stays_halted() {
         assert_eq!(next["gate"]["halted"][0]["pool_id"], json!(f.pool_id), "{next}");
         assert_eq!(next["gate"]["halted"][0]["closed_period_id"], json!(1));
         assert!(
-            next["gate"]["halted"][0]["remedy"].as_str().unwrap().contains("acct-1vur.9"),
+            next["gate"]["halted"][0]["remedy"].as_str().unwrap().contains("ledger_reopen_period"),
             "the gate points at the exit: {next}"
         );
     }
@@ -372,7 +372,7 @@ async fn a_close_that_discovers_the_divergence_itself_aborts_by_name() {
     let text = format!("{err}");
     assert!(text.contains("RecalcHalted"), "{text}");
     assert!(text.contains(&format!("pool {}", f.pool_id)), "names the pool: {text}");
-    assert!(text.contains("acct-1vur.9"), "names the exit: {text}");
+    assert!(text.contains("ledger_reopen_period"), "names the exit: {text}");
     // The abort is atomic: the close raised, so nothing it did survives —
     // not the stamp, not `closing`, not the sweep's GL. The escalation row
     // rolls back with it too, which is why the ERROR has to carry the facts.

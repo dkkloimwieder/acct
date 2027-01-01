@@ -147,7 +147,7 @@ go from the observed value to the reference value), R4 frontier at rest, R5 idem
 isolation, R8 generation monotonicity sampled after every op; bounded quiesce = livelock detection).
 
 **Phase 5 (close, acct-qm7o.5) SHIPPED**: close-time finalize (recalc-e). `ledger_close_period(period_id,
-actor, force)` is the orchestrated close — one transaction: closer mutex (advisory `(32021, period)`;
+actor, force)` is the orchestrated close — one transaction: closer mutex (advisory `(32021, 0)`, which a reopen takes too;
 concurrent closers serialize, re-close = `already_closed` no-op; periods close in `start_date` order — an
 earlier open period fails loud, since a backdate into it could re-cost this period's depletions and wedge
 the engine against the settlement guard), the **recalc-drain gate** (period-scoped G2a over fifo/lifo/wac pools
@@ -277,6 +277,11 @@ ledger posts exactly that value. FIFO, LIFO and specific issues take a share of 
 no value and the close finds no residue. Each item has one stock unit, which cannot change after the first entry.
 Migration `0041`. See design-v3.2 §3.4. Tests: `acceptance_receipt_value`, and random total values in every property
 test.
+
+**Period reopen (acct-1vur.9) SHIPPED**: `ledger_reopen_period(period_id, actor, reason)` opens the latest closed
+period again, keeps a record, and restarts the pools that halted against that period. It is the exit from
+`recalc_escalations`. Migration `0042`. See design-v3.2 §7.5. Tests: `acceptance_reopen_period`, and C11 in
+`property_close_period`.
 
 ## Stack
 

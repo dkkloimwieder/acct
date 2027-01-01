@@ -35,6 +35,8 @@
 //!       swept residue has the last day of the closed period
 //!   C10 average cost — every wac pool in scope closes at the cost of an
 //!       independent moving average in date order, with no residue
+//!   C11 reopen — after next-period activity, the period reopens, takes random
+//!       late entries of every method, and closes again with C1 to C10 intact
 
 mod common;
 
@@ -71,8 +73,19 @@ fn op_strategy(n_pools: usize) -> impl Strategy<Value = Op> {
     ]
 }
 
-/// (pools, ops, backdate probes (pool_idx, ts_idx ≤ day one), post-close pool)
-fn case_strategy() -> impl Strategy<Value = (usize, &'static str, Vec<Op>, Vec<(usize, usize)>, usize)> {
+/// (pools, ops, backdate probes (pool_idx, ts_idx ≤ day one), post-close pool,
+/// late entries (pool_idx, ts_idx on day one, signed qty, receipt value))
+#[allow(clippy::type_complexity)]
+fn case_strategy() -> impl Strategy<
+    Value = (
+        usize,
+        &'static str,
+        Vec<Op>,
+        Vec<(usize, usize)>,
+        usize,
+        Vec<(usize, usize, i64, i64)>,
+    ),
+> {
     (1usize..=METHODS.len()).prop_flat_map(|n_pools| {
         (
             Just(n_pools),
@@ -80,6 +93,7 @@ fn case_strategy() -> impl Strategy<Value = (usize, &'static str, Vec<Op>, Vec<(
             proptest::collection::vec(op_strategy(n_pools), 4..=14),
             proptest::collection::vec((0..n_pools, 0..6usize), 1..=3),
             0..n_pools,
+            proptest::collection::vec((0..n_pools, 0..6usize, -20i64..=30, 0i64..=9_000), 0..=4),
         )
     })
 }
@@ -101,6 +115,99 @@ async fn swept_residue(pool: &PgPool, pid: i64) -> i128 {
         .sum()
 }
 
+/// Close period 1 with force, and check C1 to C3 and C7 to C10. In-period receipts
+/// with source ids from `fix_id` fill the negative pools first.
+async fn close_and_check(
+    pool: &PgPool,
+    consumer: &ledger_feed::FeedConsumer,
+    n_pools: usize,
+    fix_id: i64,
+) {
+    // C8 — negative at the period end: force refuses, in-period receipts fix it.
+    let negative: Vec<(i64, i64)> = sqlx::query_as(
+        "SELECT pool_id, sum(qty)::bigint FROM trx_line \
+          WHERE line_type <> 'cost_adjustment_line' AND posted_at < $1::timestamptz \
+          GROUP BY pool_id HAVING sum(qty) < 0 ORDER BY pool_id",
+    )
+    .bind("2026-07-12T00:00:00+00:00")
+    .fetch_all(pool)
+    .await
+    .unwrap();
+    if !negative.is_empty() {
+        ingest_until_current(pool, consumer).await;
+        let refused = close_period(pool, 1, "prop", true).await;
+        assert_eq!(refused["closed"], json!(false), "C8 forced close refuses: {refused}");
+        let named: Vec<Value> =
+            negative.iter().map(|(pid, qty)| json!({"pool_id": pid, "qty": qty})).collect();
+        assert_eq!(refused["gate"]["negative"], json!(named), "C8 names the negative pools");
+        for &(pid, qty) in &negative {
+            receipt_at(pool, pid, fix_id + pid, T14, -qty, 77).await;
+        }
+    }
+
+    // The unforced attempt may itself have written WAL (the `closing` stamp),
+    // which leaves the slot behind the next gate's captured LSN — the feed
+    // must be current for every close, not just the first (0020).
+    ingest_until_current(pool, consumer).await;
+    let report = close_period(pool, 1, "prop", true).await;
+    assert_eq!(report["closed"], json!(true), "forced close closes: {report}");
+
+    for p in 0..n_pools {
+        let pid = (p + 1) as i64;
+        let method = METHODS[p % METHODS.len()];
+
+        if method == "std" {
+            // C7 — never settled, never swept.
+            assert_eq!(
+                count(pool, &format!("SELECT count(*) FROM pool_settlement WHERE pool_id = {pid}"))
+                    .await,
+                0,
+                "C7 std pool {pid} has no settlement row"
+            );
+            assert_eq!(swept_residue(pool, pid).await, 0, "C7 std pool {pid} never swept");
+            continue;
+        }
+
+        let in_scope = sqlx::query_scalar::<_, bool>(
+            "SELECT EXISTS (SELECT 1 FROM trx_line t \
+              WHERE t.pool_id = $1 AND t.line_type <> 'cost_adjustment_line' \
+                AND t.posted_at < (($2::date + 1)::timestamp AT TIME ZONE 'UTC'))",
+        )
+        .bind(pid)
+        .bind(PERIOD_END)
+        .fetch_one(pool)
+        .await
+        .unwrap();
+        if !in_scope {
+            continue; // only next-day activity: not gated, not swept
+        }
+        if method == "wac" {
+            // C10 — exact cost, and nothing left to sweep.
+            assert_average_settled(pool, pid, "C10").await;
+            assert_eq!(swept_residue(pool, pid).await, 0, "C10 no residue: pool {pid}");
+            continue;
+        }
+
+        // C1 to C3 — drained to the head, equal to the reference, nothing swept.
+        let entries = average_entries(pool, pid).await;
+        assert_strict_settled(pool, pid, method == "lifo", &entries, "C2").await;
+        assert_eq!(swept_residue(pool, pid).await, 0, "C3 no residue: pool {pid}");
+    }
+
+    // C9 — journal dates.
+    assert_eq!(misdated_corrections(pool).await, 0, "C9 correction dates");
+    let stray_residues = sqlx::query_scalar::<_, i64>(
+        "SELECT count(*) FROM posting_line pl JOIN trx_line tl ON tl.id = pl.trx_line_id \
+          WHERE tl.line_type = 'cost_adjustment_line' AND tl.qty = 0 \
+            AND (pl.posted_at AT TIME ZONE 'UTC')::date <> $1::date",
+    )
+    .bind(PERIOD_END)
+    .fetch_one(pool)
+    .await
+    .unwrap();
+    assert_eq!(stray_residues, 0, "C9 residue dates");
+}
+
 async fn run_case(
     pool: &PgPool,
     n_pools: usize,
@@ -108,6 +215,7 @@ async fn run_case(
     ops: &[Op],
     backdates: &[(usize, usize)],
     post_close_pool: usize,
+    late: &[(usize, usize, i64, i64)],
 ) {
     reset_state(pool).await;
     let consumer = reset_feed(pool).await;
@@ -188,90 +296,7 @@ async fn run_case(
             "a stale-feed gate states a reason: {unforced}"
         );
     }
-    // C8 — negative at the period end: force refuses, in-period receipts fix it.
-    let negative: Vec<(i64, i64)> = sqlx::query_as(
-        "SELECT pool_id, sum(qty)::bigint FROM trx_line \
-          WHERE line_type <> 'cost_adjustment_line' AND posted_at < $1::timestamptz \
-          GROUP BY pool_id HAVING sum(qty) < 0 ORDER BY pool_id",
-    )
-    .bind("2026-07-12T00:00:00+00:00")
-    .fetch_all(pool)
-    .await
-    .unwrap();
-    if !negative.is_empty() {
-        assert_eq!(unforced["closed"], json!(false), "C8 unforced close refuses: {unforced}");
-        ingest_until_current(pool, &consumer).await;
-        let refused = close_period(pool, 1, "prop", true).await;
-        assert_eq!(refused["closed"], json!(false), "C8 forced close refuses: {refused}");
-        let named: Vec<Value> =
-            negative.iter().map(|(pid, qty)| json!({"pool_id": pid, "qty": qty})).collect();
-        assert_eq!(refused["gate"]["negative"], json!(named), "C8 names the negative pools");
-        for &(pid, qty) in &negative {
-            receipt_at(pool, pid, 8000 + pid, T14, -qty, 77).await;
-        }
-    }
-
-    // The unforced attempt may itself have written WAL (the `closing` stamp),
-    // which leaves the slot behind the next gate's captured LSN — the feed
-    // must be current for every close, not just the first (0020).
-    ingest_until_current(pool, &consumer).await;
-    let report = close_period(pool, 1, "prop", true).await;
-    assert_eq!(report["closed"], json!(true), "forced close closes: {report}");
-
-    for p in 0..n_pools {
-        let pid = (p + 1) as i64;
-        let method = METHODS[p % METHODS.len()];
-
-        if method == "std" {
-            // C7 — never settled, never swept.
-            assert_eq!(
-                count(pool, &format!("SELECT count(*) FROM pool_settlement WHERE pool_id = {pid}"))
-                    .await,
-                0,
-                "C7 std pool {pid} has no settlement row"
-            );
-            assert_eq!(swept_residue(pool, pid).await, 0, "C7 std pool {pid} never swept");
-            continue;
-        }
-
-        let in_scope = sqlx::query_scalar::<_, bool>(
-            "SELECT EXISTS (SELECT 1 FROM trx_line t \
-              WHERE t.pool_id = $1 AND t.line_type <> 'cost_adjustment_line' \
-                AND t.posted_at < (($2::date + 1)::timestamp AT TIME ZONE 'UTC'))",
-        )
-        .bind(pid)
-        .bind(PERIOD_END)
-        .fetch_one(pool)
-        .await
-        .unwrap();
-        if !in_scope {
-            continue; // only next-day activity: not gated, not swept
-        }
-        if method == "wac" {
-            // C10 — exact cost, and nothing left to sweep.
-            assert_average_settled(pool, pid, "C10").await;
-            assert_eq!(swept_residue(pool, pid).await, 0, "C10 no residue: pool {pid}");
-            continue;
-        }
-
-        // C1 to C3 — drained to the head, equal to the reference, nothing swept.
-        let entries = average_entries(pool, pid).await;
-        assert_strict_settled(pool, pid, method == "lifo", &entries, "C2").await;
-        assert_eq!(swept_residue(pool, pid).await, 0, "C3 no residue: pool {pid}");
-    }
-
-    // C9 — journal dates.
-    assert_eq!(misdated_corrections(pool).await, 0, "C9 correction dates");
-    let stray_residues = sqlx::query_scalar::<_, i64>(
-        "SELECT count(*) FROM posting_line pl JOIN trx_line tl ON tl.id = pl.trx_line_id \
-          WHERE tl.line_type = 'cost_adjustment_line' AND tl.qty = 0 \
-            AND (pl.posted_at AT TIME ZONE 'UTC')::date <> $1::date",
-    )
-    .bind(PERIOD_END)
-    .fetch_one(pool)
-    .await
-    .unwrap();
-    assert_eq!(stray_residues, 0, "C9 residue dates");
+    close_and_check(pool, &consumer, n_pools, 8000).await;
 
     // C4 — random backdates into the closed period reject for every method.
     for (probe_no, &(pool_idx, ts_idx)) in backdates.iter().enumerate() {
@@ -338,6 +363,36 @@ async fn run_case(
             assert_strict_settled(pool, pid, method == "lifo", &entries, "C6").await;
         }
     }
+
+    // C11 — reopen, late entries, and a new close.
+    let report: Value = sqlx::query_scalar("SELECT ledger_reopen_period(1, 'prop', 'late entries')")
+        .fetch_one(pool)
+        .await
+        .expect("C11 reopen");
+    assert_eq!(report["reopened"], json!(true), "C11: {report}");
+    for (i, &(pool_idx, ts_idx, qty, value)) in late.iter().enumerate() {
+        let pid = (pool_idx + 1) as i64;
+        let (trx_type, entry) = if qty > 0 {
+            ("po_receipt", value_line(pid, "po_receipt_line", qty, value))
+        } else {
+            ("inv_adjustment", line(pid, "inv_adjustment_line", qty, 0))
+        };
+        let res = sqlx::query_scalar::<_, i64>("SELECT ledger_submit_trx($1, $2, $3, $4::jsonb)")
+            .bind(trx_type)
+            .bind(9200 + i as i64)
+            .bind(TS_GRID[ts_idx])
+            .bind(json!([entry]))
+            .fetch_one(pool)
+            .await;
+        if let Err(e) = res {
+            assert_eq!(sqlstate(&e), "23000", "C11 only the strict qty gate may reject: {e}");
+        }
+        if i % 2 == 0 {
+            consumer.ingest_once(10_000).await.expect("feed ingest");
+            recalc_step(pool).await;
+        }
+    }
+    close_and_check(pool, &consumer, n_pools, 8100).await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -353,10 +408,10 @@ async fn close_finalizes_exactly_across_random_workloads() {
     let strategy = case_strategy();
 
     for case_no in 0..cases {
-        let (n_pools, range, ops, backdates, post_close_pool) =
+        let (n_pools, range, ops, backdates, post_close_pool, late) =
             strategy.new_tree(&mut runner).expect("generate case").current();
-        println!("case {case_no}: pools={n_pools} range={range} post_close_pool={post_close_pool} ops={ops:?}");
-        run_case(&pool, n_pools, range, &ops, &backdates, post_close_pool).await;
+        println!("case {case_no}: pools={n_pools} range={range} post_close_pool={post_close_pool} ops={ops:?} late={late:?}");
+        run_case(&pool, n_pools, range, &ops, &backdates, post_close_pool, &late).await;
     }
 
     drop_feed_slot(&pool).await;
