@@ -1,32 +1,36 @@
 # Order in the staging queue: research and options
 
-Status: waits for the owner decision. No code changed.
-Issues: `acct-zrju.3`, and `acct-1vur.18` for the closed period.
+Status: decision 1 waits for the owner. Options 2A and 3A are assumptions, because the owner did not answer those
+questions. No code changed.
+Tasks: `acct-zrju.3`, and `acct-1vur.18` for the closed period.
 
 ## The problem
+
+An outgoing entry takes goods out of stock. Examples are a shipment to a customer and material for a work order. A receipt
+brings goods in.
 
 Documents can put entries in the queue table `ledger_inbox`. Workers take entries from it and post them. Two tests
 on the current build, with two workers, show two ways to lose an accepted entry.
 
-### An issue before its receipt
+### An outgoing entry before its receipt
 
-Worker A takes a receipt. Before A commits it, worker B takes the issue of the same item. The result depends on the
+Worker A takes a receipt. Before A commits it, worker B takes the outgoing entry of the same item. The result depends on the
 cost method and on the progress of A:
 
 | Method | A posted the receipt but did not commit | A still has the receipt in its batch |
 |---|---|---|
 | FIFO, LIFO | Posted | Posted |
-| WAC | Issue fails for good | Issue fails for good |
-| STD | Posted | Issue fails for good |
-| Specific (one cost for each unit) | Posted | Issue fails for good |
+| WAC | Outgoing entry fails for good | Outgoing entry fails for good |
+| STD | Posted | Outgoing entry fails for good |
+| Specific (one cost for each unit) | Posted | Outgoing entry fails for good |
 
 LIFO uses the same statement as FIFO. The test ran FIFO.
 
 "For good" means that the entry gets the state `failed`, and nothing tries it again. The stock is then wrong: the
-receipt is in the ledger and the issue is not.
+receipt is in the ledger and the outgoing entry is not.
 
 Strict order does not solve the full problem. A person can also record a receipt after the goods left. With one
-worker and perfect order, that issue still fails.
+worker and perfect order, that outgoing entry still fails.
 
 ### A period that closes over a waiting entry
 
@@ -47,7 +51,7 @@ already accepted.
 
 ### ERP systems
 
-| System | Issue before its receipt | Failed background entry | Close with waiting entries |
+| System | Outgoing entry before its receipt | Failed background entry | Close with waiting entries |
 |---|---|---|---|
 | SAP | Permitted if the material and the storage location are set for it | Stays. A person or a periodic job sends it again | No primary source found |
 | Oracle EBS | Permitted by a parameter of the organization | Stays. A person sends it again | Interface table: warning only. Accepted but unposted entries: the close stops |
@@ -59,7 +63,7 @@ already accepted.
 
 - The Oracle manual says of a waiting interface entry: "after you close the period, these transactions cannot be
   processed because they have a transaction date for a closed period." That is our second problem. Oracle only warns.
-- For serial numbers the systems disagree. Business Central and ERPNext refuse the issue. Odoo accepts it, and so does
+- For serial numbers the systems disagree. Business Central and ERPNext refuse the outgoing entry. Odoo accepts it, and so does
   Dynamics 365 if negative stock is permitted.
 
 ### Queue systems
@@ -75,29 +79,29 @@ many items, so it needs several keys.
 
 Oban and River have a different tool for a message that is too early. They put it back and try it again later.
 
-## Decision 1: WAC and STD issues without enough stock
+## Decision 1: WAC and STD outgoing entries without enough stock
 
-### 1A. Accept the issue (recommended)
+### 1A. Accept the outgoing entry (recommended)
 
-WAC and STD accept an issue without enough stock, as FIFO and LIFO do. This completes Q3b.
+WAC and STD accept an outgoing entry without enough stock, as FIFO and LIFO do. This completes Q3b.
 
-- A WAC issue takes the stock that is there at its real share. The rest gets a temporary cost, which is the last average. The
+- A WAC outgoing entry takes the stock that is there at its real share. The rest gets a temporary cost, which is the last average. The
   engine replaces it when the receipt arrives.
-- An STD issue always costs the standard cost, so nothing needs a correction.
+- An STD outgoing entry always costs the standard cost, so nothing needs a correction.
 - The order of the entries no longer matters. The same rule applies to direct posting.
 - The period close still refuses negative stock.
 - A view lists the pools with negative stock. Without it, nobody sees the shortage before the close.
 
-Example: a WAC pool has 2 units worth 20. An issue takes 5. It costs 20 for 2 units, plus 3 × 10 as a temporary cost,
-so 50. A receipt of 10 units for 120 arrives. It fills the 3 units for 36. The issue now costs 56, and the engine posts
+Example: a WAC pool has 2 units worth 20. An outgoing entry takes 5. It costs 20 for 2 units, plus 3 × 10 as a temporary cost,
+so 50. A receipt of 10 units for 120 arrives. It fills the 3 units for 36. The outgoing entry now costs 56, and the engine posts
 the difference of 6. The stock is 7 units worth 84. The total is 56 + 84 = 140, which is 20 + 120.
 
-Result for users: the ledger never stops an issue because of missing stock. The document that creates the issue does
+Result for users: the ledger never stops an outgoing entry because of missing stock. The document that creates the outgoing entry does
 that check.
 
-### 1B. Keep the refusal, and try the issue again later
+### 1B. Keep the refusal, and try the outgoing entry again later
 
-The issue waits in the queue until stock arrives. The ledger never holds negative WAC or STD stock. This contradicts
+The outgoing entry waits in the queue until stock arrives. The ledger never holds negative WAC or STD stock. This contradicts
 Q3b, and the books miss goods that already left. Direct posting still refuses.
 
 ### 1C. Keep the refusal, and order the queue by item
@@ -111,16 +115,16 @@ A specific unit has no cost before its own receipt. No average or standard cost 
 
 ### 2A. Wait for the receipt (recommended)
 
-The issue stays in the queue with a reason, and a worker tries it again until the receipt is posted. Other entries
+The outgoing entry stays in the queue with a reason, and a worker tries it again until the receipt is posted. Other entries
 continue. Direct posting still refuses, because the caller sees the error at once.
 
-### 2B. Accept the issue at a temporary cost
+### 2B. Accept the outgoing entry at a temporary cost
 
 Odoo does this. The engine does not cost specific units today, so this needs a new part in the engine.
 
 ### 2C. Keep the final failure
 
-A person must enter the issue again.
+A person must enter the outgoing entry again.
 
 ## Decision 3: the period close and the queue
 
