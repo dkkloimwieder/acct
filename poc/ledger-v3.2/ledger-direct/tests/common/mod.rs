@@ -641,3 +641,134 @@ pub async fn open_shortage(pool: &PgPool, pool_id: i64) -> (i64, i64) {
         .expect("read open shortage")
         .unwrap_or((0, 0))
 }
+
+/// What [`reference_average`] derives from one average cost pool's stream.
+pub struct ReferenceAverage {
+    /// (issue id, exact value), in stream order.
+    pub costings: Vec<(i64, i64)>,
+    /// Stock left at the end: (qty, value).
+    pub stock: (i64, i64),
+    /// Issued units that no receipt supplied: (qty, observed-cost value).
+    pub short: (i64, i64),
+}
+
+/// Independent moving weighted average (shares only banker_div with the
+/// engine), unit by unit as [`reference_walk`]. Events: (trx_line_id, signed
+/// qty, recorded unit_cost) in (posted_at, id) order.
+pub fn reference_average(events: &[(i64, i64, i64)]) -> ReferenceAverage {
+    let mut stock = (0i64, 0i64);
+    let mut waiting: VecDeque<usize> = VecDeque::new();
+    let mut costings: Vec<(i64, i64)> = Vec::new();
+    let mut observed: Vec<i64> = Vec::new();
+    for &(id, qty, cost) in events {
+        if qty > 0 {
+            for _ in 0..qty {
+                match waiting.pop_front() {
+                    Some(i) => costings[i].1 += cost,
+                    None => stock = (stock.0 + 1, stock.1 + cost),
+                }
+            }
+            continue;
+        }
+        let supplied = stock.0.min(-qty);
+        let value = match supplied {
+            0 => 0,
+            n if n == stock.0 => stock.1,
+            n => banker_div(stock.1 as i128 * n as i128, stock.0),
+        };
+        stock = (stock.0 - supplied, stock.1 - value);
+        costings.push((id, value));
+        observed.push(cost);
+        waiting.extend(std::iter::repeat_n(costings.len() - 1, (-qty - supplied) as usize));
+    }
+    let short = (waiting.len() as i64, waiting.iter().map(|&i| observed[i]).sum());
+    for &i in &waiting {
+        costings[i].1 += observed[i];
+    }
+    ReferenceAverage { costings, stock, short }
+}
+
+/// Every settled-state rule of an average cost pool that the engine brought to
+/// the head of its stream.
+pub async fn assert_average_settled(pool: &PgPool, pool_id: i64, tag: &str) {
+    let events: Vec<(i64, i64, i64)> = sqlx::query_as(
+        "SELECT id, qty, unit_cost FROM trx_line \
+          WHERE pool_id = $1 AND line_type <> 'cost_adjustment_line' ORDER BY posted_at, id",
+    )
+    .bind(pool_id)
+    .fetch_all(pool)
+    .await
+    .unwrap();
+    let Some(&(head, _, _)) = events.last() else { return };
+    let reference = reference_average(&events);
+
+    // The recorded value of each issue, and what its journal rows add up to.
+    let recorded: Vec<(i64, Option<i64>, i64)> = sqlx::query_as(
+        "SELECT i.id, \
+                (SELECT cs.authoritative_value FROM cost_settlement cs \
+                  WHERE cs.depletion_trx_line_id = i.id \
+                  ORDER BY cs.recalc_generation DESC LIMIT 1), \
+                (SELECT sum(CASE WHEN p.credit_account = $2 THEN p.amount ELSE -p.amount END) \
+                   FROM trx_line l JOIN posting_line p ON p.trx_line_id = l.id \
+                  WHERE l.id = i.id OR l.source_trx_line_id = i.id)::bigint \
+           FROM trx_line i \
+          WHERE i.pool_id = $1 AND i.line_type <> 'cost_adjustment_line' AND i.qty < 0 \
+          ORDER BY i.posted_at, i.id",
+    )
+    .bind(pool_id)
+    .bind(INV_ACCT)
+    .fetch_all(pool)
+    .await
+    .unwrap();
+    let expected: Vec<(i64, Option<i64>, i64)> =
+        reference.costings.iter().map(|&(id, v)| (id, Some(v), v)).collect();
+    assert_eq!(recorded, expected, "{tag}: issue values and journal, pool {pool_id}");
+
+    let (settled, short): ((i64, i64), (i64, i64)) = {
+        let r: (i64, i64, i64, i64) = sqlx::query_as(
+            "SELECT settled_qty, settled_value, short_qty, short_value \
+               FROM pool_settlement WHERE pool_id = $1",
+        )
+        .bind(pool_id)
+        .fetch_one(pool)
+        .await
+        .unwrap();
+        ((r.0, r.1), (r.2, r.3))
+    };
+    assert_eq!((settled, short), (reference.stock, reference.short), "{tag}: checkpoint {pool_id}");
+    let (_, frontier, floor) = settlement_of(pool, pool_id).await.unwrap();
+    assert_eq!((frontier, floor), (Some(head), false), "{tag}: frontier, pool {pool_id}");
+
+    let (qty, unit_cost, value_sum) = aggregate(pool, pool_id).await.unwrap();
+    assert_eq!(
+        (qty, value_sum),
+        (reference.stock.0 - reference.short.0, reference.stock.1 - reference.short.1),
+        "{tag}: aggregate, pool {pool_id}"
+    );
+    assert!(qty != 0 || value_sum == 0, "{tag}: an empty pool has no value, pool {pool_id}");
+    if qty > 0 {
+        assert_eq!(unit_cost, banker_div(value_sum as i128, qty), "{tag}: average {pool_id}");
+    }
+    let journal: i64 = sqlx::query_scalar(
+        "SELECT sum(CASE WHEN p.debit_account = $2 THEN p.amount ELSE -p.amount END)::bigint \
+           FROM posting_line p JOIN trx_line l ON l.id = p.trx_line_id WHERE l.pool_id = $1",
+    )
+    .bind(pool_id)
+    .bind(INV_ACCT)
+    .fetch_one(pool)
+    .await
+    .unwrap();
+    assert_eq!(journal, value_sum, "{tag}: inventory account == value_sum, pool {pool_id}");
+    assert_eq!(layer_value(pool, pool_id).await, 0, "{tag}: no layers, pool {pool_id}");
+}
+
+/// Seed `METHODS`-style pools 1..=n. A std pool gets a standard cost.
+pub async fn seed_method_pools(pool: &PgPool, methods: &[&str]) {
+    for (i, method) in methods.iter().enumerate() {
+        let id = i as i64 + 1;
+        let f = seed_pool(pool, id, id, id, method, "running_avg").await;
+        if *method == "std" {
+            set_standard_cost(pool, &f, 50).await;
+        }
+    }
+}

@@ -45,7 +45,7 @@ not throughput — see Q13.
 
 **Amended 2027-01-01 by the owner, for WAC only.** An average cost issue posts an estimate, and the
 recalculation engine makes it final. The rules are in `average-cost-design-proposal-2027-01-01.md`. The
-work is `acct-1vur.16` and `acct-zrju.16`. Until it ships, WAC stays final on the hot path as built.
+moving weighted average is built (`acct-1vur.16`). The period weighted average is `acct-zrju.16`.
 
 ## Q3b — Quantity gate: flag-not-gate
 

@@ -11,9 +11,8 @@
 //!                             flush) − the telescoped settlement deltas
 //!                             Σ (auth_maxgen − observed) × qty − the swept
 //!                             residue (zero-qty adjustment GL).
-//!                             WAC: value_sum == the commit-order fold in which
-//!                             an issue takes its share of the value, and ==
-//!                             the net journal amount of the pool
+//!                             WAC: value_sum == the pool's net amount on the
+//!                             inventory account, corrections included
 //!   V5  structural integrity  every trx has ≥1 line; FL physical lines post
 //!                             no hot-path GL; wac physical lines post
 //!                             exactly one; engine/sweep output
@@ -22,7 +21,7 @@
 //!   V6  intent                acked submissions == recorded trx (no silent
 //!                             drop, no phantom), when the driver supplies
 //!                             its counts
-//!   V7  method isolation      wac pools have no settlement state
+//!   V7  method isolation      std and specific pools have no settlement state
 //!
 //! Settled-state invariants (`expect_settled`, meaningful only at quiesce —
 //! authoritative costs are NOT prefix-stable under an unsettled backdated
@@ -30,10 +29,14 @@
 //!   V3  oracle equivalence    per FL pool, an independent strict layer walk
 //!                             in (posted_at, id) order (shares only
 //!                             banker_div with the engine) matches every
-//!                             depletion's max-generation authoritative cost
+//!                             depletion's max-generation authoritative cost.
+//!                             Per wac pool, an independent moving average in
+//!                             the same order matches every authoritative value
 //!   V4  layer materialization persisted layers == the walk's open layers;
 //!                             after a close sweep (`expect_swept`),
-//!                             value_sum == Σ open-layer value exactly
+//!                             value_sum == Σ open-layer value exactly.
+//!                             A wac pool's value_sum == the moving average's
+//!                             stock, before a sweep too
 //!
 //! Also emits the provisional-vs-authoritative drift distribution per method
 //! (the replay oracle's §2 variance table measured on the LIVE engine).
@@ -147,21 +150,41 @@ fn reference_walk(newest_first: bool, events: &[(i64, i64, i64)]) -> ReferenceWa
     }
 }
 
-/// The WAC commit-order fold: a receipt adds qty × cost, an issue takes value ×
-/// issue qty / pool qty. The quantity gate keeps the pool qty at or above the
-/// issue qty.
-fn wac_fold(events_by_id: &[(i64, i64, i64)]) -> i128 {
-    let mut qty: i64 = 0;
-    let mut value: i128 = 0;
-    for &(_, q, c) in events_by_id {
-        if q > 0 {
-            value += q as i128 * c as i128;
-        } else if qty > 0 {
-            value -= banker_div(value * (-q) as i128, qty) as i128;
+/// Independent moving weighted average (shares only banker_div with the
+/// engine), unit by unit as [`reference_walk`]. Returns the exact value of each
+/// issue in stream order, and the value left less any open shortage.
+fn reference_average(events: &[(i64, i64, i64)]) -> (Vec<(i64, i64)>, i64) {
+    let mut stock = (0i64, 0i64); // (qty, value)
+    let mut waiting: VecDeque<usize> = VecDeque::new(); // issue index per missing unit
+    let mut costings: Vec<(i64, i64)> = Vec::new();
+    let mut observed: Vec<i64> = Vec::new();
+    for &(id, qty, cost) in events {
+        if qty > 0 {
+            for _ in 0..qty {
+                match waiting.pop_front() {
+                    Some(i) => costings[i].1 += cost,
+                    None => stock = (stock.0 + 1, stock.1 + cost),
+                }
+            }
+            continue;
         }
-        qty += q;
+        let supplied = stock.0.min(-qty);
+        let value = match supplied {
+            0 => 0,
+            n if n == stock.0 => stock.1,
+            n => banker_div(stock.1 as i128 * n as i128, stock.0),
+        };
+        stock = (stock.0 - supplied, stock.1 - value);
+        costings.push((id, value));
+        observed.push(cost);
+        waiting.extend(std::iter::repeat_n(costings.len() - 1, (-qty - supplied) as usize));
     }
-    value
+    let mut net = stock.1;
+    for &i in &waiting {
+        costings[i].1 += observed[i];
+        net -= observed[i];
+    }
+    (costings, net)
 }
 
 /// The FL hot path's commit-order fold over recorded costs, including the
@@ -240,10 +263,12 @@ pub async fn run_verify(
 
     // Max-generation settlement per depletion.
     let mut settlements: HashMap<i64, Vec<(i64, i64)>> = HashMap::new();
-    for (pid, dep_id, auth) in sqlx::query_as::<_, (i64, i64, i64)>(
-        "SELECT tl.pool_id, cs.depletion_trx_line_id, cs.authoritative_unit_cost \
+    let mut settled_values: HashMap<i64, i64> = HashMap::new();
+    for (pid, dep_id, auth, value) in sqlx::query_as::<_, (i64, i64, i64, i64)>(
+        "SELECT tl.pool_id, cs.depletion_trx_line_id, cs.authoritative_unit_cost, \
+                cs.authoritative_value \
            FROM (SELECT DISTINCT ON (depletion_trx_line_id) \
-                        depletion_trx_line_id, authoritative_unit_cost \
+                        depletion_trx_line_id, authoritative_unit_cost, authoritative_value \
                    FROM cost_settlement \
                   ORDER BY depletion_trx_line_id, recalc_generation DESC) cs \
            JOIN trx_line tl ON tl.id = cs.depletion_trx_line_id",
@@ -253,6 +278,7 @@ pub async fn run_verify(
     {
         report.depletions_settled += 1;
         settlements.entry(pid).or_default().push((dep_id, auth));
+        settled_values.insert(dep_id, value);
     }
 
     // Persisted open layers per pool.
@@ -286,19 +312,19 @@ pub async fn run_verify(
         *swept.entry(pid).or_default() += signed;
     }
 
-    // Net journal amount per strict pool: receipts less issues.
-    let journal: HashMap<i64, i128> = sqlx::query_as::<_, (i64, i64)>(
+    // Net amount per pool on the inventory account.
+    let journal: HashMap<i64, i64> = sqlx::query_as::<_, (i64, i64)>(
         "SELECT tl.pool_id, \
-                sum(CASE WHEN tl.qty > 0 THEN pl.amount ELSE -pl.amount END)::bigint \
+                sum(CASE WHEN pl.debit_account = $1 THEN pl.amount ELSE -pl.amount END)::bigint \
            FROM posting_line pl \
            JOIN trx_line tl ON tl.id = pl.trx_line_id \
-          WHERE pl.event_type IN ('inventory_receipt', 'inventory_depletion') \
+          WHERE $1 IN (pl.debit_account, pl.credit_account) \
           GROUP BY tl.pool_id",
     )
+    .bind(crate::universe::INV_ACCT)
     .fetch_all(pool)
     .await?
     .into_iter()
-    .map(|(p, v)| (p, v as i128))
     .collect();
 
     let mut drift_by_method: HashMap<String, Vec<i64>> = HashMap::new();
@@ -320,8 +346,43 @@ pub async fn run_verify(
 
         // V7 — method isolation.
         let pool_settlements = settlements.remove(pid).unwrap_or_default();
-        if !is_fl && !pool_settlements.is_empty() {
-            report.fail(format!("V7 pool {pid} ({method}): settlement state on a wac pool"));
+        if !is_fl && method != "wac" {
+            if !pool_settlements.is_empty() {
+                report.fail(format!("V7 pool {pid} ({method}): unexpected settlement state"));
+            }
+            continue;
+        }
+
+        // V2 to V4 for average cost, whose values are exact at every moment.
+        if method == "wac" {
+            let posted = journal.get(pid).copied().unwrap_or(0);
+            if agg_value != posted {
+                report.fail(format!("V2 pool {pid} (wac): value_sum {agg_value}, journal {posted}"));
+            }
+            if !expect_settled || events.is_empty() {
+                continue;
+            }
+            let (reference, stock_value) = reference_average(&events);
+            if agg_value != stock_value {
+                report.fail(format!(
+                    "V4 pool {pid} (wac): value_sum {agg_value} != reference {stock_value}"
+                ));
+            }
+            let by_id: HashMap<i64, (i64, i64)> =
+                events.iter().map(|&(id, q, c)| (id, (q, c))).collect();
+            for (dep_id, value) in reference {
+                let settled = settled_values.get(&dep_id).copied();
+                if settled != Some(value) {
+                    report.fail(format!(
+                        "V3 pool {pid} (wac) depletion {dep_id}: authoritative value {settled:?} \
+                         != reference {value}"
+                    ));
+                }
+                let (qty, observed) = by_id[&dep_id];
+                let auth = banker_div(value as i128, -qty);
+                drift_by_method.entry(method.clone()).or_default().push(auth - observed);
+                *auth_sums.entry(method.clone()).or_default() += auth as i128;
+            }
             continue;
         }
 
@@ -331,16 +392,6 @@ pub async fn run_verify(
         // (see hot_fold docs); post-close V4 covers those pools exactly.
         let mut by_commit = events.clone();
         by_commit.sort_by_key(|(id, _, _)| *id);
-        if method == "wac" {
-            let fold = wac_fold(&by_commit);
-            let posted = journal.get(pid).copied().unwrap_or(0);
-            if agg_value as i128 != fold || posted != fold {
-                report.fail(format!(
-                    "V2 pool {pid} (wac): value_sum {agg_value}, journal {posted}, fold {fold}"
-                ));
-            }
-            continue;
-        }
         let (fold, flushed) = hot_fold(&by_commit);
         let observed_of: HashMap<i64, (i64, i64)> =
             events.iter().map(|&(id, q, c)| (id, (q, c))).collect();
@@ -361,7 +412,7 @@ pub async fn run_verify(
             ));
         }
 
-        if !is_fl || events.is_empty() {
+        if events.is_empty() {
             continue;
         }
 
@@ -546,11 +597,14 @@ mod tests {
     }
 
     #[test]
-    fn wac_fold_takes_the_share_of_value() {
+    fn reference_average_takes_the_share_of_value() {
         // 4@1 and 6@2 hold 16. Issue 9 takes 14, and the last unit takes 2.
         let events = [(1, 4, 1), (2, 6, 2), (3, -9, 2), (4, -1, 2)];
-        assert_eq!(wac_fold(&events[..3]), 2);
-        assert_eq!(wac_fold(&events), 0);
+        assert_eq!(reference_average(&events[..3]), (vec![(3, 14)], 2));
+        assert_eq!(reference_average(&events), (vec![(3, 14), (4, 2)], 0));
+        // 2 supplied at 10 and 3 short at 7, then 1 of them filled at 50.
+        let events = [(1, 2, 10), (2, -5, 7), (3, 1, 50)];
+        assert_eq!(reference_average(&events), (vec![(2, 84)], -14));
     }
 
     #[test]

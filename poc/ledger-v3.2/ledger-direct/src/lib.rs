@@ -28,7 +28,7 @@
 //! - `ledger_recalc_step()` — one recalc-engine worker tick (design-v3.2 §5):
 //!   claims ONE dirty pool from `recalc_queue` FOR UPDATE SKIP LOCKED, replays
 //!   its physical stream in R-1 `(posted_at, id)` order through the
-//!   ledger-core strict FIFO/LIFO fold (incremental from the persisted layer
+//!   ledger-core FIFO, LIFO or average cost fold (incremental from the persisted
 //!   checkpoint; full-opening on a recost floor), and writes the
 //!   generation-keyed settlement + GL cost adjustments in the same
 //!   transaction. N looping connections = N workers (continuous cadence).

@@ -1,16 +1,17 @@
 # design-v3.2: cost-ledger spec-of-record — the surviving architecture
 
 > **Status: spec-of-record.** This describes the v3.2 costing plane **as built** on `main` through
-> migration `0033` (see §2 for the migration high-water mark) and the `acct-1vur` hardening lane. It is
+> migration `0034` (see §2 for the migration high-water mark) and the `acct-1vur` hardening lane. It is
 > the authoritative description of the costing plane; the code is the implementation of this document,
 > not the other way round. Authoring work item: `acct-476a.1`.
 >
 > **Residual open work on the surfaces described here:** `acct-1vur.9` (the reopen workflow, §7.3)
 > and `acct-1vur.7` (the period-creation frontier check, §7.2) are named at their sites. The owner
 > approved 13 rules for average cost on 2027-01-01. See
-> [`average-cost-design-proposal-2027-01-01.md`](average-cost-design-proposal-2027-01-01.md). Only the
-> share-of-value rule (§3.3) and the correction dates (§3a) are built. One valuation rule waits for an owner decision: `acct-zrju.11`
-> (standard cost change on held stock).
+> [`average-cost-design-proposal-2027-01-01.md`](average-cost-design-proposal-2027-01-01.md). The
+> moving weighted average is built (§3.3, §3a, §5.1b). The period weighted average (`acct-zrju.16`) and the
+> correction of transfers (`acct-zrju.15`) are not built. One valuation rule waits for an owner decision:
+> `acct-zrju.11` (standard cost change on held stock).
 >
 > Decided inputs are consolidated **by reference** from design-v3.1 §16 (posture) / §17 (feed) / §18
 > (gate verdict) / §19 (recalc risk) / §20 (alternatives) / §3.7 (wire contract), and from
@@ -103,6 +104,7 @@ as new migrations, never as edits.
 | `0031` | Last-purchase basis | Adds `last_purchase` to `pool_provisional_basis`. See §3.2 |
 | `0032` | Open shortage | `pool_settlement.short_qty` and `short_value`: the shortage still open at the settled frontier. See §5.1a |
 | `0033` | Correction dates | Rejects a cost correction whose journal date is at or before the closed-period frontier. See §3a and §7.2 |
+| `0034` | Average cost recalculation | `recalc_owns(pool_method)`: the one SQL definition of the pools that the engine costs. Adds `authoritative_value` and `prior_value` to `cost_settlement`, and the average cost checkpoint `settled_qty` / `settled_value` to `pool_settlement`. Extends `ledger_feed_reseed()` to WAC pools and reseeds once. See §5.1b |
 
 Two schema properties are load-bearing rather than incidental:
 
@@ -135,7 +137,7 @@ row *is* the status: durable, observable, cleanly re-claimed after a committer c
 | Method | Quantity | Cost | Journal |
 |---|---|---|---|
 | FIFO / LIFO | No gate; aggregate may go negative (the flag surface is pending — §9) | Observed provisional cost recorded on the line, by the pool's basis (§3.2) | **None** as built — recalc posts the only cost legs (alt C). A provisional cost leg at observed cost is **decided, pending implementation**: see §5.4 |
-| WAC | Strict gate in the depletion's `WHERE (qty − Δ >= 0)` | The issue's share of the pool value (§3.3). Final as built. Recalculation is approved and pending (`acct-1vur.16`) | Cost leg posts |
+| WAC | Strict gate in the depletion's `WHERE (qty − Δ >= 0)` | An estimate: the issue's share of the pool value (§3.3). The recalc engine makes it final (§5.1b) | Cost leg posts at the estimate |
 | STD / specific | Strict gate via `ledger_core::plan_apply` under pool-row locks | Final | Cost leg posts |
 
 **Lock order** is a fixed two-tier global order — `ledger-core` pool-row locks (ascending) strictly
@@ -200,16 +202,23 @@ An issue takes its share of the pool's book value, rounded once:
 amount = banker_div(value_sum × issue qty, pool qty)
 ```
 
+The hot path applies this rule in the order of arrival, so its amount is an estimate. The recalc engine
+applies the same rule in business order, and that amount is final (§5.1b).
+
 `value_sum` decreases by exactly this amount, and the journal posts exactly this amount. The quantity
 gate keeps the issue quantity at or below the pool quantity. Three properties follow:
 
 - The issue that empties the pool takes all the value that is left. An empty pool has no value in the
   inventory account.
-- `value_sum` never becomes negative, so the last unit is always issuable.
+- After a pass reaches the head of the stream, `value_sum` is not negative unless the pool is short.
 - `value_sum` is always equal to the net journal amount of the pool.
 
+`value_sum` can be negative for a short time. This occurs when a pass corrects an issue and another issue
+commits before the pass can read it. The estimate of an issue then stops at zero, so the hot path stays
+open. The next pass makes every cost exact.
+
 `trx_line.unit_cost` on an issue is the rounded average before the issue. It is for display only. The
-cost is `posting_line.amount`, and `qty × unit_cost` can differ from it. This section replaces the
+estimate is `posting_line.amount`, and `qty × unit_cost` can differ from it. This section replaces the
 depletion formula of design-v3.1 §3.1, and the comment on `value_sum` in migration `0003` that permits
 a negative value on strict pools.
 
@@ -353,8 +362,9 @@ close to surface the misconfiguration: populate `variance_acct` for every pool a
 
 ## 5. Recalc engine
 
-Under alt C the engine is the **sole costing plane for FIFO/LIFO pools**: their hot-path appends post
-no GL, so recalc produces the only authoritative valuation. Its backlog gates whenever any
+The engine assigns the final cost of every FIFO, LIFO and WAC issue. Under alt C it is the **sole costing
+plane for FIFO/LIFO pools**: their hot-path appends post no GL, so recalc produces the only authoritative
+valuation. A WAC issue posts an estimate, and the engine posts the difference (§5.1b). Its backlog gates whenever any
 authoritative cost is needed — not merely when a correction lands.
 
 ### 5.1 The pass
@@ -362,10 +372,10 @@ authoritative cost is needed — not merely when a correction lands.
 `ledger_recalc_step()` is one worker tick, in one transaction:
 
 1. **Claim** one dirty pool from `recalc_queue` (`FOR UPDATE SKIP LOCKED`, oldest mark first). The
-   queue-row lock *is* the per-pool exclusivity the serial fold requires. Non-FIFO/LIFO pools drain as
+   queue-row lock *is* the per-pool exclusivity the serial fold requires. STD and specific pools drain as
    free no-ops — the feed is method-agnostic, and the engine decides per pool what a pass means.
 2. **Replay** the pool's physical events in R-1 `(posted_at, id)` order through
-   `ledger_core::{fifo,lifo}::strict_fold`. A clean pool replays **incrementally** from the persisted
+   `ledger_core::{fifo,lifo}::strict_fold` or `ledger_core::average_fold`. A clean pool replays **incrementally** from the persisted
    layer state at `settled_through` (the live checkpoint — **D11** — O(new events), the steady state);
    a pool with a recost floor set, with an open shortage, or with no frontier yet, replays **from
    opening** (the
@@ -383,7 +393,7 @@ authoritative cost is needed — not merely when a correction lands.
 
 3. **Write generation N** in the same transaction: a `cost_settlement` + `cost_layer_consumption` row
    set per depletion newly costed or whose authoritative cost changed, and one `cost_adjustment` trx
-   wrapping a `cost_adjustment_line` + `posting_line` per nonzero delta `(authoritative − prior) × qty`,
+   wrapping a `cost_adjustment_line` + `posting_line` per nonzero delta (authoritative value − prior value),
    routed through the depletion's own operation pair and swapped to depletion direction (a negative
    delta reverses). **Zero-delta passes write nothing and do not bump the generation.**
 4. **Materialize** the open layers at `pool_state.layer_id > 0` — the next pass's checkpoint — and
@@ -426,6 +436,38 @@ The checkpoint layers cannot express a shortage. `pool_settlement.short_qty` rec
 short at the frontier, and the next pass then replays from opening. The pool returns to incremental
 replay after the shortage is filled.
 
+### 5.1b Moving weighted average
+
+Owner decision of 2027-01-01, `acct-1vur.16`. The final cost of a WAC issue is the average at the date and
+time of the issue. The engine replays the pool in `(posted_at, id)` order through
+`ledger_core::average_fold`:
+
+- A receipt adds its quantity and value to the stock.
+- An issue takes its share of the stock's value (§3.3). The issue that empties the stock takes all of it.
+- If the stock is too small, the rest of the issue is a shortage at its observed cost. The next receipt
+  fills the oldest shortage first, at the receipt cost, as in §5.1a. Only the quantity that remains enters
+  the stock.
+
+The hot-path gate works in arrival order. Thus a shortage in date order is possible when an issue has an earlier
+date than its receipt, although the pool is never negative in arrival order.
+
+Example: a pool receives 10 at 100, and then issues 5 at the estimate 500. Later, a receipt of 10 at 200
+arrives with an earlier date. The pass changes the issue to 750 and posts a correction of 250 on the date of the
+issue. The pool keeps 15 units with the value 2,250.
+
+Three parts differ from FIFO and LIFO:
+
+- **Values, not unit costs.** The engine compares and posts `cost_settlement.authoritative_value`. The two
+  unit costs are for display. The first prior value is the amount that the hot path posted.
+- **Checkpoint.** `pool_settlement.settled_qty` and `settled_value` hold the stock at `settled_through_*`. A
+  WAC pool has no layer rows and no `cost_layer_consumption` rows.
+- **No residue.** Every posting changes `value_sum` by its exact amount. So at the head of the stream
+  `value_sum` equals the recalculated stock less an open shortage. The close makes sure that this is true,
+  and it aborts with `AverageMismatch:` if it is not.
+
+WAC pools are also in the scope of backpressure (§5.3), the gauges, the reseed (§6.1) and the close gate
+(§7.1). If entries arrive in date order, every estimate is exact and the pass posts no correction.
+
 ### 5.2 Idempotency (generation-delta, Model 1)
 
 The authoritative cost of a depletion is its **max-generation `cost_settlement` row**;
@@ -442,11 +484,11 @@ depletion (the net delta); the per-layer detail lives in the linkage table.
 ### 5.3 Backpressure
 
 A deliberate, lazily-engaged re-coupling that stops the physical plane running arbitrarily far ahead
-of authoritative cost on FIFO/LIFO pools. The bound metric is the per-pool **unsettled-event count**
+of authoritative cost on FIFO, LIFO and WAC pools. The bound metric is the per-pool **unsettled-event count**
 (`recalc_backlog.pending_events`).
 
 Ownership splits at the events that move the metric: the **feed** increments the counter for delivered
-physical FIFO/LIFO events and engages at the bound; the **engine** resets the counter to the exact
+physical events of those pools and engages at the bound; the **engine** resets the counter to the exact
 committed tail above the new frontier at every settle — wiping feed-lag skew so it never drifts —
 applies the same bound to its own reset, and releases at the low-water mark. Bounds live in
 `recalc_backpressure_config` (defaults 200 / 20). Those bounds keep the lever off with wide headroom
@@ -576,7 +618,7 @@ the alarm only fires if the event is eventually delivered.
 - **Recovery (`0028`).** `ledger_feed_reseed()` rebuilds the dirty set from durable state, and is
   called on demand and by the consumer whenever a slot is created over a database that already holds
   events — a slot that was lost, or one that never ran while events accumulated, which is the same
-  hole. Its scope is **every FIFO/LIFO pool with physical activity**, a deliberate superset of "pools
+  hole. Its scope is **every FIFO, LIFO and WAC pool with physical activity**, a deliberate superset of "pools
   whose tail extends past the frontier": a backdate below the frontier does not extend the tail, and a
   lost slot is exactly the situation in which we cannot know what went missing. Pools whose history is
   not contradicted simply re-derive the same numbers and write nothing. Ordering matches the feed's
@@ -593,7 +635,7 @@ the alarm only fires if the event is eventually delivered.
 **Ordering and prerequisites.** Start the feed **before** load: a logical slot only decodes WAL
 written after it exists, so events committed before its first run are never *delivered*. Starting late
 is recoverable but not free — the consumer detects a slot created over a database that already holds
-events and reseeds every FIFO/LIFO pool for a full opening re-fold (Recovery, above). `run-feed.sh`
+events and reseeds every FIFO, LIFO and WAC pool for a full opening re-fold (Recovery, above). `run-feed.sh`
 documents both. The cluster settings the design depends
 on — `wal_level = logical`, `max_slot_wal_keep_size`, and a UTC cluster timezone — each fail *open*
 (the system keeps running and quietly stops being correct) and a container rebuild drops values set with `ALTER SYSTEM`,
@@ -623,7 +665,7 @@ settlement guard.
 
 **2. The gate.** Four arms, all reported:
 
-- **Drain (G2a, period-scoped).** Over FIFO/LIFO pools with physical activity at or before the period
+- **Drain (G2a, period-scoped).** Over FIFO, LIFO and WAC pools with physical activity at or before the period
   end: no unsettled physical event ≤ end-of-period, and no recost floor ≤ end-of-period.
 - **Feed currency (`0020`).** A present, non-invalidated `ledger_feed` slot **for this database** —
   matched on name, database, and slot type, since slot names are cluster-global — whose
@@ -657,14 +699,14 @@ forced close is ever silent about the size of the move it would emit.
 **3. Drain and sweep.** **Force never skips the fold** — it pays the remainder synchronously, because
 there is no provisional cost leg to fall back on. It waives only the drain arm's refusal; the
 feed-currency and halt arms stand regardless. Each gate-scoped pool is
-claimed by its queue row (waiting out workers), its aggregate row locked — every hot-path FIFO/LIFO
+claimed by its queue row (waiting out workers), its aggregate row locked — every hot-path FIFO, LIFO and WAC
 statement touches the aggregate first, so no physical event can commit on a swept pool until this
 transaction resolves — drained to stream head, then trued: `value_sum := Σ open-layer value − open
 shortage value` in one statement whose `RETURNING old` yields the residue. The shortage term covers a
 next-period issue that is still short. That residue — banker-rounding remainder and the hot-path
 exact-empty flush — posts as a single zero-qty
 `cost_adjustment_line` + `posting_line` against `variance_acct` (NULL ⇒ `MissingVarianceAccount`, fail
-loud; §4.1), dated in the last instant of the period. The sweep drains to head even when the period-scoped gate passed, because the residue is
+loud; §4.1), dated in the last instant of the period. A WAC pool has no residue (§5.1b). The sweep drains to head even when the period-scoped gate passed, because the residue is
 only defined at full settlement.
 
 **4. Fence, re-check, stamp.** Take advisory `(32022, 0)` — the **global sentinel** every physical
@@ -789,10 +831,10 @@ database.
 
 | Layer | Coverage |
 |---|---|
-| Acceptance — core (`ledger-direct`) | `acceptance_direct_methods`, `acceptance_staging_drain`, `acceptance_recalc_engine` (12 cases), `acceptance_recalc_stale_claim` (two deterministic multi-session interleavings), `acceptance_recalc_backpressure` (7 cases), `acceptance_close_period` (17 cases) |
+| Acceptance — core (`ledger-direct`) | `acceptance_direct_methods`, `acceptance_staging_drain`, `acceptance_recalc_engine` (14 cases), `acceptance_recalc_stale_claim` (two deterministic multi-session interleavings), `acceptance_recalc_backpressure` (7 cases), `acceptance_close_period` (20 cases) |
 | Acceptance — hardening (`ledger-direct`) | `acceptance_period_admission` (8 cases: overlap/inversion rejected, gaps allowed, both uncovered-date holes closed, the frontier tracking the greatest closed `end_date`, and a two-session interleaving pinning the sentinel interlock), `acceptance_append_only` (6), `acceptance_timezone_independence`, `acceptance_posted_at_contract` (5), `acceptance_slot_recovery` |
 | Acceptance (`ledger-feed`) | `acceptance_feed_ingest` (10 cases) |
-| Property | `property_ledger_submit_trx`, `property_ledger_staging_drain` (100-case drain-vs-direct equivalence), `property_recalc_engine` (**R1–R9**), `property_close_period` (**C1–C8**), `property_backpressure`, `property_feed_ingest` |
+| Property | `property_ledger_submit_trx`, `property_ledger_staging_drain` (100-case drain-vs-direct equivalence), `property_recalc_engine` (**R1–R12**), `property_close_period` (**C1–C10**), `property_backpressure`, `property_feed_ingest` |
 | At scale | `ledger-bench soak` (whole architecture concurrently, then quiesce → verify → close → immutability probes), `ledger-bench verify` (**V1–V7** conservation + at-quiesce oracle equivalence + the drift distribution), `scripts/soak.sh`, `scripts/slo-sweep.sh` |
 
 **The correctness anchor** is unchanged from the PoC line: the engine's output is validated equal to a
@@ -815,8 +857,9 @@ open write-amplification axis, `acct-m0ab`), and a generation-collision wedge in
 ## 9. Bounds and posture
 
 **Q3a — the ratified posture, with bounds.** Alt C is ratified: the hot path records physical events
-only for layer-tracked methods; recalc is the sole costing engine for them; WAC/STD/specific remain
-**final on the hot path** for *cost*; close is a consistency gate plus a finalize stamp; force drains,
+only for layer-tracked methods; recalc is the sole costing engine for them; STD and specific remain
+**final on the hot path** for *cost*; a WAC issue posts an estimate that recalc makes final (owner
+amendment of 2027-01-01, §5.1b); close is a consistency gate plus a finalize stamp; force drains,
 never bypasses. Ratification is **with bounds**, to be specified during hardening (natural home
 `acct-63qs.6`): a recalc-lag SLO expressed on the G2 gauges, a close-cadence policy, and a sized
 forced-close cost.

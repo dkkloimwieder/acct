@@ -1,19 +1,21 @@
 //! `ledger_recalc_step` — one claim-driven recalc pass (design-v3.2 §5;
 //! recalc-a/b/c/d).
 //!
-//! The recalc engine is the SOLE costing plane for FIFO/LIFO pools (alt C,
-//! design-v3.1 §16): their hot-path appends record an observed provisional
-//! cost and post no GL. Each call to this function is one worker tick:
+//! The recalc engine assigns the final cost of every FIFO, LIFO and average cost
+//! depletion. FIFO/LIFO hot-path appends record an observed provisional cost and
+//! post no GL (alt C, design-v3.1 §16). An average cost issue posts an estimate
+//! from the average in arrival order (design-v3.2 §5.1b). Each call to this function is one worker tick:
 //!
 //! 1. **Claim** ONE dirty pool from `recalc_queue` (`FOR UPDATE SKIP LOCKED`,
 //!    oldest mark first — recalc-b D9). The queue-row lock is the per-pool
 //!    exclusivity the serial fold requires (recalc-b §3); the settlement state
 //!    is read AFTER the lock lands, on a fresh snapshot (`read_claim`).
-//!    Non-FIFO/LIFO pools are drained as free no-ops (the feed is
+//!    Std and specific pools are drained as free no-ops (the feed is
 //!    method-agnostic; recalc-d D6).
 //! 2. **Replay** the pool's physical events in R-1 `(posted_at, id)` order
-//!    through `ledger_core::{fifo,lifo}::strict_fold`. A clean pool replays
-//!    incrementally from the persisted layer state at `settled_through` (the
+//!    through `ledger_core::{fifo,lifo}::strict_fold` or
+//!    `ledger_core::average_fold`. A clean pool replays incrementally from the
+//!    persisted layers, or the persisted average cost stock, at `settled_through` (the
 //!    live checkpoint — recalc-b D2/D4, O(new events)); a pool with a recost
 //!    floor set (a backdated event, R-2), an open shortage (the layers cannot
 //!    express it) or no frontier yet replays from opening (the oracle-equivalent correctness baseline; no historical
@@ -23,7 +25,7 @@
 //!    a `cost_settlement` + `cost_layer_consumption` row set per depletion
 //!    that is newly costed or whose authoritative cost changed; ONE
 //!    `cost_adjustment` trx wrapping a `cost_adjustment_line` + `posting_line`
-//!    per nonzero delta `(authoritative − prior) × qty`, routed through the
+//!    per nonzero delta (authoritative value − prior value), routed through the
 //!    depletion's own operation pair from `posting_account_map` (swapped to
 //!    depletion direction; a negative delta reverses). The journal row
 //!    carries the depletion's own `posted_at`, so the correction lands in the
@@ -55,7 +57,7 @@
 
 use std::collections::HashMap;
 
-use ledger_core::{DepletionCosting, StrictEvent, StrictLayer};
+use ledger_core::{open_shortage, AverageStock, DepletionCosting, StrictEvent, StrictLayer};
 use pgrx::prelude::*;
 use serde_json::json;
 
@@ -76,6 +78,29 @@ pub(crate) struct Claim {
     floor_id: Option<i64>,
     /// The pool was short at `settled_through`.
     short: bool,
+    /// An average cost pool's stock at `settled_through`.
+    stock: AverageStock,
+}
+
+/// The methods whose final cost this engine assigns. The SQL side of the same
+/// list is `recalc_owns(pool_method)` (migration 0034).
+pub(crate) fn recalculated(method: &str) -> bool {
+    matches!(method, "fifo" | "lifo" | "wac")
+}
+
+/// What a pass leaves behind for the next incremental pass.
+enum Checkpoint {
+    /// FIFO/LIFO: the open layers, persisted in `pool_state`.
+    Layers(Vec<StrictLayer>),
+    /// Average cost: the stock, persisted in `pool_settlement`.
+    Average(AverageStock),
+}
+
+/// What the journal carries for a depletion before this pass.
+struct Prior {
+    unit_cost: i64,
+    value: i128,
+    settled: bool,
 }
 
 /// What one claimed pass did — the JSON-report fields of `ledger_recalc_step`,
@@ -107,8 +132,8 @@ pub(crate) struct DrainStats {
     pub(crate) escalated: Option<Escalation>,
 }
 
-/// Outcome of a targeted drain: non-strict pools have nothing to fold (their
-/// costing is the synchronous hot path), everything else drains to head.
+/// Outcome of a targeted drain: std and specific pools have nothing to fold
+/// (their hot path cost is final), everything else drains to head.
 pub(crate) enum DrainOutcome {
     NonStrict { method: String },
     Drained(DrainStats),
@@ -136,7 +161,8 @@ struct Pending {
     /// False when no authoritative cost exists yet; the prior is then the
     /// observed cost.
     had_settlement: bool,
-    /// (authoritative − prior) × qty, i128 against overflow.
+    prior_value: i128,
+    /// Authoritative value − prior value, i128 against overflow.
     delta: i128,
 }
 
@@ -151,7 +177,7 @@ fn ledger_recalc_step() -> pgrx::JsonB {
         return pgrx::JsonB(json!({"claimed": false}));
     };
 
-    if claim.method != "fifo" && claim.method != "lifo" {
+    if !recalculated(&claim.method) {
         drop_queue_row(claim.pool_id);
         return pgrx::JsonB(json!({
             "claimed": true,
@@ -184,7 +210,7 @@ fn ledger_recalc_step() -> pgrx::JsonB {
     }))
 }
 
-/// One serial fold + generation write for an already-claimed fifo/lifo pool.
+/// One serial fold + generation write for an already-claimed recalculated pool.
 /// The caller holds the pool's `recalc_queue` row lock (the per-pool
 /// exclusivity) for the rest of its transaction.
 pub(crate) fn run_claimed_pass(claim: &Claim) -> PassOutcome {
@@ -194,7 +220,6 @@ pub(crate) fn run_claimed_pass(claim: &Claim) -> PassOutcome {
     // the next receipt re-costs depletions below the frontier.
     let full_replay = claim.floor_at.is_some() || claim.settled_at.is_none() || claim.short;
 
-    let opening = if full_replay { Vec::new() } else { hydrate_layers(claim.pool_id) };
     let scanned = scan_events(
         claim.pool_id,
         if full_replay { None } else { Some((claim.settled_at.clone(), claim.settled_id)) },
@@ -204,25 +229,36 @@ pub(crate) fn run_claimed_pass(claim: &Claim) -> PassOutcome {
         .iter()
         .map(|s| StrictEvent { trx_line_id: s.id, qty: s.qty, unit_cost: s.unit_cost })
         .collect();
-    let fold = match claim.method.as_str() {
-        "fifo" => ledger_core::fifo::strict_fold(opening, &events),
-        _ => ledger_core::lifo::strict_fold(opening, &events),
+    let (costings, checkpoint) = if claim.method == "wac" {
+        let opening = if full_replay { AverageStock::default() } else { claim.stock };
+        let (costings, stock) = ledger_core::average_fold(opening, &events);
+        (costings, Checkpoint::Average(stock))
+    } else {
+        let opening = if full_replay { Vec::new() } else { hydrate_layers(claim.pool_id) };
+        let fold = match claim.method.as_str() {
+            "fifo" => ledger_core::fifo::strict_fold(opening, &events),
+            _ => ledger_core::lifo::strict_fold(opening, &events),
+        };
+        (fold.costings, Checkpoint::Layers(fold.layers))
     };
 
-    let open_shortage = fold.open_shortage();
+    let shortage = open_shortage(&costings);
 
     // Generation-delta write set: a depletion writes gen-N rows iff it has no
-    // authoritative record yet (prior = its observed cost) or its
-    // authoritative cost moved (prior = the gen-N-1 authoritative).
-    let priors = load_priors(&fold.costings);
+    // authoritative record yet (prior = what the hot path posted or observed)
+    // or its authoritative value moved (prior = the gen-N-1 authoritative).
+    let mut priors = load_priors(&costings);
     let line_types: HashMap<i64, &str> =
         scanned.iter().map(|s| (s.id, s.line_type.as_str())).collect();
     let mut pending: Vec<Pending> = Vec::new();
-    for c in fold.costings {
-        let settled = priors.get(&c.depletion_trx_line_id).copied();
-        let prior = settled.unwrap_or(c.observed_unit_cost);
-        if settled.is_none() || c.authoritative_unit_cost != prior {
-            let delta = (c.authoritative_unit_cost - prior) as i128 * c.qty as i128;
+    for c in costings {
+        let prior = priors.remove(&c.depletion_trx_line_id).unwrap_or(Prior {
+            unit_cost: c.observed_unit_cost,
+            value: c.observed_unit_cost as i128 * c.qty as i128,
+            settled: false,
+        });
+        let delta = c.authoritative_value - prior.value;
+        if !prior.settled || delta != 0 {
             let line_type = line_types
                 .get(&c.depletion_trx_line_id)
                 .map(|t| t.to_string())
@@ -240,8 +276,9 @@ pub(crate) fn run_claimed_pass(claim: &Claim) -> PassOutcome {
             pending.push(Pending {
                 costing: c,
                 line_type,
-                prior_unit_cost: prior,
-                had_settlement: settled.is_some(),
+                prior_unit_cost: prior.unit_cost,
+                had_settlement: prior.settled,
+                prior_value: prior.value,
                 delta,
             });
         }
@@ -278,9 +315,15 @@ pub(crate) fn run_claimed_pass(claim: &Claim) -> PassOutcome {
     // The persisted layers ARE the next pass's checkpoint; rewrite them
     // whenever the replay advanced state. Only this engine writes FIFO/LIFO
     // layer rows, and the claim lock excludes sibling workers.
-    if !scanned.is_empty() {
-        materialize_layers(claim.pool_id, &fold.layers);
-    }
+    let stock = match &checkpoint {
+        Checkpoint::Layers(layers) => {
+            if !scanned.is_empty() {
+                materialize_layers(claim.pool_id, layers);
+            }
+            AverageStock::default()
+        }
+        Checkpoint::Average(stock) => *stock,
+    };
     let net_delta: i128 = pending.iter().map(|p| p.delta).sum();
     if net_delta != 0 {
         reconcile_aggregate_value(claim.pool_id, net_delta);
@@ -293,7 +336,7 @@ pub(crate) fn run_claimed_pass(claim: &Claim) -> PassOutcome {
         .or_else(|| claim.settled_at.clone().map(|at| (at, claim.settled_id.unwrap_or(0))));
 
     let floor_pending = match &frontier {
-        Some((at, id)) => settle(claim, generation, at, *id, open_shortage),
+        Some((at, id)) => settle(claim, generation, at, *id, shortage, stock),
         None => false, // nothing ever scanned and no frontier: pure no-op
     };
 
@@ -583,7 +626,7 @@ pub(crate) fn drain_pool_to_head(pool_id: i64) -> DrainOutcome {
     let mut stats = DrainStats::default();
     loop {
         let claim = claim_pool(pool_id);
-        if claim.method != "fifo" && claim.method != "lifo" {
+        if !recalculated(&claim.method) {
             drop_queue_row(pool_id);
             return DrainOutcome::NonStrict { method: claim.method };
         }
@@ -664,7 +707,8 @@ fn read_claim(
                 COALESCE(ps.recalc_generation, 0), \
                 ps.settled_through_posted_at::text, ps.settled_through_id, \
                 ps.recost_floor_posted_at::text, ps.recost_floor_id, \
-                COALESCE(ps.short_qty, 0) > 0 \
+                COALESCE(ps.short_qty, 0) > 0, \
+                COALESCE(ps.settled_qty, 0), COALESCE(ps.settled_value, 0) \
            FROM pool p \
            LEFT JOIN pool_settlement ps ON ps.pool_id = p.id \
           WHERE p.id = $1",
@@ -686,6 +730,10 @@ fn read_claim(
         floor_at: row.get::<String>(5)?,
         floor_id: row.get::<i64>(6)?,
         short: row.get::<bool>(7)?.unwrap_or(false),
+        stock: AverageStock {
+            qty: row.get::<i64>(8)?.unwrap_or(0),
+            value: row.get::<i64>(9)?.unwrap_or(0) as i128,
+        },
     })
 }
 
@@ -771,29 +819,40 @@ fn scan_events(pool_id: i64, after: Option<(Option<String>, Option<i64>)>) -> Ve
     })
 }
 
-/// Current authoritative cost per depletion = its max-generation
-/// `cost_settlement` row.
-fn load_priors(costings: &[DepletionCosting]) -> HashMap<i64, i64> {
+/// What the journal carries per depletion: its max-generation `cost_settlement`
+/// row, else the cost leg that the hot path posted. A depletion with neither is
+/// absent.
+fn load_priors(costings: &[DepletionCosting]) -> HashMap<i64, Prior> {
     if costings.is_empty() {
         return HashMap::new();
     }
     let ids: Vec<i64> = costings.iter().map(|c| c.depletion_trx_line_id).collect();
-    Spi::connect(|client| -> Result<HashMap<i64, i64>, pgrx::spi::Error> {
-        let mut t = client.select(
-            "SELECT DISTINCT ON (depletion_trx_line_id) \
-                    depletion_trx_line_id, authoritative_unit_cost \
-               FROM cost_settlement \
-              WHERE depletion_trx_line_id = ANY($1::bigint[]) \
-              ORDER BY depletion_trx_line_id, recalc_generation DESC",
-            None,
-            &[ids.into()],
-        )?;
+    Spi::connect(|client| -> Result<HashMap<i64, Prior>, pgrx::spi::Error> {
         let mut out = HashMap::new();
-        while let Some(row) = t.next() {
-            out.insert(
-                row.get::<i64>(1)?.expect("cost_settlement key NOT NULL"),
-                row.get::<i64>(2)?.expect("authoritative_unit_cost NOT NULL"),
-            );
+        for (sql, settled) in [
+            (
+                "SELECT p.trx_line_id, t.unit_cost, p.amount \
+                   FROM posting_line p JOIN trx_line t ON t.id = p.trx_line_id \
+                  WHERE p.trx_line_id = ANY($1::bigint[]) \
+                    AND p.event_type = 'inventory_depletion'",
+                false,
+            ),
+            (
+                "SELECT DISTINCT ON (depletion_trx_line_id) \
+                        depletion_trx_line_id, authoritative_unit_cost, authoritative_value \
+                   FROM cost_settlement \
+                  WHERE depletion_trx_line_id = ANY($1::bigint[]) \
+                  ORDER BY depletion_trx_line_id, recalc_generation DESC",
+                true,
+            ),
+        ] {
+            let mut t = client.select(sql, None, &[ids.clone().into()])?;
+            while let Some(row) = t.next() {
+                let id = row.get::<i64>(1)?.expect("trx_line id NOT NULL");
+                let unit_cost = row.get::<i64>(2)?.expect("unit cost NOT NULL");
+                let value = row.get::<i64>(3)?.expect("value NOT NULL") as i128;
+                out.insert(id, Prior { unit_cost, value, settled });
+            }
         }
         Ok(out)
     })
@@ -866,16 +925,7 @@ fn write_generation(pool_id: i64, generation: i64, pending: &[Pending]) -> usize
                 .expect("trx insert returns id");
 
             for p in &adjusted {
-                let amount: i64 = i64::try_from(p.delta.abs()).unwrap_or_else(|_| {
-                    bail(
-                        PgSqlErrorCode::ERRCODE_NUMERIC_VALUE_OUT_OF_RANGE,
-                        format!(
-                            "ledger_recalc_step: adjustment amount overflows bigint \
-                             (depletion {})",
-                            p.costing.depletion_trx_line_id
-                        ),
-                    )
-                });
+                let amount = value_i64(p.delta.abs(), pool_id);
                 // The depletion's own operation pair (stored in receipt
                 // direction): a positive delta posts MORE of the depletion
                 // (swap), a negative delta hands value back (as stored).
@@ -918,8 +968,9 @@ fn write_generation(pool_id: i64, generation: i64, pending: &[Pending]) -> usize
                 client.update(
                     "INSERT INTO cost_settlement \
                             (depletion_trx_line_id, recalc_generation, authoritative_unit_cost, \
-                             prior_unit_cost, adjustment_posting_line_id) \
-                     VALUES ($1, $2, $3, $4, $5)",
+                             prior_unit_cost, adjustment_posting_line_id, \
+                             authoritative_value, prior_value) \
+                     VALUES ($1, $2, $3, $4, $5, $6, $7)",
                     None,
                     &[
                         p.costing.depletion_trx_line_id.into(),
@@ -927,6 +978,8 @@ fn write_generation(pool_id: i64, generation: i64, pending: &[Pending]) -> usize
                         p.costing.authoritative_unit_cost.into(),
                         p.prior_unit_cost.into(),
                         posting_line_id.into(),
+                        value_i64(p.costing.authoritative_value, pool_id).into(),
+                        value_i64(p.prior_value, pool_id).into(),
                     ],
                 )?;
                 adjustments += 1;
@@ -940,14 +993,18 @@ fn write_generation(pool_id: i64, generation: i64, pending: &[Pending]) -> usize
             let d: Vec<i64> = zero.iter().map(|p| p.costing.depletion_trx_line_id).collect();
             let a: Vec<i64> = zero.iter().map(|p| p.costing.authoritative_unit_cost).collect();
             let pr: Vec<i64> = zero.iter().map(|p| p.prior_unit_cost).collect();
+            let v: Vec<i64> =
+                zero.iter().map(|p| value_i64(p.prior_value, pool_id)).collect();
             client.update(
                 "INSERT INTO cost_settlement \
                         (depletion_trx_line_id, recalc_generation, authoritative_unit_cost, \
-                         prior_unit_cost, adjustment_posting_line_id) \
-                 SELECT u.d, $4, u.a, u.p, NULL \
-                   FROM UNNEST($1::bigint[], $2::bigint[], $3::bigint[]) AS u(d, a, p)",
+                         prior_unit_cost, adjustment_posting_line_id, \
+                         authoritative_value, prior_value) \
+                 SELECT u.d, $4, u.a, u.p, NULL, u.v, u.v \
+                   FROM UNNEST($1::bigint[], $2::bigint[], $3::bigint[], $5::bigint[]) \
+                        AS u(d, a, p, v)",
                 None,
-                &[d.into(), a.into(), pr.into(), generation.into()],
+                &[d.into(), a.into(), pr.into(), generation.into(), v.into()],
             )?;
         }
 
@@ -957,6 +1014,15 @@ fn write_generation(pool_id: i64, generation: i64, pending: &[Pending]) -> usize
         bail(
             PgSqlErrorCode::ERRCODE_INTERNAL_ERROR,
             format!("ledger_recalc_step: generation write failed: {e}"),
+        )
+    })
+}
+
+fn value_i64(value: i128, pool_id: i64) -> i64 {
+    i64::try_from(value).unwrap_or_else(|_| {
+        bail(
+            PgSqlErrorCode::ERRCODE_NUMERIC_VALUE_OUT_OF_RANGE,
+            format!("ledger_recalc_step: value overflows bigint (pool {pool_id})"),
         )
     })
 }
@@ -1079,12 +1145,7 @@ fn materialize_layers(pool_id: i64, layers: &[StrictLayer]) {
 /// hot-path appends. Mirrors the FL CTE conventions: numeric mid-expression,
 /// derived average preserved while qty <= 0.
 fn reconcile_aggregate_value(pool_id: i64, net_delta: i128) {
-    let net: i64 = i64::try_from(net_delta).unwrap_or_else(|_| {
-        bail(
-            PgSqlErrorCode::ERRCODE_NUMERIC_VALUE_OUT_OF_RANGE,
-            format!("ledger_recalc_step: net value delta overflows bigint (pool {pool_id})"),
-        )
-    });
+    let net = value_i64(net_delta, pool_id);
     Spi::connect_mut(|client| -> Result<(), pgrx::spi::Error> {
         client.update(
             "UPDATE pool_state \
@@ -1114,28 +1175,26 @@ fn reconcile_aggregate_value(pool_id: i64, net_delta: i128) {
 /// are load-bearing for `cost_layer_consumption`'s primary key, so no pass may
 /// ever lower one; a no-op pass writes its claimed generation back unchanged
 /// (`GREATEST(g, g) = g` — D6 preserved). `open_shortage` is the fold's
-/// (quantity, temporary value) still short at the frontier. Returns whether a floor is still
-/// pending after this settle.
+/// (quantity, temporary value) still short at the frontier, and `stock` is an
+/// average cost pool's checkpoint there. Returns whether a floor is still pending
+/// after this settle.
 fn settle(
     claim: &Claim,
     generation: i64,
     frontier_at: &str,
     frontier_id: i64,
     open_shortage: (i64, i128),
+    stock: AverageStock,
 ) -> bool {
     let (short_qty, short_value) = open_shortage;
-    let short_value = i64::try_from(short_value).unwrap_or_else(|_| {
-        bail(
-            PgSqlErrorCode::ERRCODE_NUMERIC_VALUE_OUT_OF_RANGE,
-            format!("ledger_recalc_step: shortage value overflows bigint (pool {})", claim.pool_id),
-        )
-    });
+    let short_value = value_i64(short_value, claim.pool_id);
+    let stock_value = value_i64(stock.value, claim.pool_id);
     Spi::connect_mut(|client| -> Result<bool, pgrx::spi::Error> {
         let mut t = client.update(
             "INSERT INTO pool_settlement \
                     (pool_id, recalc_generation, settled_through_posted_at, settled_through_id, \
-                     last_recalc_at, short_qty, short_value) \
-             VALUES ($1, $2, $3::timestamptz, $4, now(), $7, $8) \
+                     last_recalc_at, short_qty, short_value, settled_qty, settled_value) \
+             VALUES ($1, $2, $3::timestamptz, $4, now(), $7, $8, $9, $10) \
              ON CONFLICT (pool_id) DO UPDATE SET \
                  recalc_generation = GREATEST(pool_settlement.recalc_generation, \
                                               EXCLUDED.recalc_generation), \
@@ -1151,7 +1210,9 @@ fn settle(
                      THEN NULL ELSE pool_settlement.recost_floor_id END, \
                  last_recalc_at = now(), \
                  short_qty = EXCLUDED.short_qty, \
-                 short_value = EXCLUDED.short_value \
+                 short_value = EXCLUDED.short_value, \
+                 settled_qty = EXCLUDED.settled_qty, \
+                 settled_value = EXCLUDED.settled_value \
              RETURNING recost_floor_posted_at IS NOT NULL",
             None,
             &[
@@ -1163,6 +1224,8 @@ fn settle(
                 claim.floor_id.into(),
                 short_qty.into(),
                 short_value.into(),
+                stock.qty.into(),
+                stock_value.into(),
             ],
         )?;
         Ok(t.next().and_then(|row| row.get::<bool>(1).ok().flatten()).unwrap_or(false))
@@ -1273,7 +1336,7 @@ fn decide_queue(
             None,
             &[pool_id.into(), tail_count.into()],
         )?;
-        // The method filter is a local guard: only fifo/lifo passes reach
+        // The method filter is a local guard: only recalculated pools reach
         // this code today, but an engaged pool the engine never settles
         // could not be released, so the invariant must not depend on the
         // callers' dispatch.
@@ -1282,7 +1345,7 @@ fn decide_queue(
              SELECT $1, $2::bigint FROM recalc_backpressure_config c \
               WHERE $2::bigint >= c.bound_events \
                 AND EXISTS (SELECT 1 FROM pool p \
-                             WHERE p.id = $1 AND p.method IN ('fifo', 'lifo')) \
+                             WHERE p.id = $1 AND recalc_owns(p.method)) \
              ON CONFLICT (pool_id) DO NOTHING",
             None,
             &[pool_id.into(), tail_count.into()],

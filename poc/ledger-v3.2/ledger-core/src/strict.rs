@@ -69,6 +69,10 @@ pub struct DepletionCosting {
     /// The recorded provisional cost on the depletion line.
     pub observed_unit_cost: i64,
     pub authoritative_unit_cost: i64,
+    /// What the journal must carry for this depletion. FIFO and LIFO post the
+    /// rounded unit cost times the quantity. An average cost pool posts the
+    /// exact value, and its unit cost is for display.
+    pub authoritative_value: i128,
     /// Quantity that no receipt in the stream supplied: the shortage that is
     /// still open at the end of the stream. Costed at `observed_unit_cost`.
     pub uncovered_qty: i64,
@@ -83,14 +87,12 @@ pub struct StrictFoldOutput {
     pub layers: Vec<StrictLayer>,
 }
 
-impl StrictFoldOutput {
-    /// Quantity and temporary value of the shortages still open at the end of
-    /// the stream. The value is exact, at each depletion's observed cost.
-    pub fn open_shortage(&self) -> (i64, i128) {
-        self.costings.iter().fold((0, 0), |(qty, value), c| {
-            (qty + c.uncovered_qty, value + c.uncovered_qty as i128 * c.observed_unit_cost as i128)
-        })
-    }
+/// Quantity and temporary value of the shortages still open at the end of the
+/// stream. The value is exact, at each depletion's observed cost.
+pub fn open_shortage(costings: &[DepletionCosting]) -> (i64, i128) {
+    costings.iter().fold((0, 0), |(qty, value), c| {
+        (qty + c.uncovered_qty, value + c.uncovered_qty as i128 * c.observed_unit_cost as i128)
+    })
 }
 
 /// Run the strict layer-walk. `newest_first = false` is FIFO, `true` is LIFO.
@@ -166,8 +168,9 @@ pub fn strict_fold(
             depletion_trx_line_id: ev.trx_line_id,
             qty,
             observed_unit_cost: ev.unit_cost,
-            // Assigned below: a later receipt can still change it.
+            // Assigned below: a later receipt can still change them.
             authoritative_unit_cost: ev.unit_cost,
+            authoritative_value: 0,
             uncovered_qty: remaining,
             draws,
         });
@@ -177,6 +180,7 @@ pub fn strict_fold(
         let value = c.draws.iter().map(|d| d.qty as i128 * d.unit_cost as i128).sum::<i128>()
             + c.uncovered_qty as i128 * c.observed_unit_cost as i128;
         c.authoritative_unit_cost = banker_div(value, c.qty);
+        c.authoritative_value = c.authoritative_unit_cost as i128 * c.qty as i128;
     }
 
     StrictFoldOutput { costings, layers: layers.into_iter().collect() }
@@ -308,7 +312,7 @@ mod tests {
             assert_eq!(c.uncovered_qty, 0);
             assert_eq!(c.draws, vec![LayerDraw { layer_trx_line_id: 2, qty: 10, unit_cost: 100 }]);
             assert!(out.layers.is_empty());
-            assert_eq!(out.open_shortage(), (0, 0));
+            assert_eq!(open_shortage(&out.costings), (0, 0));
         }
     }
 
@@ -321,14 +325,14 @@ mod tests {
         // 4@50 + 2@100 + 4 open at the observed 80 = 720.
         let short = strict_fold(false, vec![], &events[..3]);
         assert_eq!(short.costings[0].authoritative_unit_cost, 72);
-        assert_eq!(short.open_shortage(), (4, 320));
+        assert_eq!(open_shortage(&short.costings), (4, 320));
         assert!(short.layers.is_empty());
 
         // 4@50 + 2@100 + 4@200 = 1200.
         let filled = strict_fold(false, vec![], &events);
         assert_eq!(filled.costings[0].authoritative_unit_cost, 120);
         assert_eq!(filled.costings[0].draws.len(), 3);
-        assert_eq!(filled.open_shortage(), (0, 0));
+        assert_eq!(open_shortage(&filled.costings), (0, 0));
         assert_eq!(filled.layers, vec![StrictLayer { layer_id: 4, qty: 5, unit_cost: 200 }]);
     }
 
@@ -343,7 +347,7 @@ mod tests {
             assert_eq!(out.costings[0].authoritative_unit_cost, 100);
             // 3@300 + 2 open at the observed 20 = 940.
             assert_eq!(out.costings[1].authoritative_unit_cost, 188);
-            assert_eq!(out.open_shortage(), (2, 40));
+            assert_eq!(open_shortage(&out.costings), (2, 40));
             assert!(out.layers.is_empty());
         }
     }

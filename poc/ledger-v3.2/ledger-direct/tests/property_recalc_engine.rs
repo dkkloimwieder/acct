@@ -3,7 +3,7 @@
 //!
 //! Each case drives the REAL loop — `ledger_submit_trx` → logical slot →
 //! dirty-set → `ledger_recalc_step` — with a random pool population (fifo /
-//! lifo / wac), random receipt/depletion streams over a random business-date
+//! lifo / wac / std), random receipt/depletion streams over a random business-date
 //! grid (so backdating and same-date id-tiebreaks arise naturally from ops
 //! whose business date precedes already-settled events), and randomly
 //! interleaved feed ingests, engine steps, and rolled-back steps (crash
@@ -35,7 +35,7 @@
 //!   R6  derivability — every max-generation settlement reproduces its
 //!       authoritative cost from its consumption rows + uncovered remainder
 //!       at the depletion's observed cost
-//!   R7  method isolation — wac pools never gain settlement state
+//!   R7  method isolation — std pools never gain settlement state
 //!   R8  generation monotonicity — sampled after every op, quiesce round,
 //!       and the R5 re-drain: a pool's committed recalc_generation never
 //!       decreases (committed generations key cost_layer_consumption's
@@ -46,6 +46,13 @@
 //!       a counter-residue bug would surface here as a spurious engage)
 //!   R10 correction dates — the journal row of every correction has the date of
 //!       its issue, and its line keeps the time of the run
+//!   R11 average cost — every issue's recorded value, and the sum of its journal
+//!       rows, equals an independent moving average in (posted_at, id) order;
+//!       the inventory account equals the stock's value, and an empty pool has
+//!       none
+//!   R12 arrival order — the same average cost events, entered in date order or
+//!       in a random order with engine passes between, end with the same cost for
+//!       every issue, and the date order needs no correction at all
 //!
 //! This is where the engine's plumbing (scan bounds, R-1 ordering, floor
 //! races, generation deltas, loopback filtering) has to hold under shapes no
@@ -63,7 +70,7 @@ use sqlx::PgPool;
 use std::collections::HashMap;
 
 const TS_GRID: [&str; 6] = [T09, T10, T11, T12, T13, T14];
-const METHODS: [&str; 3] = ["fifo", "lifo", "wac"];
+const METHODS: [&str; 4] = ["fifo", "lifo", "wac", "std"];
 
 #[derive(Clone, Debug)]
 enum Op {
@@ -87,7 +94,7 @@ fn op_strategy(n_pools: usize) -> impl Strategy<Value = Op> {
 }
 
 fn case_strategy() -> impl Strategy<Value = (usize, Vec<Op>)> {
-    (1usize..=3).prop_flat_map(|n_pools| {
+    (1usize..=METHODS.len()).prop_flat_map(|n_pools| {
         (Just(n_pools), proptest::collection::vec(op_strategy(n_pools), 4..=14))
     })
 }
@@ -117,10 +124,7 @@ async fn run_case(pool: &PgPool, n_pools: usize, ops: &[Op]) {
     let consumer = reset_feed(pool).await;
     let mut max_gen: HashMap<i64, i64> = HashMap::new();
 
-    for p in 0..n_pools {
-        let pid = (p + 1) as i64;
-        seed_pool(pool, pid, pid, pid, METHODS[p % METHODS.len()], "running_avg").await;
-    }
+    seed_method_pools(pool, &METHODS[..n_pools]).await;
 
     // ── drive the random interleaving ────────────────────────────────────
     for (i, op) in ops.iter().enumerate() {
@@ -139,7 +143,7 @@ async fn run_case(pool: &PgPool, n_pools: usize, ops: &[Op]) {
             }
             Op::Deplete { pool_idx, ts_idx, qty } => {
                 let pid = (pool_idx + 1) as i64;
-                // wac keeps its strict hot-path gate; a rejected depletion is
+                // wac and std keep a strict hot-path gate; a rejected depletion is
                 // that path's contract, not this test's subject.
                 let res = sqlx::query_scalar::<_, i64>(
                     "SELECT ledger_submit_trx($1, $2, $3, $4::jsonb)",
@@ -204,9 +208,9 @@ async fn run_case(pool: &PgPool, n_pools: usize, ops: &[Op]) {
         let pid = (p + 1) as i64;
         let method = METHODS[p % METHODS.len()];
 
-        if method == "wac" {
-            // R7 — the engine never grows settlement state for strict-hot-path
-            // methods.
+        if method == "std" {
+            // R7 — the engine never grows settlement state for a method whose
+            // hot path cost is final.
             assert_eq!(
                 count(
                     pool,
@@ -214,8 +218,13 @@ async fn run_case(pool: &PgPool, n_pools: usize, ops: &[Op]) {
                 )
                 .await,
                 0,
-                "R7 wac pool has no settlement row"
+                "R7 std pool has no settlement row"
             );
+            continue;
+        }
+        if method == "wac" {
+            // R11 — R1 to R4 for an average cost pool.
+            assert_average_settled(pool, pid, "R11").await;
             continue;
         }
 
@@ -424,7 +433,7 @@ async fn run_case(pool: &PgPool, n_pools: usize, ops: &[Op]) {
     }
     for report in drain_recalc(pool).await {
         if report["skipped"] != Value::Null {
-            continue; // wac pools drain as method no-ops
+            continue; // std pools drain as method no-ops
         }
         assert_eq!(report["settlements_written"], json!(0), "R5 re-run writes nothing");
         assert_eq!(report["adjustments_posted"], json!(0), "R5 re-run posts nothing");
@@ -462,4 +471,100 @@ async fn recalc_matches_strict_replay_across_random_interleavings() {
     }
 
     drop_feed_slot(&pool).await;
+}
+
+/// R12. Times are distinct, so the date order is total. The first pool gets
+/// the events in date order: there the hot path's SQL estimate is already
+/// exact, which also tests the engine against an independent implementation.
+async fn run_order_case(pool: &PgPool, ops: &[(i64, i64, bool)], arrival: &[u32], steps: &[bool]) {
+    reset_state(pool).await;
+    seed_method_pools(pool, &["wac", "wac"]).await;
+    let mut on_hand = 0;
+    let events: Vec<(String, i64, i64)> = ops
+        .iter()
+        .enumerate()
+        .filter_map(|(i, &(qty, cost, issue))| {
+            let qty = if issue { -qty.min(on_hand) } else { qty };
+            on_hand += qty;
+            (qty != 0).then(|| (format!("2026-07-11T10:{i:02}:00+00:00"), qty, cost))
+        })
+        .collect();
+
+    let mut source_id = 0;
+    for (at, qty, cost) in &events {
+        source_id += 1;
+        if *qty > 0 {
+            receipt_at(pool, 1, source_id, at, *qty, *cost).await;
+        } else {
+            deplete_at(pool, 1, source_id, at, -qty).await;
+        }
+    }
+
+    // Random arrival: an issue that the quantity gate refuses waits its turn.
+    let mut waiting: Vec<usize> = (0..events.len()).collect();
+    waiting.sort_by_key(|&i| (arrival[i], i));
+    let mut stock = 0;
+    let mut turn = 0;
+    while !waiting.is_empty() {
+        let next = waiting.iter().position(|&i| stock + events[i].1 >= 0).expect("a receipt is left");
+        let (at, qty, cost) = &events[waiting.remove(next)];
+        stock += qty;
+        source_id += 1;
+        if *qty > 0 {
+            receipt_at(pool, 2, source_id, at, *qty, *cost).await;
+        } else {
+            deplete_at(pool, 2, source_id, at, -qty).await;
+        }
+        if steps[turn] {
+            // What a feed delivery does: a floor below the frontier, and a mark.
+            sqlx::query(
+                "UPDATE pool_settlement SET recost_floor_posted_at = t.posted_at, \
+                        recost_floor_id = t.id \
+                   FROM (SELECT posted_at, id FROM trx_line WHERE pool_id = 2 \
+                          ORDER BY posted_at, id LIMIT 1) t WHERE pool_id = 2",
+            )
+            .execute(pool)
+            .await
+            .unwrap();
+            settle_pool(pool, 2).await;
+        }
+        turn += 1;
+    }
+    sqlx::query("SELECT ledger_feed_reseed()").execute(pool).await.unwrap();
+    let in_order = settle_pool(pool, 1).await;
+    assert_eq!(in_order["adjustments_posted"], json!(0), "R12 date order needs no correction");
+    settle_pool(pool, 2).await;
+    assert_average_settled(pool, 1, "R12 date order").await;
+    assert_average_settled(pool, 2, "R12 random order").await;
+
+    let costs = |pid: i64| {
+        sqlx::query_as::<_, (String, i64)>(
+            "SELECT DISTINCT ON (t.posted_at) t.posted_at::text, cs.authoritative_value \
+               FROM cost_settlement cs JOIN trx_line t ON t.id = cs.depletion_trx_line_id \
+              WHERE t.pool_id = $1 ORDER BY t.posted_at, cs.recalc_generation DESC",
+        )
+        .bind(pid)
+        .fetch_all(pool)
+    };
+    assert_eq!(costs(1).await.unwrap(), costs(2).await.unwrap(), "R12 cost per issue");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "needs running poc_v3_2 with ledger_direct installed"]
+async fn average_cost_does_not_depend_on_the_order_of_arrival() {
+    let cases: u32 =
+        std::env::var("PROPTEST_CASES").ok().and_then(|s| s.parse().ok()).unwrap_or(100);
+    const N: usize = 12;
+    let strategy = (
+        proptest::collection::vec((1i64..=30, 0i64..=400, any::<bool>()), N),
+        proptest::collection::vec(any::<u32>(), N),
+        proptest::collection::vec(any::<bool>(), N),
+    );
+    let pool = connect_pool().await;
+    let mut runner = TestRunner::default();
+    for case_no in 0..cases {
+        let (ops, arrival, steps) = strategy.new_tree(&mut runner).expect("generate").current();
+        println!("case {case_no}: ops={ops:?} arrival={arrival:?} steps={steps:?}");
+        run_order_case(&pool, &ops, &arrival, &steps).await;
+    }
 }

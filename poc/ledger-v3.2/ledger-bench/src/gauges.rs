@@ -62,15 +62,15 @@ pub async fn sample(pool: &PgPool, t_ms: u64) -> GaugeSample {
     .fetch_one(pool)
     .await
     .unwrap_or((0, None));
-    // Strict-method pools only: wac pools never grow settlement state (their
-    // hot path is authoritative), so the view reports their whole stream as
-    // an unsettled tail — the same fifo/lifo scoping the close gate applies.
+    // Recalculated pools only: std and specific pools never grow settlement
+    // state (their hot path is authoritative), so the view reports their whole
+    // stream as an unsettled tail. The close gate has the same scope.
     let (lagging, events, gross): (i64, i64, i64) = sqlx::query_as(
         "SELECT count(*) FILTER (WHERE l.unsettled_events > 0), \
                 COALESCE(sum(l.unsettled_events), 0)::bigint, \
                 COALESCE(sum(l.unsettled_gross_value), 0)::bigint \
            FROM recalc_pool_lag l \
-           JOIN pool p ON p.id = l.pool_id AND p.method IN ('fifo', 'lifo')",
+           JOIN pool p ON p.id = l.pool_id AND recalc_owns(p.method)",
     )
     .fetch_one(pool)
     .await

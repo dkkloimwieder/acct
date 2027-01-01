@@ -14,7 +14,7 @@
 //!    this period's depletions and wedge the engine against the settlement
 //!    guard (0017).
 //! 2. **Recalc-drain gate** (recalc-e §3, (c)'s G2a scoped to the period):
-//!    over fifo/lifo pools with physical activity at or before the period
+//!    over recalculated pools (fifo, lifo, wac) with physical activity at or before the period
 //!    end, no unsettled physical event ≤ end-of-period and no recost floor
 //!    ≤ end-of-period. Gate fail without `force` marks the period `closing`
 //!    (appends continue — closing means draining, not frozen) and returns the
@@ -114,7 +114,8 @@ use serde_json::{json, Value};
 
 use crate::ledger_error_map;
 use crate::recalc::{
-    claim_pool, drain_pool_to_head, escalated_pools, resolve_accounts, DrainOutcome, DrainStats,
+    claim_pool, drain_pool_to_head, escalated_pools, recalculated, resolve_accounts, DrainOutcome,
+    DrainStats,
 };
 use crate::submit::{bail, require_read_committed};
 
@@ -142,7 +143,7 @@ struct Period {
     closed_by: Option<String>,
 }
 
-/// One gate-scoped pool: fifo/lifo with physical activity ≤ end-of-period.
+/// One gate-scoped pool: fifo, lifo or wac with physical activity ≤ end-of-period.
 struct GatePool {
     pool_id: i64,
     unsettled_events: i64,
@@ -330,9 +331,9 @@ fn ledger_close_period(period_id: i64, actor: &str, force: bool) -> pgrx::JsonB 
         );
     }
 
-    // The event count above covers fifo/lifo only. A strict-method issue that
-    // committed during the sweep can still leave its pool negative at the
-    // period end. Under the fence this read is final.
+    // The event count above covers recalculated pools only. A std or specific
+    // issue that committed during the sweep can still leave its pool negative at
+    // the period end. Under the fence this read is final.
     if let Some(n) = negative_pools(&period.end).first() {
         bail(
             PgSqlErrorCode::ERRCODE_OBJECT_NOT_IN_PREREQUISITE_STATE,
@@ -549,16 +550,15 @@ fn feed_currency(gate_lsn: &str) -> Option<String> {
 }
 
 /// Count of physical (non-`cost_adjustment_line`) events inside the period on
-/// gate-scoped (fifo/lifo) pools. Compared across the fence to detect a
-/// mid-close arrival. Scoped to fifo/lifo deliberately: only those pools carry
-/// settlement state a straggler can wedge, so wac/std/specific activity must
-/// not abort an otherwise-good close.
+/// gate-scoped (recalculated) pools. Compared across the fence to detect a
+/// mid-close arrival. Only those pools carry settlement state a straggler can
+/// wedge, so std/specific activity must not abort an otherwise-good close.
 fn in_period_event_count(end_date: &str) -> i64 {
     Spi::connect_mut(|client| -> Result<i64, pgrx::spi::Error> {
         let mut t = client.update(
             "SELECT count(*)::bigint FROM trx_line t \
                JOIN pool p ON p.id = t.pool_id \
-              WHERE p.method IN ('fifo', 'lifo') \
+              WHERE recalc_owns(p.method) \
                 AND t.line_type <> 'cost_adjustment_line' \
                 AND t.posted_at < (($1::date + 1)::timestamp AT TIME ZONE 'UTC')",
             None,
@@ -688,7 +688,7 @@ fn reject_out_of_order(period_id: i64) {
     }
 }
 
-/// The gate scope: fifo/lifo pools with any physical activity at or before
+/// The gate scope: recalculated pools with any physical activity at or before
 /// end-of-period, with their unsettled-tail lag (G2a) and gross value (G2b)
 /// clipped to ≤ end-of-period, and whether a recost floor sits at/below the
 /// period end. Pre-period activity counts: the period's valuation folds over
@@ -712,7 +712,7 @@ fn gate_pools(end_date: &str) -> Vec<GatePool> {
                            OR (t.posted_at, t.id) \
                               > (ps.settled_through_posted_at, ps.settled_through_id)) \
                ) lag ON true \
-              WHERE p.method IN ('fifo', 'lifo') \
+              WHERE recalc_owns(p.method) \
                 AND EXISTS (SELECT 1 FROM trx_line t2 \
                              WHERE t2.pool_id = p.id \
                                AND t2.line_type <> 'cost_adjustment_line' \
@@ -796,10 +796,10 @@ fn sweep_pool(
     adjustment_trx: &mut Option<i64>,
 ) -> SweepResult {
     let claim = claim_pool(pool_id);
-    if claim.method != "fifo" && claim.method != "lifo" {
+    if !recalculated(&claim.method) {
         bail(
             PgSqlErrorCode::ERRCODE_INTERNAL_ERROR,
-            format!("ledger_close_period: sweep reached non-strict pool {pool_id}"),
+            format!("ledger_close_period: sweep reached pool {pool_id}, which the engine does not cost"),
         );
     }
     let has_aggregate = lock_aggregate(pool_id);
@@ -836,6 +836,10 @@ fn sweep_pool(
         // nothing to true up.
         return SweepResult { pool_id, residue: 0, posting_line_id: None, drain };
     }
+    if claim.method == "wac" {
+        require_exact_average(pool_id);
+        return SweepResult { pool_id, residue: 0, posting_line_id: None, drain };
+    }
     let residue = apply_residue(pool_id);
     let posting_line_id = (residue != 0)
         .then(|| post_residue_gl(pool_id, residue, period_end, adjustment_trx));
@@ -867,6 +871,40 @@ fn lock_aggregate(pool_id: i64) -> bool {
     .unwrap_or_else(|e| {
         bail(PgSqlErrorCode::ERRCODE_INTERNAL_ERROR, format!("ledger_close_period: aggregate lock failed: {e}"))
     })
+}
+
+/// An average cost pool has no residue: every posting changes `value_sum` by its
+/// exact amount, so at the head of the stream the aggregate equals the engine's
+/// own stock, less an open shortage. A difference is a defect, and a close must
+/// not freeze it.
+fn require_exact_average(pool_id: i64) {
+    let (qty, value) = Spi::connect_mut(|client| -> Result<(i64, i64), pgrx::spi::Error> {
+        let mut t = client.update(
+            "SELECT agg.qty - (ps.settled_qty - ps.short_qty), \
+                    agg.value_sum - (ps.settled_value - ps.short_value) \
+               FROM pool_state agg JOIN pool_settlement ps ON ps.pool_id = agg.pool_id \
+              WHERE agg.pool_id = $1 AND agg.layer_id = 0",
+            None,
+            &[pool_id.into()],
+        )?;
+        let row = t.next().expect("a drained pool has an aggregate and a settlement row");
+        Ok((row.get(1)?.expect("NOT NULL"), row.get(2)?.expect("NOT NULL")))
+    })
+    .unwrap_or_else(|e| {
+        bail(
+            PgSqlErrorCode::ERRCODE_INTERNAL_ERROR,
+            format!("ledger_close_period: average cost read failed: {e}"),
+        )
+    });
+    if (qty, value) != (0, 0) {
+        bail(
+            PgSqlErrorCode::ERRCODE_INTERNAL_ERROR,
+            format!(
+                "AverageMismatch: pool {pool_id} differs from its recalculated stock by \
+                 quantity {qty} and value {value}"
+            ),
+        );
+    }
 }
 
 /// True the aggregate to the authoritative value in one statement: Σ open-layer

@@ -340,12 +340,76 @@ async fn negative_inventory_of_a_strict_method_blocks_the_close() {
     assert_eq!(report["gate"]["negative"], json!([{"pool_id": f.pool_id, "qty": -4}]));
 
     receipt_at(&pool, f.pool_id, 3, T09, 4, 100).await;
-    let report = close_period(&pool, 1, "closer", false).await;
+    let report = close_period(&pool, 1, "closer", true).await;
     assert_eq!(report["closed"], json!(true), "{report}");
 }
 
-/// A WAC issue that commits while the close sweeps is caught under the fence:
-/// the gate saw no negative pool, and the event count covers fifo/lifo only.
+/// The close recalculates average cost: a late receipt with an earlier date
+/// changes the issue, the correction stays in the period, and no value goes to
+/// the variance account. A next-period receipt changes nothing.
+#[tokio::test]
+#[ignore = "needs running poc_v3_2 with ledger_direct installed"]
+async fn close_recalculates_average_cost() {
+    let pool = connect_pool().await;
+    reset_state(&pool).await;
+    set_feed_required(&pool, false).await;
+    let f = seed_fixture(&pool, "wac", "running_avg").await;
+    sqlx::query("UPDATE posting_account_map SET variance_acct = NULL").execute(&pool).await.unwrap();
+    create_period(&pool, 1, PERIOD_START, PERIOD_END).await;
+    receipt_at(&pool, f.pool_id, 1, T10, 10, 100).await;
+    let issue = deplete_at(&pool, f.pool_id, 2, T12, 5).await;
+    receipt_at(&pool, f.pool_id, 3, T09, 10, 200).await;
+    receipt_at(&pool, f.pool_id, 4, N09, 10, 900).await;
+
+    let report = close_period(&pool, 1, "closer", false).await;
+    assert_eq!(report["closed"], json!(false), "unsettled average cost blocks: {report}");
+    assert_eq!(report["gate"]["lagging"][0]["pool_id"], json!(f.pool_id));
+
+    let report = close_period(&pool, 1, "closer", true).await;
+    assert_eq!(report["closed"], json!(true), "{report}");
+    assert_eq!(report["sweep"]["residue_abs_total"], json!(0));
+    let corrections = sqlx::query_as::<_, (i64, i64, i64, i64, String)>(
+        "SELECT tl.source_trx_line_id, pl.amount, pl.debit_account, pl.credit_account, \
+                (pl.posted_at AT TIME ZONE 'UTC')::date::text \
+           FROM posting_line pl JOIN trx_line tl ON tl.id = pl.trx_line_id \
+          WHERE pl.event_type = 'cost_adjustment'",
+    )
+    .fetch_all(&pool)
+    .await
+    .unwrap();
+    assert_eq!(corrections, vec![(issue, 250, ADJ_ACCT, INV_ACCT, "2026-07-11".into())]);
+    assert_average_settled(&pool, f.pool_id, "closed").await;
+    assert_eq!(aggregate(&pool, f.pool_id).await, Some((25, 450, 11_250)));
+}
+
+/// A close never freezes an average cost pool whose book value differs from the
+/// recalculated stock.
+#[tokio::test]
+#[ignore = "needs running poc_v3_2 with ledger_direct installed"]
+async fn close_refuses_an_average_cost_mismatch() {
+    let pool = connect_pool().await;
+    reset_state(&pool).await;
+    set_feed_required(&pool, false).await;
+    let f = seed_fixture(&pool, "wac", "running_avg").await;
+    create_period(&pool, 1, PERIOD_START, PERIOD_END).await;
+    receipt_at(&pool, f.pool_id, 1, T10, 10, 100).await;
+    sqlx::query("UPDATE pool_state SET value_sum = value_sum + 1").execute(&pool).await.unwrap();
+
+    let err = sqlx::query("SELECT ledger_close_period(1, 'closer', true)")
+        .execute(&pool)
+        .await
+        .expect_err("the close must fail");
+    assert!(
+        err.to_string().contains("AverageMismatch: pool 1 differs from its recalculated stock by \
+                                  quantity 0 and value 1"),
+        "{err}"
+    );
+    assert_eq!(period_state(&pool, 1).await, ("open".to_string(), None));
+}
+
+/// A std issue that commits while the close sweeps is caught under the fence:
+/// the gate saw no negative pool, and the event count covers recalculated pools
+/// only.
 #[tokio::test]
 #[ignore = "needs running poc_v3_2 with ledger_direct installed"]
 async fn strict_method_issue_during_the_sweep_aborts_the_close() {
@@ -353,10 +417,11 @@ async fn strict_method_issue_during_the_sweep_aborts_the_close() {
     reset_state(&pool).await;
     set_feed_required(&pool, false).await;
     let fifo = seed_fixture(&pool, "fifo", "running_avg").await;
-    let wac = seed_pool(&pool, 2, 2, 2, "wac", "running_avg").await;
+    let std = seed_pool(&pool, 2, 2, 2, "std", "running_avg").await;
+    set_standard_cost(&pool, &std, 100).await;
     create_period(&pool, 1, PERIOD_START, PERIOD_END).await;
     receipt_at(&pool, fifo.pool_id, 1, T09, 10, 100).await;
-    receipt_at(&pool, wac.pool_id, 2, N09, 10, 100).await;
+    receipt_at(&pool, std.pool_id, 2, N09, 10, 100).await;
 
     // Park the sweep on the fifo aggregate row.
     let mut parked = pool.begin().await.unwrap();
@@ -385,7 +450,7 @@ async fn strict_method_issue_during_the_sweep_aborts_the_close() {
         assert!(!closer.is_finished(), "the close must wait on the parked row");
         tokio::time::sleep(std::time::Duration::from_millis(20)).await;
     }
-    deplete_at(&pool, wac.pool_id, 3, T10, 4).await;
+    deplete_at(&pool, std.pool_id, 3, T10, 4).await;
     parked.rollback().await.unwrap();
 
     let err = closer.await.unwrap().expect_err("the close must abort");
@@ -489,8 +554,8 @@ async fn immutability_rejects_backdate_and_new_generation() {
     let new_generation = sqlx::query(
         "INSERT INTO cost_settlement \
                 (depletion_trx_line_id, recalc_generation, authoritative_unit_cost, \
-                 prior_unit_cost, adjustment_posting_line_id) \
-         VALUES ($1, 99, 1, 1, NULL)",
+                 prior_unit_cost, adjustment_posting_line_id, authoritative_value, prior_value) \
+         VALUES ($1, 99, 1, 1, NULL, 1, 1)",
     )
     .bind(d)
     .execute(&pool)
@@ -545,12 +610,13 @@ async fn settle_pool_drains_on_demand() {
     // close gate's feed-currency leg explicitly (0020).
     set_feed_required(&pool, false).await;
     let fifo = seed_pool(&pool, 1, 1, 1, "fifo", "running_avg").await;
-    let wac = seed_pool(&pool, 2, 2, 2, "wac", "running_avg").await;
+    let std = seed_pool(&pool, 2, 2, 2, "std", "running_avg").await;
+    set_standard_cost(&pool, &std, 100).await;
 
     receipt_at(&pool, fifo.pool_id, 1, T09, 10, 100).await;
     receipt_at(&pool, fifo.pool_id, 2, T10, 10, 300).await;
     let d = deplete_at(&pool, fifo.pool_id, 3, T11, 15).await;
-    receipt_at(&pool, wac.pool_id, 4, T09, 5, 100).await;
+    receipt_at(&pool, std.pool_id, 4, T09, 5, 100).await;
 
     let report = settle_pool(&pool, fifo.pool_id).await;
     assert_eq!(report["settled"], json!(true));
@@ -559,7 +625,7 @@ async fn settle_pool_drains_on_demand() {
     assert_eq!(authoritative_of(&pool, d).await, Some(167));
     assert_eq!(count(&pool, "SELECT count(*) FROM recalc_queue").await, 0);
 
-    let skipped = settle_pool(&pool, wac.pool_id).await;
+    let skipped = settle_pool(&pool, std.pool_id).await;
     assert_eq!(skipped["skipped"], json!("non_strict_method"));
 
     let unknown = sqlx::query_scalar::<_, Value>("SELECT ledger_settle_pool(999)")

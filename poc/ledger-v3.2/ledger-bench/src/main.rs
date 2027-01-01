@@ -172,7 +172,7 @@ enum Cmd {
     },
     /// Standalone conservation sweep against current DB state.
     Verify {
-        /// Also require every FL depletion settled + oracle equivalence
+        /// Also require every FL and WAC depletion settled + oracle equivalence
         /// (only meaningful on a quiesced database).
         #[arg(long, default_value_t = false)]
         settled: bool,

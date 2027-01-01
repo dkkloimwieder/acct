@@ -152,7 +152,7 @@ isolation, R8 generation monotonicity sampled after every op; bounded quiesce = 
 actor, force)` is the orchestrated close — one transaction: closer mutex (advisory `(32021, period)`;
 concurrent closers serialize, re-close = `already_closed` no-op; periods close in `start_date` order — an
 earlier open period fails loud, since a backdate into it could re-cost this period's depletions and wedge
-the engine against the settlement guard), the **recalc-drain gate** (period-scoped G2a over fifo/lifo pools
+the engine against the settlement guard), the **recalc-drain gate** (period-scoped G2a over fifo/lifo/wac pools
 with activity ≤ end-of-period: no unsettled physical event and no recost floor at/below the period end;
 gate-fail without force persists `state = 'closing'` — draining, not frozen — and returns per-pool lag +
 the G2b gross value so no forced close is silent), **drain + sweep** (force = drain synchronously, NEVER
@@ -213,9 +213,9 @@ them pre-close as `v2_skipped_flush_wiped`).
 
 **Backpressure (acct-qm7o.7) SHIPPED**: the recalc-c §5 lever — the deliberate, lazily-engaged
 re-coupling that stops the physical (qty) plane running arbitrarily far ahead of authoritative cost on
-fifo/lifo pools. Bound metric: per-pool **unsettled-event count**, kept as a cheap counter
+fifo/lifo/wac pools. Bound metric: per-pool **unsettled-event count**, kept as a cheap counter
 (`recalc_backlog.pending_events`, migration 0018) — the FEED increments it at mark time for delivered
-physical fifo/lifo events (the engine's `cost_adjustment_line` loopback never counts) and **engages**
+physical events of those pools (the engine's `cost_adjustment_line` loopback never counts) and **engages**
 (`recalc_backpressure` row) when the post-bump counter reaches the bound; the ENGINE resets the counter
 to the exact committed tail above the new frontier at every settle — wiping feed-lag skew, so the
 counter never drifts — applies the same bound to its own reset, and **releases** at the low-water mark.
@@ -227,7 +227,7 @@ per-pool consult — one empty-index lookup in the common case, alt-C's read-fre
 and a BEFORE INSERT trigger gates raw `ledger_inbox` enqueues (fail-open on malformed payloads — the
 gate is admission control, not validation); `ledger_staging_drain` applies already-admitted envelopes
 unchecked (admitted work is never retroactively failed). Zero-qty lines don't count as appends;
-wac/std/specific pools never enter the lever (guarded locally at both the feed counter and the engine
+std/specific pools never enter the lever (guarded locally at both the feed counter and the engine
 engage); a close or `settle_pool` on a throttled pool auto-releases via its settles. The feed's apply
 order is load-bearing — floors → counter bumps → marks — because the mark is what guarantees a future
 engine pass: a pass can settle events whose delivery is still in flight, and the late bump then lands
@@ -245,7 +245,7 @@ an errored tick instead of dying (deadlock-victim resilience). Gauges: the soak 
 bound + both-path rejects with atomic multi-line rejection, gate-before-write precedence on duplicate
 sources, and per-pool granularity; pre-admitted envelopes apply during throttle; settle releases at
 low-water; a two-legged parked-pass interleaving pinning the hysteresis band AND the ≤-boundary
-release with the exact-tail reset; fifo/lifo scoping + adjustment-loopback exclusion; the engine
+release with the exact-tail reset; recalculated-pool scoping + adjustment-loopback exclusion; the engine
 engaging on its own at-bound reset in the feed-lag window; and the late-delivery healing interleaving,
 red-green validated against the marks-first order) + `property_backpressure` (100 random workloads
 over random hysteresis bands checking exact feed accounting, engage completeness, engine-side
@@ -254,6 +254,14 @@ at rest) + R9 in `property_recalc_engine` (backpressure stays off under workload
 sampled after every op). Scope: the bound is the un-costed tail; backdated floods re-cost settled
 history instead of accumulating in it — that axis (soak-results §4's write amplification) stays with
 cadence + the close gate.
+
+**Average cost recalculation (acct-1vur.16) SHIPPED**: an average cost issue posts an estimate, and the
+engine makes it final. `ledger_core::average_fold` replays the pool in `(posted_at, id)` order, and the pass
+posts the difference in value. Migration `0034` adds the values to `cost_settlement`, the average cost
+checkpoint to `pool_settlement`, and `recalc_owns(pool_method)`, which defines the pools that the engine
+costs. See design-v3.2 §5.1b. Tests: R11 and R12 in `property_recalc_engine`, C10 in
+`property_close_period`, B1 to B6 with a wac pool in `property_backpressure`, and new cases in
+`acceptance_recalc_engine` and `acceptance_close_period`.
 
 ## Stack
 

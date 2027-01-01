@@ -3,7 +3,7 @@
 //!
 //! Each case drives the REAL loop — `ledger_submit_trx` → logical slot →
 //! dirty-set → `ledger_recalc_step` — over a random pool population (fifo /
-//! lifo / wac) and a TWO-day business grid whose first day is covered by the
+//! lifo / wac / std) and a TWO-day business grid whose first day is covered by the
 //! accounting period and whose second day is not, so every case randomizes
 //! which events are in-period, which form an unsettled next-period tail at
 //! close time, and how much drain the close itself must pay. Ingests, steps,
@@ -29,13 +29,15 @@
 //!       demand via ledger_settle_pool, and its authoritative costs still
 //!       match the reference walk over the full stream (prefix stability
 //!       across the closed boundary, also when a receipt fills a shortage)
-//!   C7  method isolation — wac pools gain no settlement state and are never
+//!   C7  method isolation — std pools gain no settlement state and are never
 //!       swept
 //!   C8  no negative close — while any pool of any method is below zero at
 //!       the period end, even a forced close refuses and names exactly those
 //!       pools. In-period receipts for the missing quantity let it close.
 //!   C9  journal dates — every correction has the date of its issue, and every
 //!       swept residue has the last day of the closed period
+//!   C10 average cost — every wac pool in scope closes at the cost of an
+//!       independent moving average in date order, with no residue
 
 mod common;
 
@@ -48,7 +50,7 @@ use sqlx::PgPool;
 
 /// Day one (in-period) + day two (next period, past PERIOD_END).
 const TS_GRID: [&str; 8] = [T09, T10, T11, T12, T13, T14, N09, N10];
-const METHODS: [&str; 3] = ["fifo", "lifo", "wac"];
+const METHODS: [&str; 4] = ["fifo", "lifo", "wac", "std"];
 
 #[derive(Clone, Debug)]
 enum Op {
@@ -73,7 +75,7 @@ fn op_strategy(n_pools: usize) -> impl Strategy<Value = Op> {
 
 /// (pools, ops, backdate probes (pool_idx, ts_idx ≤ day one), post-close pool)
 fn case_strategy() -> impl Strategy<Value = (usize, Vec<Op>, Vec<(usize, usize)>, usize)> {
-    (1usize..=3).prop_flat_map(|n_pools| {
+    (1usize..=METHODS.len()).prop_flat_map(|n_pools| {
         (
             Just(n_pools),
             proptest::collection::vec(op_strategy(n_pools), 4..=14),
@@ -154,10 +156,7 @@ async fn run_case(
     reset_state(pool).await;
     let consumer = reset_feed(pool).await;
 
-    for p in 0..n_pools {
-        let pid = (p + 1) as i64;
-        seed_pool(pool, pid, pid, pid, METHODS[p % METHODS.len()], "running_avg").await;
-    }
+    seed_method_pools(pool, &METHODS[..n_pools]).await;
     create_period(pool, 1, PERIOD_START, PERIOD_END).await;
 
     // ── drive the random interleaving ────────────────────────────────────
@@ -265,15 +264,15 @@ async fn run_case(
         let pid = (p + 1) as i64;
         let method = METHODS[p % METHODS.len()];
 
-        if method == "wac" {
+        if method == "std" {
             // C7 — never settled, never swept.
             assert_eq!(
                 count(pool, &format!("SELECT count(*) FROM pool_settlement WHERE pool_id = {pid}"))
                     .await,
                 0,
-                "C7 wac pool {pid} has no settlement row"
+                "C7 std pool {pid} has no settlement row"
             );
-            assert_eq!(swept_residue(pool, pid).await, 0, "C7 wac pool {pid} never swept");
+            assert_eq!(swept_residue(pool, pid).await, 0, "C7 std pool {pid} never swept");
             continue;
         }
 
@@ -290,6 +289,12 @@ async fn run_case(
         .unwrap();
         if !in_scope {
             continue; // only next-day activity: not gated, not swept
+        }
+        if method == "wac" {
+            // C10 — exact cost, and nothing left to sweep.
+            assert_average_settled(pool, pid, "C10").await;
+            assert_eq!(swept_residue(pool, pid).await, 0, "C10 no residue: pool {pid}");
+            continue;
         }
 
         // C1 — swept pools are drained to head: every depletion settled.
@@ -390,7 +395,7 @@ async fn run_case(
     // stream (prefix stability across the close).
     let pid = (post_close_pool + 1) as i64;
     let method = METHODS[post_close_pool % METHODS.len()];
-    if method != "wac" {
+    if method != "std" {
         submit_at(
             pool,
             "po_receipt",
@@ -414,7 +419,11 @@ async fn run_case(
         ingest_all(&consumer).await;
         let settled = settle_pool(pool, pid).await;
         assert_eq!(settled["settled"], json!(true), "C6 settle_pool settles: {settled}");
-        assert_oracle_equivalence(pool, pid, method, "C6").await;
+        if method == "wac" {
+            assert_average_settled(pool, pid, "C6").await;
+        } else {
+            assert_oracle_equivalence(pool, pid, method, "C6").await;
+        }
     }
 }
 

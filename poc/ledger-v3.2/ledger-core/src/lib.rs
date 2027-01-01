@@ -52,4 +52,7 @@ pub use plan::{
     TrxLineRequest,
 };
 pub use snapshot::{PoolStateRow, PostingAccounts, Snapshot};
-pub use strict::{DepletionCosting, LayerDraw, StrictEvent, StrictFoldOutput, StrictLayer};
+pub use strict::{
+    open_shortage, DepletionCosting, LayerDraw, StrictEvent, StrictFoldOutput, StrictLayer,
+};
+pub use wac::{average_fold, AverageStock};

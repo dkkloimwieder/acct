@@ -14,7 +14,8 @@
 //! Four statements:
 //! - WAC receipt / depletion — strict: the qty gate rides in the depletion's
 //!   WHERE (`qty - Δ >= 0`), and the cost leg posts. A depletion posts its
-//!   share of the book value (design-v3.2 §3.3); its line records the
+//!   share of the book value (design-v3.2 §3.3) as an estimate, which the
+//!   recalc engine replaces (§5.1b); its line records the
 //!   pre-update running average for display. Formula-equal to
 //!   `ledger_core::wac`.
 //! - FIFO/LIFO receipt / depletion — alt-C appends (design-v3.1 §16): no gate
@@ -78,19 +79,21 @@ SELECT id FROM ins_tl";
 ///
 /// The amount is value_sum * $2 / qty, rounded once, and is exactly what leaves
 /// value_sum. The gate gives $2 <= qty, so the issue that empties the pool
-/// takes all the value and value_sum never goes negative.
+/// takes all the value. value_sum is negative only while the engine has
+/// corrected an issue and not yet a later one. No issue can cost less than
+/// zero, so the estimate stops at zero (trx_line also CHECKs unit_cost >= 0).
 const WAC_DEPLETE: &str = "\
 WITH mv AS ( \
   UPDATE pool_state ps \
      SET qty       = ps.qty - $2, \
-         value_sum = ps.value_sum - banker_div(ps.value_sum::numeric * $2::numeric, ps.qty), \
+         value_sum = ps.value_sum - GREATEST(banker_div(ps.value_sum::numeric * $2::numeric, ps.qty), 0), \
          unit_cost = CASE WHEN ps.qty - $2 > 0 \
                           THEN banker_div(ps.value_sum::numeric \
-                                          - banker_div(ps.value_sum::numeric * $2::numeric, ps.qty)::numeric, \
+                                          - GREATEST(banker_div(ps.value_sum::numeric * $2::numeric, ps.qty), 0)::numeric, \
                                           ps.qty - $2) \
                           ELSE ps.unit_cost END \
    WHERE ps.pool_id = $1 AND ps.layer_id = 0 AND ps.qty - $2 >= 0 \
-  RETURNING old.unit_cost AS average, old.value_sum - new.value_sum AS amount \
+  RETURNING GREATEST(old.unit_cost, 0) AS average, old.value_sum - new.value_sum AS amount \
 ), \
 ins_tl AS ( \
   INSERT INTO trx_line (trx_id, pool_id, line_type, source_id, qty, unit_cost, source_trx_line_id, posted_at) \

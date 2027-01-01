@@ -1,6 +1,8 @@
 # Two average cost methods: approved design
 
-Status: approved by the owner on 2027-01-01. Rules 3, 9 and 10 are built. The other rules are not built yet.
+Status: approved by the owner on 2027-01-01. The moving weighted average is built: rules 2, 3, 4, 7, 8, 9
+and 10. The period weighted average (rules 5, 6, 11 and 12) and the correction of transfers (rule 13) are not built
+yet.
 Background: `average-cost-types-and-rounding-2027-01-01.md`.
 
 ## The approved rules
@@ -58,7 +60,7 @@ Sources: [process manufacturing setup](https://docs.oracle.com/cd/E26401_01/doc.
 
 1. Date of a correction (`acct-1vur.17`). The engine dated each correction on the day that it ran. In a live test, a
    correction to an issue of 20 November had the journal date 1 January. A close of December that runs in
-   January then puts December cost into January. Solved for FIFO and LIFO. Average cost uses the same code later.
+   January then puts December cost into January. Solved for FIFO, LIFO and average cost.
 2. Transfers (`acct-zrju.15`). If the engine corrects a transfer issue, the receiving pool keeps the old cost. Two
    pools that transfer to each other in one range form a circle. In a test with two pools, repeated
    calculation reached the exact result to six decimals in 21 passes.
@@ -83,7 +85,9 @@ Sources: [process manufacturing setup](https://docs.oracle.com/cd/E26401_01/doc.
 
 1. `acct-zrju.10`: the share-of-value rule. Built.
 2. `acct-1vur.17`: the date of corrections. Built.
-3. `acct-1vur.16`: recalculation of the moving average.
+3. `acct-1vur.16`: recalculation of the moving average. Built. The 13 rules do not say what happens if an issue has
+   an earlier date than its receipt. The engine uses the shortage rule of FIFO and LIFO (`acct-1vur.14`): the next
+   receipt fills the oldest short issue first, at the receipt cost.
 4. `acct-zrju.16`: the average by period.
 5. `acct-zrju.15`: transfers, before the document layer uses them.
 

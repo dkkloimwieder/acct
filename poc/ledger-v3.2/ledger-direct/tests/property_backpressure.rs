@@ -1,15 +1,15 @@
 //! Property test for lazy per-pool backpressure (recalc-c §5, acct-qm7o.7;
 //! acct-1cer convention) — random workloads against the transition rules.
 //!
-//! Each case seeds one fifo, one lifo, and one wac pool, draws a random
+//! Each case seeds one fifo, lifo, wac and std pool, draws a random
 //! (bound, low_water) hysteresis band, and drives random receipts/depletions
 //! (direct + staging), feed ingests, engine steps, and targeted settles
 //! through the REAL loop. After every op it checks the lever's invariants
 //! against a model that mirrors only what the test itself submitted:
 //!
-//!   B1  exact feed accounting — an ingest raises each fifo/lifo pool's
+//!   B1  exact feed accounting — an ingest raises each fifo/lifo/wac pool's
 //!       counter by exactly the physical events committed to it since the
-//!       last ingest (wac and the engine's own cost_adjustment_line loopback
+//!       last ingest (std and the engine's own cost_adjustment_line loopback
 //!       never count), and engages exactly the pools whose post-bump counter
 //!       reached the bound
 //!   B2  engage completeness — at any quiescent point, counter ≥ bound ⇒
@@ -20,7 +20,7 @@
 //!   B4  admission exactness — a direct submit or staging enqueue touching a
 //!       throttled pool rejects with SQLSTATE 53400 and leaves zero residue
 //!       (trx / inbox counts unchanged); untouched-pool traffic flows
-//!   B5  scope — wac pools never appear in the counter or the throttled set
+//!   B5  scope — std pools never appear in the counter or the throttled set
 //!   B6  convergence — after quiescing (drain staged work, ingest, drain the
 //!       engine to empty, to a fixpoint), every counter is 0, the throttled
 //!       set is empty, no recost floor survives, and the queue is empty —
@@ -40,8 +40,8 @@ use sqlx::PgPool;
 use std::collections::HashMap;
 
 const TS_GRID: [&str; 5] = [T09, T10, T11, T12, T13];
-/// pool_id 1 = fifo, 2 = lifo, 3 = wac.
-const POOLS: [(i64, &str); 3] = [(1, "fifo"), (2, "lifo"), (3, "wac")];
+/// The pool ids follow the order.
+const POOLS: [(i64, &str); 4] = [(1, "fifo"), (2, "lifo"), (3, "wac"), (4, "std")];
 
 #[derive(Clone, Debug)]
 enum Op {
@@ -49,28 +49,28 @@ enum Op {
     Receipt { pool_idx: usize, ts_idx: usize, qty: i64, unit_cost: i64 },
     /// Direct single-line depletion (fifo/lifo only — unconditional appends).
     Deplete { fl_idx: usize, ts_idx: usize, qty: i64 },
-    /// Staging enqueue of a receipt (fifo/lifo only).
-    Enqueue { fl_idx: usize, qty: i64, unit_cost: i64 },
+    /// Staging enqueue of a receipt (recalculated pools only).
+    Enqueue { pool_idx: usize, qty: i64, unit_cost: i64 },
     /// One ledger_staging_drain sweep.
     Drain,
     Ingest,
     Step,
-    /// ledger_settle_pool on a fifo/lifo pool.
-    Settle { fl_idx: usize },
+    /// ledger_settle_pool on a recalculated pool.
+    Settle { pool_idx: usize },
 }
 
 fn op_strategy() -> impl Strategy<Value = Op> {
     prop_oneof![
-        5 => (0..3usize, 0..TS_GRID.len(), 1i64..=20, 1i64..=300)
+        5 => (0..4usize, 0..TS_GRID.len(), 1i64..=20, 1i64..=300)
             .prop_map(|(p, t, qty, unit_cost)| Op::Receipt { pool_idx: p, ts_idx: t, qty, unit_cost }),
         3 => (0..2usize, 0..TS_GRID.len(), 1i64..=15)
             .prop_map(|(p, t, qty)| Op::Deplete { fl_idx: p, ts_idx: t, qty }),
-        2 => (0..2usize, 1i64..=20, 1i64..=300)
-            .prop_map(|(p, qty, unit_cost)| Op::Enqueue { fl_idx: p, qty, unit_cost }),
+        2 => (0..3usize, 1i64..=20, 1i64..=300)
+            .prop_map(|(p, qty, unit_cost)| Op::Enqueue { pool_idx: p, qty, unit_cost }),
         2 => Just(Op::Drain),
         3 => Just(Op::Ingest),
         3 => Just(Op::Step),
-        1 => (0..2usize).prop_map(|p| Op::Settle { fl_idx: p }),
+        1 => (0..3usize).prop_map(|p| Op::Settle { pool_idx: p }),
     ]
 }
 
@@ -108,9 +108,9 @@ fn assert_global(state: &BpState, bound: i64, ctx: &str) {
     for (pid, method) in POOLS {
         let c = state.counter.get(&pid).copied();
         let t = state.throttled.contains_key(&pid);
-        if method == "wac" {
-            assert_eq!(c, None, "B5 wac pool {pid} gained a counter ({ctx})");
-            assert!(!t, "B5 wac pool {pid} throttled ({ctx})");
+        if method == "std" {
+            assert_eq!(c, None, "B5 std pool {pid} gained a counter ({ctx})");
+            assert!(!t, "B5 std pool {pid} throttled ({ctx})");
         } else if c.unwrap_or(0) >= bound {
             assert!(t, "B2 pool {pid} counter {c:?} ≥ bound {bound} but not throttled ({ctx})");
         }
@@ -120,13 +120,11 @@ fn assert_global(state: &BpState, bound: i64, ctx: &str) {
 async fn run_case(pool: &PgPool, bound: i64, low: i64, ops: &[Op]) {
     reset_state(pool).await;
     let consumer = reset_feed(pool).await;
-    for (pid, method) in POOLS {
-        seed_pool(pool, pid, pid, 1, method, "running_avg").await;
-    }
+    seed_method_pools(pool, &POOLS.map(|(_, method)| method)).await;
     set_backpressure_bounds(pool, bound, low).await;
 
     let mut source_id = 1_000i64;
-    // Physical fifo/lifo events committed but not yet ingested, per pool.
+    // Physical fifo/lifo/wac events committed but not yet ingested, per pool.
     let mut pending_feed: HashMap<i64, i64> = HashMap::new();
     // Enqueued-but-undrained staging envelopes: (pool_id, qty, unit_cost).
     let mut inbox: Vec<(i64, i64, i64)> = Vec::new();
@@ -146,7 +144,7 @@ async fn run_case(pool: &PgPool, bound: i64, low: i64, ops: &[Op]) {
                 )
                 .await;
                 assert_admission(pool, &prev, pid, res, "Receipt").await;
-                if method != "wac" && !prev.throttled.contains_key(&pid) {
+                if method != "std" && !prev.throttled.contains_key(&pid) {
                     *pending_feed.entry(pid).or_insert(0) += 1;
                 }
             }
@@ -166,8 +164,8 @@ async fn run_case(pool: &PgPool, bound: i64, low: i64, ops: &[Op]) {
                     *pending_feed.entry(pid).or_insert(0) += 1;
                 }
             }
-            Op::Enqueue { fl_idx, qty, unit_cost } => {
-                let (pid, _) = POOLS[*fl_idx];
+            Op::Enqueue { pool_idx, qty, unit_cost } => {
+                let (pid, _) = POOLS[*pool_idx];
                 source_id += 1;
                 let inbox_before = count(pool, "SELECT count(*) FROM ledger_inbox").await;
                 let res = sqlx::query(
@@ -208,7 +206,7 @@ async fn run_case(pool: &PgPool, bound: i64, low: i64, ops: &[Op]) {
                 ingest_all(&consumer).await;
                 let now = bp_state(pool).await;
                 for (pid, method) in POOLS {
-                    if method == "wac" {
+                    if method == "std" {
                         continue;
                     }
                     let expect =
@@ -236,8 +234,8 @@ async fn run_case(pool: &PgPool, bound: i64, low: i64, ops: &[Op]) {
                     assert_settle_transition(pool, &prev, pid, bound, low, "Step").await;
                 }
             }
-            Op::Settle { fl_idx } => {
-                let (pid, _) = POOLS[*fl_idx];
+            Op::Settle { pool_idx } => {
+                let (pid, _) = POOLS[*pool_idx];
                 let report = settle_pool(pool, pid).await;
                 assert_eq!(report["settled"], json!(true));
                 let now = bp_state(pool).await;

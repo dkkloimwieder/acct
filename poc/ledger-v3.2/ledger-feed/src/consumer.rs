@@ -22,7 +22,7 @@
 //!
 //! Backpressure accounting (recalc-c §5): the same apply transaction
 //! accumulates the per-pool unsettled-event counter (`recalc_backlog`) for
-//! delivered PHYSICAL events on fifo/lifo pools — `cost_adjustment_line` rows
+//! delivered PHYSICAL events on recalculated pools — `cost_adjustment_line` rows
 //! are the recalc engine's own output and are never counted — and engages the
 //! throttle (`recalc_backpressure`) for any pool whose counter reaches the
 //! configured bound. The engine resets the counter to the exact committed
@@ -348,7 +348,7 @@ impl FeedConsumer {
         sqlx::query(
             "INSERT INTO pool_settlement (pool_id) \
              SELECT p.id FROM pool p \
-              WHERE p.id = ANY($1::bigint[]) AND p.method IN ('fifo', 'lifo') \
+              WHERE p.id = ANY($1::bigint[]) AND recalc_owns(p.method) \
               ORDER BY p.id \
              ON CONFLICT (pool_id) DO UPDATE SET pool_id = EXCLUDED.pool_id WHERE false",
         )
@@ -404,7 +404,7 @@ impl FeedConsumer {
         .await?
         .rows_affected();
 
-        // Backpressure accounting: bump each fifo/lifo pool's unsettled-event
+        // Backpressure accounting: bump each recalculated pool's unsettled-event
         // counter by this batch's physical events, then engage any pool whose
         // counter reached the bound. One statement — the engage reads the
         // post-bump counters through the `bumped` CTE, so a bound crossing
@@ -415,7 +415,7 @@ impl FeedConsumer {
             "WITH counted AS ( \
                  SELECT e.pool_id, count(*) AS n \
                    FROM UNNEST($1::bigint[], $2::text[]) AS e(pool_id, line_type) \
-                   JOIN pool p ON p.id = e.pool_id AND p.method IN ('fifo', 'lifo') \
+                   JOIN pool p ON p.id = e.pool_id AND recalc_owns(p.method) \
                   WHERE e.line_type <> 'cost_adjustment_line' \
                   GROUP BY e.pool_id \
                   ORDER BY e.pool_id \

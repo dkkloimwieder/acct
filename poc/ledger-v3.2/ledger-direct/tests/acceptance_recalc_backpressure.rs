@@ -24,7 +24,7 @@
 //!    pins the release boundary: a reset landing EXACTLY at the low-water
 //!    mark releases (≤, not <), and the reset is the exact committed tail,
 //!    not a decrement by the scanned count.
-//! 5. `scope_and_stays_off` — wac pools never enter the counter or the
+//! 5. `scope_and_stays_off` — std pools never enter the counter or the
 //!    throttled set (fifo/lifo scoping); a fifo pool below the bound never
 //!    engages; and the engine's own `cost_adjustment_line` output is not
 //!    counted when its feed delivery loops back (a counter-residue bug would
@@ -381,17 +381,18 @@ async fn scope_and_stays_off() {
     reset_state(&pool).await;
     let consumer = reset_feed(&pool).await;
     let ff = seed_pool(&pool, 1, 1, 1, "fifo", "running_avg").await;
-    let fw = seed_pool(&pool, 2, 2, 1, "wac", "running_avg").await;
+    let fs = seed_pool(&pool, 2, 2, 1, "std", "running_avg").await;
+    set_standard_cost(&pool, &fs, 100).await;
     set_backpressure_bounds(&pool, 5, 1).await;
 
-    // wac pools are outside the lever entirely: no counter, no throttle, even
+    // std pools are outside the lever entirely: no counter, no throttle, even
     // past the bound (their hot path is the authoritative costing plane).
     for i in 0..6 {
-        receipt_at(&pool, fw.pool_id, 501 + i, T10, 10, 100).await;
+        receipt_at(&pool, fs.pool_id, 501 + i, T10, 10, 100).await;
     }
     ingest_all(&consumer).await;
-    assert_eq!(backlog_of(&pool, fw.pool_id).await, None, "wac pools have no counter");
-    assert_eq!(throttled(&pool, fw.pool_id).await, None);
+    assert_eq!(backlog_of(&pool, fs.pool_id).await, None, "std pools have no counter");
+    assert_eq!(throttled(&pool, fs.pool_id).await, None);
 
     // A fifo pool below the bound never engages; its settle produces a GL
     // adjustment (authoritative 133 vs provisional 150) whose feed loopback

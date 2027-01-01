@@ -336,23 +336,134 @@ async fn uncovered_depletion_costs_at_observed() {
     assert_eq!(settlement_of(&pool, f.pool_id).await, Some((1, Some(d), false)));
 }
 
-/// The feed is method-agnostic, so non-FIFO/LIFO pools land in the queue; the
-/// engine drains them as free no-ops — no settlement row, no generation.
+/// The feed is method-agnostic, so std and specific pools land in the queue;
+/// the engine drains them as free no-ops — no settlement row, no generation.
 #[tokio::test]
 #[ignore = "needs running poc_v3_2 with ledger_direct installed"]
-async fn non_strict_pool_drains_as_noop() {
+async fn std_pool_drains_as_noop() {
     let pool = connect_pool().await;
     reset_state(&pool).await;
-    let f = seed_fixture(&pool, "wac", "running_avg").await;
+    let f = seed_fixture(&pool, "std", "running_avg").await;
+    set_standard_cost(&pool, &f, 100).await;
 
-    submit(&pool, "po_receipt", 1, json!([line(f.pool_id, "po_receipt_line", 10, 100)]))
-        .await
-        .unwrap();
+    receipt_at(&pool, f.pool_id, 1, T09, 10, 100).await;
     mark_dirty(&pool, f.pool_id).await;
     let report = recalc_step(&pool).await;
     assert_eq!(report["skipped"], json!("non_strict_method"));
     assert_eq!(count(&pool, "SELECT count(*) FROM recalc_queue").await, 0);
     assert_eq!(count(&pool, "SELECT count(*) FROM pool_settlement").await, 0);
+}
+
+/// Average cost: receive 10@100, issue 5, then enter 10@200 with an earlier
+/// date. The issue moves from 500 to 750. A second run changes nothing, and the
+/// next issue is costed from the checkpoint.
+#[tokio::test]
+#[ignore = "needs running poc_v3_2 with ledger_direct installed"]
+async fn backdated_receipt_recosts_an_average_cost_issue() {
+    let pool = connect_pool().await;
+    reset_state(&pool).await;
+    let consumer = reset_feed(&pool).await;
+    let f = seed_fixture(&pool, "wac", "running_avg").await;
+    receipt_at(&pool, f.pool_id, 1, T10, 10, 100).await;
+    let issue = deplete_at(&pool, f.pool_id, 2, T12, 5).await;
+    ingest_all(&consumer).await;
+    let first = drain_recalc(&pool).await;
+    assert_eq!(first[0]["settlements_written"], json!(1));
+    assert_eq!(first[0]["adjustments_posted"], json!(0), "the estimate was exact");
+
+    receipt_at(&pool, f.pool_id, 3, T09, 10, 200).await;
+    assert_eq!(aggregate(&pool, f.pool_id).await, Some((15, 167, 2500)), "before the run");
+    ingest_all(&consumer).await;
+    let recost = drain_recalc(&pool).await;
+    assert_eq!(recost[0]["full_replay"], json!(true));
+    assert_eq!(recost[0]["adjustments_posted"], json!(1));
+    assert_eq!(aggregate(&pool, f.pool_id).await, Some((15, 150, 2250)));
+    assert_average_settled(&pool, f.pool_id, "after the run").await;
+    assert_eq!(misdated_corrections(&pool).await, 0);
+    let (value, prior): (i64, i64) = sqlx::query_as(
+        "SELECT authoritative_value, prior_value FROM cost_settlement \
+          WHERE depletion_trx_line_id = $1 ORDER BY recalc_generation DESC LIMIT 1",
+    )
+    .bind(issue)
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!((value, prior), (750, 500));
+
+    ingest_all(&consumer).await;
+    for pass in drain_recalc(&pool).await {
+        assert_eq!(pass["settlements_written"], json!(0), "a second run writes nothing");
+    }
+
+    deplete_at(&pool, f.pool_id, 4, T13, 15).await;
+    ingest_all(&consumer).await;
+    let tail = drain_recalc(&pool).await;
+    assert_eq!(tail[0]["full_replay"], json!(false));
+    assert_eq!(tail[0]["events"], json!(1));
+    assert_average_settled(&pool, f.pool_id, "empty").await;
+    assert_eq!(aggregate(&pool, f.pool_id).await, Some((0, 150, 0)));
+    drop_feed_slot(&pool).await;
+}
+
+/// An issue that commits while a pass runs can leave a negative value until the
+/// next pass. The hot path stays open: an estimate stops at zero, and the next
+/// pass makes every cost exact.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "needs running poc_v3_2 with ledger_direct installed"]
+async fn an_issue_during_a_pass_leaves_the_average_cost_hot_path_open() {
+    let pool = connect_pool().await;
+    reset_state(&pool).await;
+    let f = seed_fixture(&pool, "wac", "running_avg").await;
+    receipt_at(&pool, f.pool_id, 1, T10, 10, 100).await;
+    deplete_at(&pool, f.pool_id, 2, T11, 10).await;
+    receipt_at(&pool, f.pool_id, 3, T09, 10, 900).await;
+
+    // The second issue holds the aggregate row, uncommitted, while a pass that
+    // cannot see it corrects the first issue from 1,000 to 5,000.
+    let mut open = pool.begin().await.unwrap();
+    sqlx::query("SELECT ledger_submit_trx('inv_adjustment', 4, $1, $2::jsonb)")
+        .bind(T12)
+        .bind(json!([line(f.pool_id, "inv_adjustment_line", -10, 0)]))
+        .execute(&mut *open)
+        .await
+        .unwrap();
+    mark_dirty(&pool, f.pool_id).await;
+    let worker_pool = connect_pool().await;
+    let worker = tokio::spawn(async move { recalc_step(&worker_pool).await });
+    loop {
+        let waiting = count(
+            &pool,
+            "SELECT count(*) FROM pg_stat_activity \
+              WHERE datname = current_database() AND wait_event_type = 'Lock' \
+                AND query LIKE '%ledger_recalc_step%' AND pid <> pg_backend_pid()",
+        )
+        .await;
+        if waiting > 0 {
+            break;
+        }
+        assert!(!worker.is_finished(), "the pass must wait for the open issue");
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+    open.commit().await.unwrap();
+    let pass = worker.await.unwrap();
+    assert_eq!(pass["requeued"], json!(true), "the unseen issue keeps the pool queued");
+    assert_eq!(aggregate(&pool, f.pool_id).await.unwrap().2, -4000, "negative until the next pass");
+
+    receipt_at(&pool, f.pool_id, 5, T13, 2, 60).await;
+    let early = deplete_at(&pool, f.pool_id, 6, T14, 1).await;
+    let estimate: (i64, i64) = sqlx::query_as(
+        "SELECT t.unit_cost, p.amount FROM trx_line t JOIN posting_line p ON p.trx_line_id = t.id \
+          WHERE t.id = $1",
+    )
+    .bind(early)
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(estimate, (0, 0), "an estimate never goes below zero");
+
+    drain_recalc(&pool).await;
+    assert_average_settled(&pool, f.pool_id, "after the next pass").await;
+    assert_eq!(aggregate(&pool, f.pool_id).await, Some((1, 60, 60)));
 }
 
 /// R-1 within-date tiebreak: same posted_at everywhere, id decides — FIFO
