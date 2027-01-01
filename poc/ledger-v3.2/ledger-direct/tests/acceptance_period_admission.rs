@@ -1,7 +1,7 @@
 //! Acceptance tests for period admission structure (acct-1vur.3; 0021 + 0022,
 //! design-v3.2 §7).
 //!
-//! Two independent defences against the permanent-wedge class:
+//! Three defences, two of them against the permanent-wedge class:
 //!
 //!   * **Structure** (0021) — `accounting_period` may not carry inverted
 //!     bounds (a period covering nothing silently disarms the 0017 guards) or
@@ -13,6 +13,8 @@
 //!     through which a backdate is admitted, lowers a recost floor below the
 //!     closed boundary, and wedges the engine against the 0017 settlement
 //!     guard on every subsequent pass.
+//!   * **Creation** (0043) — no new period at or before the frontier. Periods
+//!     close in date order, so such a period makes every later close fail.
 //!
 //! The gap fixtures here are constructible precisely because 0021 does not
 //! mandate abutment.
@@ -421,6 +423,17 @@ async fn stale_snapshot_isolation_levels_are_refused() {
         .expect_err("a stale snapshot must not admit into a closed period");
     assert_eq!(sqlstate(&err), "0A000", "{err}");
 
+    sqlx::query("ROLLBACK").execute(&mut writer).await.unwrap();
+    sqlx::query("BEGIN ISOLATION LEVEL REPEATABLE READ").execute(&mut writer).await.unwrap();
+    let err = sqlx::query(
+        "INSERT INTO accounting_period (id, start_date, end_date, state) \
+         VALUES (2, '2026-08-01', '2026-08-31', 'open')",
+    )
+    .execute(&mut writer)
+    .await
+    .expect_err("a new period must refuse a stale snapshot");
+    assert_eq!(sqlstate(&err), "0A000", "{err}");
+
     create_period(&pool, 2, "2026-08-01", "2026-08-31").await;
     sqlx::query("ROLLBACK").execute(&mut writer).await.unwrap();
     sqlx::query("BEGIN ISOLATION LEVEL SERIALIZABLE").execute(&mut writer).await.unwrap();
@@ -429,4 +442,84 @@ async fn stale_snapshot_isolation_levels_are_refused() {
         .await
         .expect_err("close must refuse a stale snapshot");
     assert_eq!(sqlstate(&err), "0A000", "{err}");
+}
+
+/// 0043: no new period at or before the frontier, in any state. Without the rule
+/// the new period makes every later close fail. After a reopen it is legal.
+#[tokio::test]
+#[ignore = "needs running poc_v3_2 with ledger_direct installed"]
+async fn a_new_period_at_or_before_the_frontier_is_rejected() {
+    let pool = connect_pool().await;
+    reset_state(&pool).await;
+    set_feed_required(&pool, false).await;
+    create_period(&pool, 1, "2026-06-01", "2026-06-10").await;
+    create_period(&pool, 2, "2026-07-01", "2026-07-31").await;
+    for id in [1, 2] {
+        assert_eq!(close_period(&pool, id, "closer", false).await["closed"], json!(true));
+    }
+
+    for (start, end, what) in [
+        ("2026-05-01", "2026-05-31", "before the first period"),
+        ("2026-06-11", "2026-06-30", "in a gap"),
+        ("2026-07-31", "2026-08-31", "on the last closed day"),
+    ] {
+        for state in ["open", "closing", "closed"] {
+            let err = sqlx::query(
+                "INSERT INTO accounting_period (id, start_date, end_date, state) \
+                 VALUES (3, $1::date, $2::date, $3)",
+            )
+            .bind(start)
+            .bind(end)
+            .bind(state)
+            .execute(&pool)
+            .await
+            .unwrap_err();
+            assert_eq!(sqlstate(&err), "55000", "{state} {what}: {err}");
+            assert!(err.to_string().contains("closed-period frontier 2026-07-31"), "{what}: {err}");
+        }
+    }
+    try_create_period(&pool, 4, "2026-08-01", "2026-08-31").await.expect("the next day is legal");
+
+    // The latest closed period reopens, and the gap takes its missing period.
+    let report: Value = sqlx::query_scalar("SELECT ledger_reopen_period(2, 'closer', 'missing June')")
+        .fetch_one(&pool)
+        .await
+        .expect("reopen");
+    assert_eq!(report["reopened"], json!(true));
+    try_create_period(&pool, 3, "2026-06-11", "2026-06-30").await.expect("legal after the reopen");
+    for id in [3, 2, 4] {
+        assert_eq!(close_period(&pool, id, "closer", false).await["closed"], json!(true), "{id}");
+    }
+}
+
+/// A new period and a close wait for each other. In each order the second one
+/// sees the result of the first one and fails.
+#[tokio::test]
+#[ignore = "needs running poc_v3_2 with ledger_direct installed"]
+async fn period_creation_interlocks_with_a_concurrent_close() {
+    const CREATE: &str = "INSERT INTO accounting_period (id, start_date, end_date, state) \
+                          VALUES (1, '2026-06-01', '2026-06-30', 'open')";
+    const CLOSE: &str = "SELECT ledger_close_period(2, 'closer', false)";
+    let pool = connect_pool().await;
+    for (first, second, message) in [
+        (CREATE, CLOSE, "accounting_period 1 is still open"),
+        (CLOSE, CREATE, "closed-period frontier 2026-07-31"),
+    ] {
+        reset_state(&pool).await;
+        set_feed_required(&pool, false).await;
+        create_period(&pool, 2, "2026-07-01", "2026-07-31").await;
+
+        let (mut a, _) = session().await;
+        let mut tx = a.begin().await.expect("begin");
+        sqlx::query(first).execute(&mut *tx).await.expect("the first one runs");
+
+        let (mut b, b_pid) = session().await;
+        let waiting = tokio::spawn(async move { sqlx::query(second).execute(&mut b).await });
+        wait_until_lock_blocked(&pool, b_pid).await;
+        tx.commit().await.expect("commit");
+
+        let err = waiting.await.expect("task").unwrap_err();
+        assert_eq!(sqlstate(&err), "55000", "{err}");
+        assert!(err.to_string().contains(message), "{err}");
+    }
 }

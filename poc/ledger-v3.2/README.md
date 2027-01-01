@@ -283,6 +283,11 @@ period again, keeps a record, and restarts the pools that halted against that pe
 `recalc_escalations`. Migration `0042`. See design-v3.2 §7.5. Tests: `acceptance_reopen_period`, and C11 in
 `property_close_period`.
 
+**New periods (acct-1vur.7) SHIPPED**: the database refuses a new period that starts at or before the last closed
+day, because that period makes every later close fail. The dates of a period cannot change, also in an update that
+changes its state. Migration `0043`. See design-v3.2 §7.2. Tests: `acceptance_period_admission`,
+`acceptance_append_only`, and C12 in `property_close_period`.
+
 ## Stack
 
 Rust + `sqlx` (raw SQL, compile-time-checked) + `sqlx-cli` migrations under `db/migrations/`, same as the

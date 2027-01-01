@@ -37,6 +37,9 @@
 //!       independent moving average in date order, with no residue
 //!   C11 reopen — after next-period activity, the period reopens, takes random
 //!       late entries of every method, and closes again with C1 to C10 intact
+//!   C12 calendar — after any sequence of new periods, closes and reopens, every
+//!       period that is not closed starts after the frontier, and the earliest of
+//!       them can close
 
 mod common;
 
@@ -415,4 +418,100 @@ async fn close_finalizes_exactly_across_random_workloads() {
     }
 
     drop_feed_slot(&pool).await;
+}
+
+#[derive(Clone, Debug)]
+enum CalendarOp {
+    Create { start: u32, days: u32 },
+    Close,
+    Reopen,
+}
+
+fn calendar_strategy() -> impl Strategy<Value = Vec<CalendarOp>> {
+    prop::collection::vec(
+        prop_oneof![
+            4 => (1u32..=28, 0u32..=3).prop_map(|(start, days)| CalendarOp::Create { start, days }),
+            2 => Just(CalendarOp::Close),
+            1 => Just(CalendarOp::Reopen),
+        ],
+        5..40,
+    )
+}
+
+/// C12. The model is a list of (start, end, closed) in days of one month.
+#[tokio::test]
+#[ignore = "needs running poc_v3_2 with ledger_direct installed"]
+async fn no_sequence_of_period_changes_blocks_the_next_close() {
+    let cases: u32 =
+        std::env::var("PROPTEST_CASES").ok().and_then(|s| s.parse().ok()).unwrap_or(100);
+    let pool = connect_pool().await;
+    let mut runner = TestRunner::default();
+    let strategy = calendar_strategy();
+
+    for case_no in 0..cases {
+        let ops = strategy.new_tree(&mut runner).expect("generate case").current();
+        println!("calendar case {case_no}: {ops:?}");
+        reset_state(&pool).await;
+        set_feed_required(&pool, false).await;
+        let mut model: Vec<(u32, u32, bool)> = Vec::new();
+        for op in &ops {
+            let frontier = model.iter().filter(|p| p.2).map(|p| p.1).max().unwrap_or(0);
+            match *op {
+                CalendarOp::Create { start, days } => {
+                    let end = start + days;
+                    let expected = if start <= frontier {
+                        Some("55000")
+                    } else if model.iter().any(|p| (start, end) == (p.0, p.1)) {
+                        Some("23505")
+                    } else if model.iter().any(|p| start <= p.1 && p.0 <= end) {
+                        Some("23P01")
+                    } else {
+                        None
+                    };
+                    // The id shows the position in the model.
+                    let res = sqlx::query(
+                        "INSERT INTO accounting_period (id, start_date, end_date, state) \
+                         VALUES ($1, '2026-06-30'::date + $2::int, '2026-06-30'::date + $3::int, 'open')",
+                    )
+                    .bind(model.len() as i64 + 1)
+                    .bind(start as i32)
+                    .bind(end as i32)
+                    .execute(&pool)
+                    .await;
+                    assert_eq!(res.err().map(|e| sqlstate(&e)).as_deref(), expected, "C12 {op:?}");
+                    if expected.is_none() {
+                        model.push((start, end, false));
+                    }
+                }
+                CalendarOp::Close => {
+                    let next = (0..model.len()).filter(|&i| !model[i].2).min_by_key(|&i| model[i].0);
+                    if let Some(i) = next {
+                        let report = close_period(&pool, i as i64 + 1, "prop", false).await;
+                        assert_eq!(report["closed"], json!(true), "C12 the next close: {report}");
+                        model[i].2 = true;
+                    }
+                }
+                CalendarOp::Reopen => {
+                    let last = (0..model.len()).filter(|&i| model[i].2).max_by_key(|&i| model[i].0);
+                    if let Some(i) = last {
+                        let report: Value =
+                            sqlx::query_scalar("SELECT ledger_reopen_period($1, 'prop', 'C12')")
+                                .bind(i as i64 + 1)
+                                .fetch_one(&pool)
+                                .await
+                                .expect("C12 reopen");
+                        assert_eq!(report["reopened"], json!(true), "C12: {report}");
+                        model[i].2 = false;
+                    }
+                }
+            }
+            let blocked = count(
+                &pool,
+                "SELECT count(*) FROM accounting_period o WHERE o.state <> 'closed' \
+                    AND o.start_date <= (SELECT max(end_date) FROM accounting_period WHERE state = 'closed')",
+            )
+            .await;
+            assert_eq!(blocked, 0, "C12 a period before the frontier after {op:?}");
+        }
+    }
 }

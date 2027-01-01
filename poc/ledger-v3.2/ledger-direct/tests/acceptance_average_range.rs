@@ -232,7 +232,7 @@ async fn a_new_accounting_period_splits_the_open_range() {
     .await
     .unwrap_err();
     assert_eq!(sqlstate(&err), "55000");
-    assert!(err.to_string().contains("changes the average cost of closed entries"), "{err}");
+    assert!(err.to_string().contains("closed-period frontier 2026-10-31"), "{err}");
 }
 
 /// An adjustment revalues every issue of its range and the closing stock, also

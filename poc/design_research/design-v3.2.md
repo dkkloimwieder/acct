@@ -1,13 +1,11 @@
 # design-v3.2: cost-ledger spec-of-record — the surviving architecture
 
 > **Status: spec-of-record.** This describes the v3.2 costing plane **as built** on `main` through
-> migration `0042` (see §2 for the migration high-water mark) and the `acct-1vur` hardening lane. It is
+> migration `0043` (see §2 for the migration high-water mark) and the `acct-1vur` hardening lane. It is
 > the authoritative description of the costing plane; the code is the implementation of this document,
 > not the other way round. Authoring work item: `acct-476a.1`.
 >
-> **Residual open work on the surfaces described here:** `acct-1vur.7` (the
-> period-creation frontier check, §7.2) is named at its site. The owner
-> approved 13 rules for average cost on 2027-01-01. See
+> The owner approved 13 rules for average cost on 2027-01-01. See
 > [`average-cost-design-proposal-2027-01-01.md`](average-cost-design-proposal-2027-01-01.md). The
 > moving weighted average (§3.3, §3a, §5.1b), the period weighted average (§5.1c) and the correction of
 > transfers (§5.1d) are built. The change of a standard cost (§5.1e) is built too. The owner also
@@ -113,6 +111,7 @@ as new migrations, never as edits.
 | `0040` | Standard cost history | `standard_cost` keeps every standard cost with its start in `start_at`, and it is append-only. `standard_cost_at(sku_id, location_id, at)`: the cost that is valid at a time. A later standard cost needs its revaluation trx. The date guard of `0033` also covers the event `revaluation`. See §5.1e |
 | `0041` | Receipt value and stock unit | `sku.stock_unit`: the name of the unit of every quantity. It cannot change after the first entry. `trx_line.value_amount` also holds the total value of every receipt. `cost_layer_consumption.value` replaces its `unit_cost`. See §3.4 |
 | `0042` | Period reopen | `accounting_period_reopening`: one record for each reopen, with the actor, the reason and the close that it undoes. The transition guard permits `closed → open` only with that record, and only for the latest closed period. `recalc_escalations` names the function. See §7.5 |
+| `0043` | New periods | Rejects a new period that starts at or before the closed-period frontier. The transition guard also rejects an update that moves the dates together with the state. See §7.2 |
 
 Two schema properties are load-bearing rather than incidental:
 
@@ -925,8 +924,8 @@ in-period depletion. Nothing is rewritten at close.
 
 ### 7.2 Admission: what closed actually forbids
 
-Closed-period immutability is a **schema invariant, not API discipline** (**D13**) — six mechanisms:
-five declarative `BEFORE` trigger sets (`0017`/`0022`/`0030`/`0033` on INSERT, `0023` on UPDATE/DELETE)
+Closed-period immutability is a **schema invariant, not API discipline** (**D13**) — seven mechanisms:
+six declarative `BEFORE` trigger sets (`0017`/`0022`/`0030`/`0033`/`0043` on INSERT, `0023` on UPDATE/DELETE)
 plus two table constraints (`0021`), rather than checks in the entry points:
 
 - **Coverage (`0017`).** No physical `trx_line`, and no `cost_settlement` for a depletion, may land
@@ -942,10 +941,13 @@ plus two table constraints (`0021`), rather than checks in the entry points:
 - **Structural integrity (`0021`).** Inverted bounds would make a period cover nothing — silently
   disabling its guards — and overlapping periods would let one date be simultaneously frozen and
   appendable. Both are constraints (a `CHECK` and a GiST `EXCLUDE`), because there is no
-  period-creation function to put a check in. **One hole remains open:** nothing checks period
-  *creation* against the closed frontier, so a period created wholly below it wedges every later close
-  via the `start_date`-order rule — an availability wedge, recoverable by deleting the offending open
-  period (`0023` permits open-period deletes). Tracked as `acct-1vur.7`.
+  period-creation function to put a check in.
+- **New periods (`0043`).** No new period can start at or before the frontier, in any state. An open period there
+  can take no entry, and the date order of the closes makes every later close fail. A period that is created closed
+  there changes the average ranges of closed dates (§5.1c). The guard takes the shared side of `(32021, 0)`, so a
+  new period and a close, or a reopen, wait for each other. The sentinel fence is not enough, because a close reads
+  the order of the periods before it takes the fence. An operator who needs such a period reopens the later periods
+  first (§7.5).
 - **Isolation (`0030`).** The guards take the sentinel lock and then read `accounting_period`, which
   needs a snapshot taken after the lock. Inserts, recalc passes and closes above READ COMMITTED are
   rejected, because their snapshot can predate a close.
@@ -957,7 +959,7 @@ plus two table constraints (`0021`), rather than checks in the entry points:
   `closing → closed`, and the recorded reopen of `0042` (§7.5). Closed rows reject every other update — including audit touch-ups — and deletion,
   because the frontier is monotonic *only* under the close API: a free `closed → open` lowers it wholesale,
   and extending a closed `end_date` swallows unsettled events above it. A consequence kept
-  deliberately: open periods' dates are immutable too, since moving `end_date` under an open period
+  deliberately: open periods' dates are immutable too, also in an update that changes the state (`0043`), since moving `end_date` under an open period
   silently changes what a pending close will sweep. `pool_settlement` and `pool_state` stay exempt —
   they are derived state the engine must rewrite.
 
@@ -1058,9 +1060,9 @@ database.
 | Layer | Coverage |
 |---|---|
 | Acceptance — core (`ledger-direct`) | `acceptance_direct_methods`, `acceptance_staging_drain`, `acceptance_recalc_engine` (14 cases), `acceptance_recalc_stale_claim` (two deterministic multi-session interleavings), `acceptance_recalc_backpressure` (7 cases), `acceptance_close_period` (20 cases), `acceptance_average_range` (9 cases), `acceptance_transfer` (11 cases), `acceptance_standard_cost` (11 cases), `acceptance_receipt_value` (4 cases), `acceptance_reopen_period` (5 cases) |
-| Acceptance — hardening (`ledger-direct`) | `acceptance_period_admission` (8 cases: overlap/inversion rejected, gaps allowed, both uncovered-date holes closed, the frontier tracking the greatest closed `end_date`, and a two-session interleaving pinning the sentinel interlock), `acceptance_append_only` (6), `acceptance_timezone_independence`, `acceptance_posted_at_contract` (5), `acceptance_slot_recovery` |
+| Acceptance — hardening (`ledger-direct`) | `acceptance_period_admission` (11 cases: overlap/inversion rejected, no new period at or before the frontier, gaps allowed, both uncovered-date holes closed, the frontier tracking the greatest closed `end_date`, and a two-session interleaving pinning the sentinel interlock), `acceptance_append_only` (6), `acceptance_timezone_independence`, `acceptance_posted_at_contract` (5), `acceptance_slot_recovery` |
 | Acceptance (`ledger-feed`) | `acceptance_feed_ingest` (10 cases) |
-| Property | `property_ledger_submit_trx`, `property_ledger_staging_drain` (100-case drain-vs-direct equivalence), `property_recalc_engine` (**R1–R12**), `property_close_period` (**C1–C11**), `property_average_range` (**A1–A4**), `property_transfer` (**X1–X6**), `property_standard_cost` (**S1–S4**), `property_backpressure`, `property_feed_ingest` |
+| Property | `property_ledger_submit_trx`, `property_ledger_staging_drain` (100-case drain-vs-direct equivalence), `property_recalc_engine` (**R1–R12**), `property_close_period` (**C1–C12**), `property_average_range` (**A1–A4**), `property_transfer` (**X1–X6**), `property_standard_cost` (**S1–S4**), `property_backpressure`, `property_feed_ingest` |
 | At scale | `ledger-bench soak` (whole architecture concurrently, then quiesce → verify → close → immutability probes), `ledger-bench verify` (**V1–V7** conservation + at-quiesce oracle equivalence + the drift distribution), `scripts/soak.sh`, `scripts/slo-sweep.sh` |
 
 **The correctness anchor** is unchanged from the PoC line: the engine's output is validated equal to a

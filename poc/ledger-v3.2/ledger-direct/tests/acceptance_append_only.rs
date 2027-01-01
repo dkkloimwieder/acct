@@ -235,6 +235,19 @@ async fn an_open_period_has_immutable_dates_but_stays_deletable() {
     assert_eq!(sqlstate(&err), "55000");
     assert!(format!("{err}").contains("open -> open"), "{err}");
 
+    // A legal state change cannot move the dates or the id with it.
+    for (state, change) in [
+        ("closing", "start_date = '2026-06-01'"),
+        ("closing", "end_date = '2026-07-12'"),
+        ("closed", "end_date = '2026-07-12'"),
+        ("closed", "id = 7"),
+    ] {
+        let sql = format!("UPDATE accounting_period SET state = '{state}', {change} WHERE id = 1");
+        let err = sqlx::query(sqlx::AssertSqlSafe(sql)).execute(&pool).await.unwrap_err();
+        assert_eq!(sqlstate(&err), "55000", "{state} {change}: {err}");
+        assert!(err.to_string().contains("cannot change"), "{state} {change}: {err}");
+    }
+
     sqlx::query("DELETE FROM accounting_period WHERE id = 1")
         .execute(&pool)
         .await
