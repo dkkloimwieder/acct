@@ -186,6 +186,7 @@ async fn close_scoping_is_session_independent() {
     // Close from an eastern session. Under the naive cast its gate scope
     // would have swept the next-period receipt into this period.
     let mut east = session_in(EAST).await;
+    close_step(&pool, 1, "east-closer", true).await;
     let report: serde_json::Value =
         sqlx::query_scalar("SELECT ledger_close_period(1, 'east-closer', true)")
             .fetch_one(&mut east)
@@ -272,6 +273,7 @@ async fn gate_scope_is_session_independent_from_a_zone_ahead_of_utc() {
     deplete_at(&pool, f.pool_id, 2, "2026-07-11T21:00:00+00:00", 4).await;
 
     let mut tokyo = session_in("Asia/Tokyo").await;
+    close_step(&pool, 1, "tokyo-closer", false).await;
     let report: serde_json::Value =
         sqlx::query_scalar("SELECT ledger_close_period(1, 'tokyo-closer', false)")
             .fetch_one(&mut tokyo)

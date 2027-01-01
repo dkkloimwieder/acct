@@ -20,7 +20,7 @@ use common::*;
 use proptest::prelude::*;
 use proptest::strategy::ValueTree;
 use proptest::test_runner::TestRunner;
-use serde_json::{json, Value};
+use serde_json::json;
 use sqlx::PgPool;
 
 const RANGES: [&str; 7] = ["moving", "1", "2", "5", "7", "100", "period"];
@@ -207,29 +207,15 @@ async fn run_case(pool: &PgPool, initial: &str, stock: bool, before: &[Op], afte
         let first = reference_average(&entries).unapplied.map(|u| u.0);
         unapplied |= entries[..june].iter().any(|e| Some(e.id) == first);
     }
-    // Other activity on the cluster can move the WAL between the two calls.
-    let close = loop {
-        ingest_until_current(pool, &consumer).await;
-        let close = sqlx::query_scalar::<_, Value>("SELECT ledger_close_period(1, 'prop', true)")
-            .fetch_one(pool)
-            .await;
-        match &close {
-            Ok(report) if report["gate"]["feed"]["current"] == json!(false) => continue,
-            _ => break close,
-        }
-    };
-    match close {
-        Ok(report) => {
-            assert_eq!(report["closed"], json!(negative.is_empty()), "A3 {report}");
-            assert!(!negative.is_empty() || !unapplied, "A3 closed over an unapplied adjustment");
-            if !negative.is_empty() {
-                return false;
-            }
-        }
-        Err(e) => {
-            assert!(unapplied && e.to_string().contains("UnappliedAdjustment"), "A3 {e}");
-            return false;
-        }
+    let report = close_with_feed(pool, &consumer, 1, true).await;
+    if let Some(e) = report["error"].as_str() {
+        assert!(unapplied && e.contains("UnappliedAdjustment"), "A3 {e}");
+        return false;
+    }
+    assert_eq!(report["closed"], json!(negative.is_empty()), "A3 {report}");
+    assert!(!negative.is_empty() || !unapplied, "A3 closed over an unapplied adjustment");
+    if !negative.is_empty() {
+        return false;
     }
 
     let frozen = june_costs(pool).await;

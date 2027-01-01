@@ -152,7 +152,7 @@ concurrent closers serialize, re-close = `already_closed` no-op; periods close i
 earlier open period fails loud, since a backdate into it could re-cost this period's depletions and wedge
 the engine against the settlement guard), the **recalc-drain gate** (period-scoped G2a over fifo/lifo/wac pools
 with activity ≤ end-of-period: no unsettled physical event and no recost floor at/below the period end;
-gate-fail without force persists `state = 'closing'` — draining, not frozen — and returns per-pool lag +
+gate-fail without force returns per-pool lag +
 the G2b gross value so no forced close is silent), **drain + sweep** (force = drain synchronously, NEVER
 skip — there is no provisional cost leg to fall back on; every gate-scoped pool is claimed via its queue
 row, its aggregate row locked — every hot-path FL statement touches the aggregate first, so no event can
@@ -192,10 +192,7 @@ probes immutability. The workload carries the **receipt-cost-volatility knob** (
 profiles mirroring the oracle's sweep — a constant-cost seed measures nothing) and the **backdated-event
 injector** (`--backdate-pct`/`--backdate-window-secs`: business-order ≠ commit-order at a controlled rate,
 the exact R-2 breaking input). `--pause-workers`/`--pause-feed` windows demonstrate the two-gauge
-separation (G2 climbs while G1 stays flat, and vice versa); `--midrun-close-at` runs an unforced close
-inside a rolled-back transaction — a dry-run gate probe that records the per-pool lag report and G2b
-gross bound without mutating period state (advisory locks are xact-scoped, so the rollback releases
-them). `ledger-bench verify` is the conservation sweep (V1 qty, V2 value reconciliation via the
+separation (G2 climbs while G1 stays flat, and vice versa). `ledger-bench verify` is the conservation sweep (V1 qty, V2 value reconciliation via the
 commit-order fold − settlement deltas − swept residue, V5 structural/posting shape, V6 intent, V7 method
 isolation) plus, at quiesce, at-scale oracle equivalence (V3/V4: an independent reference walk sharing
 only `banker_div`), and emits the provisional-vs-authoritative drift distribution per method — the
@@ -293,6 +290,12 @@ FIFO and LIFO do. A WAC shortage gets a temporary cost by the basis of the pool,
 queue, an entry for a specific unit waits for the receipt of that unit. So no order of the queue workers loses an entry.
 The view `negative_pools` shows negative stock. Migrations `0044` and `0045`. See design-v3.2 §3.1 and §3.3. Tests:
 `acceptance_staging_drain`, `acceptance_recalc_engine`, and random shortages in every property test.
+
+**Pending close (acct-1vur.18) SHIPPED**: a close takes two or more calls. The first call makes the period pending close, so
+it takes no new entry, and waits for the entries that are being saved. The next call posts the queued entries of the
+period. Then the period closes. If a person must correct something, the period opens again. An entry that cannot post is
+retried or dismissed with a name and a reason. Migrations `0046` and `0047`. See design-v3.2 §7.1. Tests:
+`acceptance_close_queue`, and C13 in `property_close_period`.
 
 ## Stack
 

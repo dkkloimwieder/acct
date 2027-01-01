@@ -115,7 +115,27 @@ fn ledger_submit_trx(trx_type: &str, source_id: i64, posted_at: &str, lines: pgr
             format!("ledger_submit_trx: lines JSONB decode failed: {e}"),
         ),
     };
-    apply_submission(trx_type, source_id, posted_at, &line_jsons, true)
+    let trx_id = apply_submission(trx_type, source_id, posted_at, &line_jsons, true);
+    refuse_closed_date(posted_at);
+    trx_id
+}
+
+/// Fail if the period of this date is closed or pending close (0046). The drain does
+/// not call it, because a pending close posts the entries that are already queued.
+///
+/// It runs after the entry, because a close takes the rows of the pools before it
+/// takes the lock that this test needs.
+fn refuse_closed_date(posted_at: DateTime<Utc>) {
+    Spi::run_with_args(
+        "SELECT refuse_closed_date($1::timestamptz)",
+        &[posted_at.to_rfc3339().into()],
+    )
+    .unwrap_or_else(|e| {
+        bail(
+            PgSqlErrorCode::ERRCODE_INTERNAL_ERROR,
+            format!("ledger_submit_trx: period test failed: {e}"),
+        )
+    })
 }
 
 /// The full submission pipeline (shared by `ledger_submit_trx` and the staging

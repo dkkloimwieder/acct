@@ -123,7 +123,7 @@ async fn happy_path_is_unaffected() {
 
     // The close re-costs, sweeps residue and stamps the period — the busiest
     // path across all five guarded tables.
-    let report = close_period(&pool, 1, "closer", false).await;
+    let report = close_with_feed(&pool, &consumer, 1, false).await;
     assert_eq!(report["closed"], json!(true), "{report}");
     assert_eq!(period_state(&pool, 1).await.0, "closed");
 
@@ -133,7 +133,7 @@ async fn happy_path_is_unaffected() {
 }
 
 /// `accounting_period` is not append-only — a close legitimately moves state
-/// — but only along the three transitions close.rs performs.
+/// — but only along the transitions of a close.
 #[tokio::test]
 #[ignore = "needs running poc_v3_2 with ledger_direct installed"]
 async fn only_the_close_transitions_are_legal() {
@@ -142,13 +142,13 @@ async fn only_the_close_transitions_are_legal() {
     create_period(&pool, 1, PERIOD_START, PERIOD_END).await;
 
     // Illegal from 'open': self-transition and any non-close target.
-    for target in ["open", "bogus"] {
+    for target in ["open", "bogus", "closed"] {
         let err = sqlx::query("UPDATE accounting_period SET state = $1 WHERE id = 1")
             .bind(target)
             .execute(&pool)
             .await
             .unwrap_err();
-        // 'bogus' trips the 0002 CHECK first; 'open' trips the transition
+        // 'bogus' trips the 0002 CHECK first; the others trip the transition
         // guard. Either way it does not silently apply.
         assert!(
             ["55000", "23514"].contains(&sqlstate(&err).as_str()),
@@ -156,22 +156,22 @@ async fn only_the_close_transitions_are_legal() {
         );
     }
 
-    // open -> closing -> closed, the drain path.
-    sqlx::query("UPDATE accounting_period SET state = 'closing' WHERE id = 1")
-        .execute(&pool)
-        .await
-        .expect("open -> closing");
-    sqlx::query("UPDATE accounting_period SET state = 'closed' WHERE id = 1")
-        .execute(&pool)
-        .await
-        .expect("closing -> closed");
+    for target in ["closing", "open", "closing", "closed"] {
+        sqlx::query("UPDATE accounting_period SET state = $1 WHERE id = 1")
+            .bind(target)
+            .execute(&pool)
+            .await
+            .expect(target);
+    }
 
-    // open -> closed directly, the gate-passed-first-time path.
-    create_period(&pool, 2, "2026-08-01", "2026-08-31").await;
-    sqlx::query("UPDATE accounting_period SET state = 'closed' WHERE id = 2")
-        .execute(&pool)
-        .await
-        .expect("open -> closed");
+    let err = sqlx::query(
+        "INSERT INTO accounting_period (id, start_date, end_date, state) \
+         VALUES (2, '2026-08-01', '2026-08-31', 'closing')",
+    )
+    .execute(&pool)
+    .await
+    .unwrap_err();
+    assert!(err.to_string().contains("cannot start as pending close"), "{err}");
 }
 
 /// A closed period is frozen outright: no unfreeze, no date move, no audit
@@ -239,8 +239,7 @@ async fn an_open_period_has_immutable_dates_but_stays_deletable() {
     for (state, change) in [
         ("closing", "start_date = '2026-06-01'"),
         ("closing", "end_date = '2026-07-12'"),
-        ("closed", "end_date = '2026-07-12'"),
-        ("closed", "id = 7"),
+        ("closing", "id = 7"),
     ] {
         let sql = format!("UPDATE accounting_period SET state = '{state}', {change} WHERE id = 1");
         let err = sqlx::query(sqlx::AssertSqlSafe(sql)).execute(&pool).await.unwrap_err();

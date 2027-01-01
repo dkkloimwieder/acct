@@ -182,7 +182,7 @@ async fn backdate_into_an_inter_period_gap_is_rejected() {
 /// raise the frontier.
 #[tokio::test]
 #[ignore = "needs running poc_v3_2 with ledger_direct installed"]
-async fn closing_does_not_raise_the_frontier() {
+async fn a_pending_close_takes_no_entry_and_does_not_raise_the_frontier() {
     let pool = connect_pool().await;
     reset_state(&pool).await;
     set_feed_required(&pool, false).await;
@@ -196,11 +196,19 @@ async fn closing_does_not_raise_the_frontier() {
     assert_eq!(report["closed"], json!(false));
     assert_eq!(period_state(&pool, 1).await.0, "closing");
 
-    // Both a covered date and an uncovered pre-period date stay appendable.
-    try_receipt_at(&pool, f.pool_id, 3, T12, 5, 100).await.expect("covered, still draining");
-    try_receipt_at(&pool, f.pool_id, 4, "2026-06-15T09:00:00+00:00", 5, 100)
+    // Both a covered date and an uncovered date before the period are refused, and
+    // the next period takes entries. The frontier moves only with the close.
+    for (id, at) in [(3, T12), (4, "2026-06-15T09:00:00+00:00")] {
+        let err = try_receipt_at(&pool, f.pool_id, id, at, 5, 100).await.unwrap_err();
+        assert!(err.to_string().contains("PeriodClosing:"), "{err}");
+    }
+    try_receipt_at(&pool, f.pool_id, 5, N09, 5, 100).await.expect("next period");
+    let stopped: bool = sqlx::query_scalar("SELECT ledger_cancel_close(1)")
+        .fetch_one(&pool)
         .await
-        .expect("uncovered, still draining");
+        .unwrap();
+    assert!(stopped);
+    try_receipt_at(&pool, f.pool_id, 6, T12, 5, 100).await.expect("the close was stopped");
 }
 
 /// The frontier is monotonic across several closed periods: it tracks the
@@ -377,10 +385,13 @@ async fn uncovered_backdate_interlocks_with_a_concurrent_close() {
     wait_until_lock_blocked(&pool, inserter_pid).await;
 
     // The close commits, raising the frontier over the parked insert's date.
-    let report: Value = sqlx::query_scalar("SELECT ledger_close_period(1, 'closer', true)")
-        .fetch_one(&mut *closer_tx)
-        .await
-        .expect("close under the held sentinel");
+    let mut report = Value::Null;
+    for _ in 0..2 {
+        report = sqlx::query_scalar("SELECT ledger_close_period(1, 'closer', true)")
+            .fetch_one(&mut *closer_tx)
+            .await
+            .expect("close under the held sentinel");
+    }
     assert_eq!(report["closed"], json!(true));
     closer_tx.commit().await.expect("closer commit");
 
@@ -508,6 +519,7 @@ async fn period_creation_interlocks_with_a_concurrent_close() {
         reset_state(&pool).await;
         set_feed_required(&pool, false).await;
         create_period(&pool, 2, "2026-07-01", "2026-07-31").await;
+        close_step(&pool, 2, "closer", false).await;
 
         let (mut a, _) = session().await;
         let mut tx = a.begin().await.expect("begin");

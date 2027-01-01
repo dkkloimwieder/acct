@@ -33,9 +33,9 @@ async fn try_submit_at(
         .await
 }
 
-/// The gate blocks while the pool's in-period tail is unsettled (persisting
-/// `closing`, during which backdates into the period still flow), then passes
-/// once continuous recalc drains it; the pass-path close still sweeps.
+/// The gate blocks while the pool's in-period tail is unsettled, and the period
+/// stays `closing`. It passes once continuous recalc drains the tail; the
+/// pass-path close still sweeps.
 #[tokio::test]
 #[ignore = "needs running poc_v3_2 with ledger_direct installed"]
 async fn gate_blocks_then_passes_after_drain() {
@@ -59,8 +59,7 @@ async fn gate_blocks_then_passes_after_drain() {
     assert_eq!(report["gate"]["lagging"][0]["unsettled_events"], json!(3));
     assert_eq!(period_state(&pool, 1).await, ("closing".to_string(), None));
 
-    // closing means draining, not frozen: a backdate into the period lands.
-    let d2 = deplete_at(&pool, f.pool_id, 4, T12, 1).await;
+    let d2 = deplete_at(&pool, f.pool_id, 4, N09, 1).await;
 
     mark_dirty(&pool, f.pool_id).await;
     drain_recalc(&pool).await;
@@ -303,7 +302,7 @@ async fn negative_inventory_blocks_the_close_until_a_receipt_fills_it() {
     for force in [false, true] {
         let report = close_period(&pool, 1, "closer", force).await;
         assert_eq!(report["closed"], json!(false), "{report}");
-        assert_eq!(report["state"], json!("closing"));
+        assert_eq!(report["state"], json!("open"), "a receipt must be possible");
         assert_eq!(report["forced"], json!(false));
         assert_eq!(report["gate"]["negative"], json!([{"pool_id": f.pool_id, "qty": -3}]));
     }
@@ -317,9 +316,8 @@ async fn negative_inventory_blocks_the_close_until_a_receipt_fills_it() {
     assert_eq!(aggregate(&pool, f.pool_id).await, Some((50, 900, 45_000)));
 }
 
-/// The rule covers the methods that gate quantity at submit time too: a
-/// backdated WAC issue passes that gate on next-period stock and still leaves
-/// the pool negative at the period end.
+/// The rule covers WAC too: next-period stock does not hide a pool that is negative
+/// at the period end.
 #[tokio::test]
 #[ignore = "needs running poc_v3_2 with ledger_direct installed"]
 async fn negative_inventory_of_a_strict_method_blocks_the_close() {
@@ -391,21 +389,20 @@ async fn close_refuses_an_average_cost_mismatch() {
     receipt_at(&pool, f.pool_id, 1, T10, 10, 100).await;
     sqlx::query("UPDATE pool_state SET value_sum = value_sum + 1").execute(&pool).await.unwrap();
 
-    let err = sqlx::query("SELECT ledger_close_period(1, 'closer', true)")
-        .execute(&pool)
-        .await
-        .expect_err("the close must fail");
+    let report = close_period(&pool, 1, "closer", true).await;
+    assert_eq!(report["step"], json!("close"), "{report}");
+    let err = report["error"].as_str().unwrap();
     assert!(
-        err.to_string().contains("AverageMismatch: pool 1 differs from its recalculated stock by \
+        err.contains("AverageMismatch: pool 1 differs from its recalculated stock by \
                                   quantity 0 and value 1"),
         "{err}"
     );
     assert_eq!(period_state(&pool, 1).await, ("open".to_string(), None));
 }
 
-/// A std issue that commits while the close sweeps is caught under the fence:
-/// the gate saw no negative pool, and the event count covers recalculated pools
-/// only.
+/// A line that commits while the close sweeps, past the test of the pending close,
+/// is caught under the fence: the gate saw no negative pool, and the event count
+/// covers recalculated pools only.
 #[tokio::test]
 #[ignore = "needs running poc_v3_2 with ledger_direct installed"]
 async fn strict_method_issue_during_the_sweep_aborts_the_close() {
@@ -418,6 +415,7 @@ async fn strict_method_issue_during_the_sweep_aborts_the_close() {
     create_period(&pool, 1, PERIOD_START, PERIOD_END).await;
     receipt_at(&pool, fifo.pool_id, 1, T09, 10, 100).await;
     receipt_at(&pool, std.pool_id, 2, N09, 10, 100).await;
+    close_step(&pool, 1, "closer", true).await;
 
     // Park the sweep on the fifo aggregate row.
     let mut parked = pool.begin().await.unwrap();
@@ -446,12 +444,21 @@ async fn strict_method_issue_during_the_sweep_aborts_the_close() {
         assert!(!closer.is_finished(), "the close must wait on the parked row");
         tokio::time::sleep(std::time::Duration::from_millis(20)).await;
     }
-    deplete_at(&pool, std.pool_id, 3, T10, 4).await;
+    sqlx::query(
+        "INSERT INTO trx_line (trx_id, pool_id, line_type, qty, unit_cost, posted_at) \
+         SELECT max(id), $1, 'inv_adjustment_line', -4, 100, $2::timestamptz FROM trx",
+    )
+    .bind(std.pool_id)
+    .bind(T10)
+    .execute(&pool)
+    .await
+    .unwrap();
     parked.rollback().await.unwrap();
 
-    let err = closer.await.unwrap().expect_err("the close must abort");
-    assert_eq!(sqlstate(&err), "55000");
-    assert!(err.to_string().contains("NegativeInventory: pool 2 has quantity -4"), "{err}");
+    let report = closer.await.unwrap().expect("the close must stop");
+    assert_eq!(report["closed"], json!(false));
+    let err = report["error"].as_str().unwrap();
+    assert!(err.contains("NegativeInventory: pool 2 has quantity -4"), "{err}");
     assert_eq!(period_state(&pool, 1).await, ("open".to_string(), None));
 }
 
@@ -653,10 +660,8 @@ async fn sweep_missing_variance_account_fails_loud() {
     deplete_at(&pool, f.pool_id, 3, T11, 12).await;
     sqlx::query("UPDATE pool_state SET value_sum = value_sum + 4").execute(&pool).await.unwrap();
 
-    let failed = sqlx::query_scalar::<_, Value>("SELECT ledger_close_period(1, 'x', true)")
-        .fetch_one(&pool)
-        .await;
-    assert_eq!(sqlstate(&failed.unwrap_err()), "22000");
+    let report = close_period(&pool, 1, "x", true).await;
+    assert!(report["error"].as_str().unwrap().contains("variance"), "{report}");
     assert_eq!(period_state(&pool, 1).await.0, "open");
     // The aborted close left no partial writes.
     assert_eq!(count(&pool, "SELECT count(*) FROM cost_settlement").await, 0);

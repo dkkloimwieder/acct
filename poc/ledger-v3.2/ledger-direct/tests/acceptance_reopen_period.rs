@@ -164,8 +164,7 @@ async fn a_missing_document_enters_a_reopened_period() {
             .await
     };
     for round in 1..=2 {
-        ingest_until_current(&pool, &consumer).await;
-        assert_eq!(close_period(&pool, 1, "closer", true).await["closed"], json!(true));
+        assert_eq!(close_with_feed(&pool, &consumer, 1, true).await["closed"], json!(true));
         for p in 1..=4 {
             let err = submit_late(round, p).await.expect_err("the period is closed");
             assert_eq!(sqlstate(&err), "55000");
@@ -176,8 +175,7 @@ async fn a_missing_document_enters_a_reopened_period() {
         }
     }
 
-    ingest_until_current(&pool, &consumer).await;
-    assert_eq!(close_period(&pool, 1, "closer", true).await["closed"], json!(true));
+    assert_eq!(close_with_feed(&pool, &consumer, 1, true).await["closed"], json!(true));
     for (p, lifo) in [(1, false), (2, true)] {
         let entries = average_entries(&pool, p).await;
         assert_strict_settled(&pool, p, lifo, &entries, "after the last close").await;
@@ -275,6 +273,7 @@ async fn a_reopen_and_a_later_close_exclude_each_other() {
         create_period(&pool, 2, NEXT_START, NEXT_END).await;
         receipt_at(&pool, f.pool_id, 1, T09, 10, 100).await;
         close_period(&pool, 1, "closer", true).await;
+        close_step(&pool, 2, "closer", true).await;
 
         let mut tx = pool.begin().await.unwrap();
         sqlx::query(first).execute(&mut *tx).await.unwrap();

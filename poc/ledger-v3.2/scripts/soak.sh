@@ -20,7 +20,7 @@
 #   SOAK_WORKERS (4), SOAK_PROFILE (med: low|med|high|trend),
 #   SOAK_BACKDATE_PCT (5), SOAK_BACKDATE_WINDOW (3600s),
 #   SOAK_PAUSE_WORKERS / SOAK_PAUSE_FEED ("A:B" seconds, off by default),
-#   SOAK_MIDRUN_CLOSE_AT (seconds; off), SOAK_OUT (bench/out), SOAK_SEED (42)
+#   SOAK_OUT (bench/out), SOAK_SEED (42)
 
 set -euo pipefail
 
@@ -44,7 +44,6 @@ ARGS=(
 )
 [ -n "${SOAK_PAUSE_WORKERS:-}" ] && ARGS+=(--pause-workers "$SOAK_PAUSE_WORKERS")
 [ -n "${SOAK_PAUSE_FEED:-}" ] && ARGS+=(--pause-feed "$SOAK_PAUSE_FEED")
-[ -n "${SOAK_MIDRUN_CLOSE_AT:-}" ] && ARGS+=(--midrun-close-at "$SOAK_MIDRUN_CLOSE_AT")
 
 echo "==> ledger-bench ${ARGS[*]}"
 exec cargo run --release -p ledger-bench -- "${ARGS[@]}"

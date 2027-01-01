@@ -320,25 +320,21 @@ async fn an_adjustment_without_stock_blocks_the_close() {
     let (pool, p) = setup("1").await;
     receipt_at(&pool, p, 1, &at("2026-06-10"), 10, 100).await;
     deplete_at(&pool, p, 2, &at("2026-06-11"), 10).await;
-    let close = |id: i64| {
-        sqlx::query_scalar::<_, Value>("SELECT ledger_close_period($1, 'closer', true)")
-            .bind(id)
-            .fetch_one(&pool)
-    };
+    let close = |id: i64| close_period(&pool, id, "closer", true);
 
     adjust_at(&pool, p, 3, &at("2026-06-20"), 70).await.unwrap();
-    let err = close(1).await.unwrap_err();
-    assert_eq!(sqlstate(&err), "55000");
-    assert!(err.to_string().contains("UnappliedAdjustment: pool 1"), "{err}");
+    let report = close(1).await;
+    assert_eq!(report["state"], json!("open"));
+    assert!(report["error"].as_str().unwrap().contains("UnappliedAdjustment: pool 1"), "{report}");
     adjust_at(&pool, p, 4, &at("2026-06-20"), -70).await.unwrap();
 
     // An open value of the next period does not block June.
     adjust_at(&pool, p, 5, &at("2026-07-15"), 40).await.unwrap();
-    assert_eq!(close(1).await.unwrap()["closed"], json!(true));
+    assert_eq!(close(1).await["closed"], json!(true));
     assert_average_settled(&pool, p, "June closed").await;
-    assert!(close(2).await.unwrap_err().to_string().contains("UnappliedAdjustment"));
+    assert!(close(2).await["error"].as_str().unwrap().contains("UnappliedAdjustment"));
     receipt_at(&pool, p, 6, &at("2026-07-15"), 4, 10).await;
-    let report = close(2).await.unwrap();
+    let report = close(2).await;
     assert_eq!(report["sweep"]["residue_abs_total"], json!(0));
     assert_average_settled(&pool, p, "July closed").await;
     assert_eq!(aggregate(&pool, p).await, Some((4, 20, 80)));

@@ -21,7 +21,7 @@ use common::*;
 use proptest::prelude::*;
 use proptest::strategy::ValueTree;
 use proptest::test_runner::TestRunner;
-use serde_json::{json, Value};
+use serde_json::json;
 use sqlx::PgPool;
 
 const RANGES: [&str; 5] = ["moving", "1", "3", "7", "period"];
@@ -312,31 +312,18 @@ async fn run_case(
     }
     let blocked =
         circle.iter().any(|p| streams[p].iter().any(|e| in_june(e.id)));
-    let close = loop {
-        ingest_until_current(pool, &consumer).await;
-        let close = sqlx::query_scalar::<_, Value>("SELECT ledger_close_period(1, 'prop', true)")
-            .fetch_one(pool)
-            .await;
-        match &close {
-            Ok(report) if report["gate"]["feed"]["current"] == json!(false) => continue,
-            _ => break close,
-        }
-    };
-    match close {
-        Ok(report) => {
-            assert_eq!(report["closed"], json!(!negative), "X4 {report}");
-            if negative {
-                return;
-            }
-            assert!(!blocked && !unapplied, "X4 closed over {circle:?} {unapplied}");
-        }
-        Err(e) => {
-            let named = (blocked && e.to_string().contains("TransferCircle"))
-                || (unapplied && e.to_string().contains("UnappliedAdjustment"));
-            assert!(named, "X4 {e}");
-            return;
-        }
+    let report = close_with_feed(pool, &consumer, 1, true).await;
+    if let Some(e) = report["error"].as_str() {
+        let named = (blocked && e.contains("TransferCircle"))
+            || (unapplied && e.contains("UnappliedAdjustment"));
+        assert!(named, "X4 {e}");
+        return;
     }
+    assert_eq!(report["closed"], json!(!negative), "X4 {report}");
+    if negative {
+        return;
+    }
+    assert!(!blocked && !unapplied, "X4 closed over {circle:?} {unapplied}");
     seen.closed += 1;
 
     let frozen = june_costs(pool).await;

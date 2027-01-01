@@ -33,7 +33,7 @@
 //! retroactively failed.
 
 use chrono::{DateTime, Utc};
-use pgrx::pg_sys::panic::CaughtError;
+use pgrx::pg_sys::panic::{CaughtError, ErrorReportWithLevel};
 use pgrx::prelude::*;
 
 use crate::submit::{apply_submission, bail, LineJson};
@@ -43,12 +43,12 @@ use crate::submit::{apply_submission, bail, LineJson};
 /// error state — it does NOT undo the failed submission's writes. The
 /// subtransaction is what makes the rollback real; the saved memory context
 /// and resource owner are restored on both exit paths.
-struct SubTx {
+pub(crate) struct SubTx {
     memcx: pgrx::pg_sys::MemoryContext,
     owner: pgrx::pg_sys::ResourceOwner,
 }
 
-fn subtx_begin() -> SubTx {
+pub(crate) fn subtx_begin() -> SubTx {
     unsafe {
         let saved = SubTx {
             memcx: pgrx::pg_sys::CurrentMemoryContext,
@@ -60,7 +60,7 @@ fn subtx_begin() -> SubTx {
     }
 }
 
-fn subtx_release(saved: SubTx) {
+pub(crate) fn subtx_release(saved: SubTx) {
     unsafe {
         pgrx::pg_sys::ReleaseCurrentSubTransaction();
         pgrx::pg_sys::MemoryContextSwitchTo(saved.memcx);
@@ -68,7 +68,7 @@ fn subtx_release(saved: SubTx) {
     }
 }
 
-fn subtx_rollback(saved: SubTx) {
+pub(crate) fn subtx_rollback(saved: SubTx) {
     unsafe {
         pgrx::pg_sys::RollbackAndReleaseCurrentSubTransaction();
         pgrx::pg_sys::MemoryContextSwitchTo(saved.memcx);
@@ -79,7 +79,7 @@ fn subtx_rollback(saved: SubTx) {
 /// Errors that say nothing about the submission itself. They abort the whole
 /// drain, which leaves every claimed row pending for the next call; a 'failed'
 /// mark is final and would lose a valid envelope.
-fn is_transient(code: PgSqlErrorCode) -> bool {
+pub(crate) fn is_transient(code: PgSqlErrorCode) -> bool {
     use PgSqlErrorCode::*;
     matches!(
         code,
@@ -91,6 +91,14 @@ fn is_transient(code: PgSqlErrorCode) -> bool {
             | ERRCODE_DISK_FULL
             | ERRCODE_OUT_OF_MEMORY
     )
+}
+
+/// The error report of a caught error.
+pub(crate) fn report_of(cause: &CaughtError) -> &ErrorReportWithLevel {
+    match cause {
+        CaughtError::PostgresError(report) | CaughtError::ErrorReport(report) => report,
+        CaughtError::RustPanic { ereport, .. } => ereport,
+    }
 }
 
 /// One claimed inbox row, decoded and ready to apply.
@@ -108,22 +116,51 @@ struct Claimed {
 #[pg_extern]
 fn ledger_staging_drain(p_limit: i32) -> i64 {
     let limit = i64::from(p_limit.max(1));
+    apply_claimed(
+        "(retry_at IS NULL OR retry_at <= clock_timestamp()) \
+         ORDER BY id FOR UPDATE SKIP LOCKED LIMIT $1",
+        limit.into(),
+    )
+    .0
+}
 
+/// Post every pending entry with a date up to the end of the period, for the close.
+/// Returns the number of posted entries.
+///
+/// It waits for the entries that a worker has in hand, and it does not wait for
+/// `retry_at`. A posted entry can make a waiting one possible, so it goes round
+/// again until a round posts nothing. The period is pending close, so no entry
+/// joins them.
+pub(crate) fn post_entries_through(period_end: &str) -> i64 {
+    let mut posted = 0;
+    loop {
+        let (_, done) = apply_claimed(
+            "posted_at < (($1::date + 1)::timestamp AT TIME ZONE 'UTC') ORDER BY id FOR UPDATE",
+            period_end.to_string().into(),
+        );
+        if done == 0 {
+            return posted;
+        }
+        posted += done;
+    }
+}
+
+/// Claim the pending rows that `which` selects, apply each in a subtransaction, and
+/// mark the outcome. Returns the number of claimed rows and of posted ones.
+fn apply_claimed(which: &str, arg: pgrx::datum::DatumWithOid<'_>) -> (i64, i64) {
     // 1. Claim. posted_at travels as epoch microseconds (dependency-free
     //    round-trip; the apply re-renders RFC3339 for the CTE casts).
     let raw: Vec<(i64, String, i64, i64, serde_json::Value)> =
         Spi::connect_mut(|client| -> Result<_, pgrx::spi::Error> {
             let mut table = client.update(
-                "SELECT id, trx_type::text, source_id, \
-                        (extract(epoch FROM posted_at) * 1000000)::bigint, lines \
-                   FROM ledger_inbox \
-                  WHERE status = 'pending' \
-                    AND (retry_at IS NULL OR retry_at <= clock_timestamp()) \
-                  ORDER BY id \
-                    FOR UPDATE SKIP LOCKED \
-                  LIMIT $1",
+                format!(
+                    "SELECT id, trx_type::text, source_id, \
+                            (extract(epoch FROM posted_at) * 1000000)::bigint, lines \
+                       FROM ledger_inbox WHERE status = 'pending' AND {which}"
+                )
+                .as_str(),
                 None,
-                &[limit.into()],
+                &[arg],
             )?;
             let mut out = Vec::new();
             while let Some(row) = table.next() {
@@ -145,7 +182,7 @@ fn ledger_staging_drain(p_limit: i32) -> i64 {
         });
 
     if raw.is_empty() {
-        return 0;
+        return (0, 0);
     }
     let claimed_count = raw.len() as i64;
 
@@ -197,10 +234,7 @@ fn ledger_staging_drain(p_limit: i32) -> i64 {
                 // Before any re-raise: a caller's own exception block rolls
                 // back exactly one level, which must be its own.
                 subtx_rollback(sub);
-                let report = match &cause {
-                    CaughtError::PostgresError(report) | CaughtError::ErrorReport(report) => report,
-                    CaughtError::RustPanic { ereport, .. } => ereport,
-                };
+                let report = report_of(&cause);
                 if is_transient(report.sql_error_code()) {
                     cause.rethrow();
                 }
@@ -216,6 +250,8 @@ fn ledger_staging_drain(p_limit: i32) -> i64 {
             }
         }
     }
+
+    let done_count = done_ids.len() as i64;
 
     // 4. Record outcomes (same tx as the ledger writes).
     Spi::connect_mut(|client| -> Result<(), pgrx::spi::Error> {
@@ -262,5 +298,5 @@ fn ledger_staging_drain(p_limit: i32) -> i64 {
         )
     });
 
-    claimed_count
+    (claimed_count, done_count)
 }

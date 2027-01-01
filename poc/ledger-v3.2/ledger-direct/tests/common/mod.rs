@@ -514,8 +514,40 @@ pub async fn create_period(pool: &PgPool, id: i64, start: &str, end: &str) {
     .expect("insert accounting_period");
 }
 
-/// Call ledger_close_period; returns its JSONB close report.
+/// Close a period, also the first step that makes it pending close. Returns the
+/// report of the step after that.
 pub async fn close_period(pool: &PgPool, id: i64, actor: &str, force: bool) -> Value {
+    let report = close_step(pool, id, actor, force).await;
+    if report["step"] != serde_json::json!("pending") {
+        return report;
+    }
+    assert_eq!(report["state"], serde_json::json!("closing"), "{report}");
+    close_step(pool, id, actor, force).await
+}
+
+/// Close a period with a running feed: call until the period is closed, or until
+/// something other than the feed stops the close.
+pub async fn close_with_feed(
+    pool: &PgPool,
+    consumer: &ledger_feed::FeedConsumer,
+    id: i64,
+    force: bool,
+) -> Value {
+    for _ in 0..20 {
+        ingest_until_current(pool, consumer).await;
+        let report = close_step(pool, id, "closer", force).await;
+        let next = report["state"] == serde_json::json!("closing")
+            && (report["step"] != serde_json::json!("gate")
+                || report["gate"]["feed"]["current"] == serde_json::json!(false));
+        if !next {
+            return report;
+        }
+    }
+    panic!("the close of period {id} does not end");
+}
+
+/// One call of ledger_close_period.
+pub async fn close_step(pool: &PgPool, id: i64, actor: &str, force: bool) -> Value {
     sqlx::query_scalar::<_, Value>("SELECT ledger_close_period($1, $2, $3)")
         .bind(id)
         .bind(actor)

@@ -41,12 +41,10 @@ async fn recorded(pool: &PgPool, line: i64) -> i64 {
         .unwrap()
 }
 
-async fn close_error(pool: &PgPool, period: i64) -> sqlx::Error {
-    sqlx::query_scalar::<_, Value>("SELECT ledger_close_period($1, 'test', true)")
-        .bind(period)
-        .fetch_one(pool)
-        .await
-        .expect_err("the close must fail")
+async fn close_error(pool: &PgPool, period: i64) -> String {
+    let report = close_period(pool, period, "test", true).await;
+    assert_eq!((&report["closed"], &report["state"]), (&json!(false), &json!("open")), "{report}");
+    report["error"].as_str().unwrap_or_else(|| panic!("no error: {report}")).to_string()
 }
 
 fn text<T: std::fmt::Debug>(res: Result<T, sqlx::Error>, code: &str) -> String {
@@ -243,10 +241,10 @@ async fn a_circle_stops_the_engine_until_the_range_changes() {
     // The close names the pools, and force does not help.
     let report = close_period(&pool, 1, "test", false).await;
     assert_eq!(report["closed"], json!(false));
+    assert_eq!(report["state"], json!("open"), "a person must end the circle");
     assert_eq!(report["gate"]["circles"].as_array().unwrap().len(), 2, "{report}");
     let e = close_error(&pool, 1).await;
-    assert_eq!(sqlstate(&e), "55000");
-    assert!(e.to_string().contains("TransferCircle"), "{e}");
+    assert!(e.contains("TransferCircle"), "{e}");
 
     // Days 3 and 4 share a range of two days, so the circle stays. A range of one
     // day separates them.

@@ -11,11 +11,6 @@
 //! - `--pause-workers A..B` stalls the recalc workers: G1 stays low
 //!   (advance-on-ingestion, D8) while G2a/b/c climb — the valuation-staleness
 //!   axis. Resuming must converge (drain catches up).
-//! - `--midrun-close-at T` runs an unforced `ledger_close_period` INSIDE A
-//!   ROLLED-BACK TRANSACTION at offset T: a dry-run gate probe that records
-//!   the per-pool lag report (G2a) and the G2b gross-value bound without
-//!   mutating period state. Advisory locks are xact-scoped, so the rollback
-//!   releases them.
 //!
 //! After load: quiesce (feed idle + queue empty + floors clear, bounded — a
 //! livelock fails the run), verify at settled state, close the period for
@@ -56,7 +51,6 @@ pub struct SoakCfg {
     pub drain_batch: i32,
     pub pause_workers: Option<(u64, u64)>,
     pub pause_feed: Option<(u64, u64)>,
-    pub midrun_close_at: Option<u64>,
     pub gauge_interval_ms: u64,
     pub quiesce_timeout: Duration,
     pub out_dir: std::path::PathBuf,
@@ -80,7 +74,6 @@ pub struct SoakReport {
     pub staging: Option<LoadOutcome>,
     pub workers: WorkerTally,
     pub gauges: GaugeSummary,
-    pub midrun_close_probe: Option<Value>,
     pub quiesce_secs: f64,
     pub verify_settled: VerifyReport,
     pub close_report: Value,
@@ -235,13 +228,9 @@ pub async fn run_soak(cfg: SoakCfg) -> Result<SoakReport, String> {
         }));
     }
 
-    // ── controller: pause windows + the dry-run close probe ──────────────
-    let midrun_probe: Arc<tokio::sync::Mutex<Option<Value>>> =
-        Arc::new(tokio::sync::Mutex::new(None));
+    // ── controller: pause windows ─────────────────────────────────────────
     let controller = {
-        let pool = pool.clone();
         let cfg2 = cfg.clone();
-        let probe_slot = midrun_probe.clone();
         let feed_pause = feed_pause_tx.clone();
         let worker_pause = worker_pause_tx.clone();
         tokio::spawn(async move {
@@ -254,9 +243,6 @@ pub async fn run_soak(cfg: SoakCfg) -> Result<SoakReport, String> {
             if let Some((a, b)) = cfg2.pause_workers {
                 events.push((a, "worker_pause"));
                 events.push((b, "worker_resume"));
-            }
-            if let Some(t) = cfg2.midrun_close_at {
-                events.push((t, "close_probe"));
             }
             events.sort();
             for (at, what) in events {
@@ -281,23 +267,6 @@ pub async fn run_soak(cfg: SoakCfg) -> Result<SoakReport, String> {
                     "worker_resume" => {
                         println!("soak: resuming recalc workers @{at}s");
                         let _ = worker_pause.send(false);
-                    }
-                    "close_probe" => {
-                        println!("soak: dry-run close probe @{at}s (rolled back)");
-                        let probe = async {
-                            let mut tx = pool.begin().await.ok()?;
-                            let report: Value = sqlx::query_scalar(
-                                "SELECT ledger_close_period($1, 'soak-dry-run', false)",
-                            )
-                            .bind(PERIOD_ID)
-                            .fetch_one(&mut *tx)
-                            .await
-                            .ok()?;
-                            tx.rollback().await.ok()?;
-                            Some(report)
-                        }
-                        .await;
-                        *probe_slot.lock().await = probe;
                     }
                     _ => unreachable!(),
                 }
@@ -464,12 +433,28 @@ pub async fn run_soak(cfg: SoakCfg) -> Result<SoakReport, String> {
     }
 
     // ── the real close (unforced — the gate must pass at quiesce) ────────
-    let close_report: Value =
-        sqlx::query_scalar("SELECT ledger_close_period($1, 'ledger-bench', false)")
+    // The first call makes the period pending close, and a call that posts queued
+    // entries ends there. The feed must deliver both before the next call.
+    let mut close_report = Value::Null;
+    for _ in 0..10 {
+        loop {
+            let report = closing_consumer
+                .ingest_once(10_000)
+                .await
+                .map_err(|e| format!("pre-close feed catch-up: {e}"))?;
+            if report.messages == 0 {
+                break;
+            }
+        }
+        close_report = sqlx::query_scalar("SELECT ledger_close_period($1, 'ledger-bench', false)")
             .bind(PERIOD_ID)
             .fetch_one(&pool)
             .await
             .map_err(|e| format!("close: {e}"))?;
+        if close_report["state"] != json!("closing") {
+            break;
+        }
+    }
 
     let verify_post_close = run_verify(&pool, true, true, Some(acked))
         .await
@@ -509,7 +494,6 @@ pub async fn run_soak(cfg: SoakCfg) -> Result<SoakReport, String> {
             .await
             .map_err(|e| format!("re-close: {e}"))?;
 
-    let midrun_close_probe = midrun_probe.lock().await.take();
     let passed = verify_settled.ok()
         && verify_post_close.ok()
         && close_report["closed"] == json!(true)
@@ -526,7 +510,6 @@ pub async fn run_soak(cfg: SoakCfg) -> Result<SoakReport, String> {
         staging: staging_out,
         workers: worker_tally,
         gauges: gauge_summary,
-        midrun_close_probe,
         quiesce_secs,
         verify_settled,
         close_report,

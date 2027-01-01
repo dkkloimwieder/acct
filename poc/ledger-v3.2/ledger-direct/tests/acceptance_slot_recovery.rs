@@ -362,20 +362,15 @@ async fn a_close_that_discovers_the_divergence_itself_aborts_by_name() {
     assert_eq!(count(&pool, "SELECT count(*) FROM recalc_escalations").await, 0);
 
     create_period(&pool, 2, "2026-07-12", "2026-07-31").await;
-    let err = sqlx::query_scalar::<_, serde_json::Value>(
-        "SELECT ledger_close_period(2, 'closer', true)",
-    )
-    .fetch_one(&pool)
-    .await
-    .unwrap_err();
-    assert_eq!(sqlstate(&err), "55000", "not an anonymous internal error: {err}");
-    let text = format!("{err}");
+    let report = close_period(&pool, 2, "closer", true).await;
+    assert_eq!(report["step"], json!("close"), "{report}");
+    let text = report["error"].as_str().unwrap();
     assert!(text.contains("RecalcHalted"), "{text}");
     assert!(text.contains(&format!("pool {}", f.pool_id)), "names the pool: {text}");
     assert!(text.contains("ledger_reopen_period"), "names the exit: {text}");
-    // The abort is atomic: the close raised, so nothing it did survives —
-    // not the stamp, not `closing`, not the sweep's GL. The escalation row
-    // rolls back with it too, which is why the ERROR has to carry the facts.
+    // The abort is atomic: nothing of the last steps survives — not the stamp,
+    // not the sweep's GL. The escalation row rolls back with it too, which is why
+    // the error has to carry the facts.
     assert_eq!(period_state(&pool, 2).await.0, "open", "no partial close");
     assert_eq!(count(&pool, "SELECT count(*) FROM recalc_escalations").await, 0);
 

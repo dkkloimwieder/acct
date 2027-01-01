@@ -1,8 +1,10 @@
 # Order in the staging queue: research and options
 
 Status: 1A and 2A are built (`acct-zrju.3`). See `design-v3.2.md` sections 3.1 and 3.3. The owner decided 1A earlier, in
-Q3b and in the rules for negative stock. Options 2A and 3A are assumptions, because the owner did not answer those
-questions. 3A is not built (`acct-1vur.18`). The problem below describes the code before this change.
+Q3b and in the rules for negative stock. Option 2A is an assumption, because the owner did not answer that
+question. For decision 3, the owner chose a better order than 3A (`acct-1vur.18`): first the period becomes pending close
+and takes no new entry, then the close posts the queue, and then it closes. An entry that cannot post still stops the
+close, as in 3A. See `design-v3.2.md` section 7.1. The problem below describes the code before these changes.
 Tasks: `acct-zrju.3`, and `acct-1vur.18` for the closed period.
 
 ## The problem

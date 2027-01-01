@@ -1,7 +1,7 @@
 # design-v3.2: cost-ledger spec-of-record — the surviving architecture
 
 > **Status: spec-of-record.** This describes the v3.2 costing plane **as built** on `main` through
-> migration `0045` (see §2 for the migration high-water mark) and the `acct-1vur` hardening lane. It is
+> migration `0047` (see §2 for the migration high-water mark) and the `acct-1vur` hardening lane. It is
 > the authoritative description of the costing plane; the code is the implementation of this document,
 > not the other way round. Authoring work item: `acct-476a.1`.
 >
@@ -107,13 +107,15 @@ as new migrations, never as edits.
 | `0036` | Average cost adjustment | `trx_line.value_amount`: the value of a manual adjustment. Adds `unapplied_value` and `unapplied_trx_line_id` to `pool_settlement`. See §5.1c |
 | `0037` | Range in days | `average_cost_range.range_days`: a range is any number of days from the start of the accounting period, or the full period. Replaces the calendar day and week of `0035`. See §5.1c |
 | `0038` | Transfer receipt cost | `trx_line.shipment_line_id`: the shipment that a transfer receipt receives. `transfer_receipt_value()`: the share of the shipment cost that a receipt carries. Adds `circle_trx_line_id` to `pool_settlement` and the view `transfer_circles`. See §5.1d |
-| `0039` | Range change while closing | The range of an item can change from the first day of a period in state `closing`, which still takes entries. See §5.1d |
+| `0039` | Range change while closing | The range of an item can change from the first day of a period in state `closing`. The close recalculates with the new range. See §5.1d |
 | `0040` | Standard cost history | `standard_cost` keeps every standard cost with its start in `start_at`, and it is append-only. `standard_cost_at(sku_id, location_id, at)`: the cost that is valid at a time. A later standard cost needs its revaluation trx. The date guard of `0033` also covers the event `revaluation`. See §5.1e |
 | `0041` | Receipt value and stock unit | `sku.stock_unit`: the name of the unit of every quantity. It cannot change after the first entry. `trx_line.value_amount` also holds the total value of every receipt. `cost_layer_consumption.value` replaces its `unit_cost`. See §3.4 |
 | `0042` | Period reopen | `accounting_period_reopening`: one record for each reopen, with the actor, the reason and the close that it undoes. The transition guard permits `closed → open` only with that record, and only for the latest closed period. `recalc_escalations` names the function. See §7.5 |
 | `0043` | New periods | Rejects a new period that starts at or before the closed-period frontier. The transition guard also rejects an update that moves the dates together with the state. See §7.2 |
 | `0044` | Waiting entries | `ledger_inbox.retry_at`: the time of the next attempt for an entry that waits for a specific unit. See §3.1 |
 | `0045` | Negative stock | `negative_pools`: the pools with negative stock. See §9 |
+| `0046` | Pending close | A period in state `closing` takes no new entry, and it can go back to `open`. `ledger_cancel_close()`. See §7.1 |
+| `0047` | Entries that cannot post | `ledger_inbox_retry()`, `ledger_inbox_dismiss()` and the status `dismissed`. See §3.1 |
 
 Two schema properties are load-bearing rather than incidental:
 
@@ -190,6 +192,11 @@ takes the unit out cannot post before that receipt. A receipt cannot post while 
 queue, such an entry stays `pending`, and `error` holds the reason. The drain claims it again after `retry_at`. The
 pause is the age of the entry, from one second up to one minute. Other entries continue. The direct path raises
 `23000` instead, because its caller sees the error.
+
+**A person decides about a failed entry** (`acct-1vur.18`). `ledger_inbox_retry(id)` puts a failed entry back in the
+queue after a correction of its cause. `ledger_inbox_dismiss(id, actor, reason)` gives up an entry that failed or waits.
+The row stays, with the name and the reason. An entry with a closed date never gets into the queue, so its sender sees
+the error at once. An entry that is not posted stops the close of its period (§7.1).
 
 **The order in which workers apply entries does not matter.** Two workers can apply the entries of one pool in any
 order, and goods can leave before someone records their receipt. FIFO, LIFO and WAC get their final cost from the
@@ -370,6 +377,8 @@ has no `value`. A line with an unknown field fails, so an old `unit_cost` cannot
 - `ledger_recalc_step()` — one claim-driven recalc worker tick (§5).
 - `ledger_settle_pool(pool_id)` — on-demand: drain one pool to its stream head synchronously.
 - `ledger_close_period(period_id, actor, force) → report` — see §7.
+- `ledger_cancel_close(period_id) → boolean` — stops a pending close. See §7.1.
+- `ledger_inbox_retry(id)`, `ledger_inbox_dismiss(id, actor, reason)` — see §3.1.
 - `ledger_reopen_period(period_id, actor, reason) → report` — see §7.5.
 - `ledger_change_standard_cost(sku_id, location_id, unit_cost, start_at) → standard_cost.id` — see §5.1e.
   `start_at` is RFC3339 text.
@@ -856,14 +865,44 @@ is what repairs it — recorded as an **escalation path** (§7), not an unfinish
 
 ## 7. Close
 
-`ledger_close_period(period_id, actor, force)` is **one transaction**. Under alt C the mid-period GL
+`ledger_close_period(period_id, actor, force)` takes two or more calls, and each call is one transaction. The caller calls
+again while the report has the state `closing`. The field `step` names the step that ended a call. Under alt C the mid-period GL
 for FIFO/LIFO pools is qty-only and the engine's authoritative valuation lands continuously, so close
 is a **consistency gate plus a finalize stamp** — not an adjustment storm.
 
 The period boundary convention is used identically by the admission guards, the gate, and the sweep: a
 period covers `posted_at ∈ [start_date, end_date + 1)`, with the bounds pinned to UTC (`0024`).
 
-### 7.1 The four phases
+### 7.1 The steps
+
+Owner decision, `acct-1vur.18`: first the period becomes pending close, then the close posts the queue, and then it closes.
+
+**Pending close (`step: pending`).** The first call changes the period from `open` to `closing` and ends. From then on, no
+caller can submit an entry with a date in or before the period. This applies to the direct path, to `ledger_inbox` and to a
+change of a standard cost (`PeriodClosing:`, SQLSTATE `55000`, `0046`). The next period takes entries. A caller can be
+in the middle of a save at that moment, and its entry passed the test while the period was open. So the change waits
+for the sentinel `(32022, 0)`, which every such save holds until its commit. The call ends there because other sessions
+see the new state only after the commit.
+
+**The queue (`step: queue`).** The next call posts every pending entry of `ledger_inbox` with a date up to the period end.
+It waits for the entries that a worker has in hand. It goes round again while a round posts something, because a
+receipt can make a waiting specific unit possible. No entry can follow, so this is every entry of the period. If it
+posted something, the call ends with the state `closing`, because the feed must deliver the new entries first.
+
+**When a person is needed, the period goes back to `open`.** Otherwise the block also stops the correction. These are the
+cases, and `force` changes none of them:
+
+- an entry of the queue that failed or still waits (`not_posted` lists it)
+- negative stock at the period end
+- a halted pool
+- a circle of transfers that the engine recorded
+- any error in the last steps, which the report gives in `error`. A lock conflict is not such an error. It is raised, and
+  the caller calls again.
+
+A lag of the feed or of the engine leaves the period `closing`. `ledger_cancel_close(period_id)` stops a pending close. A
+period cannot go from `open` to `closed` directly, because that skips the queue.
+
+A call for a `closing` period with an empty queue does the phases below.
 
 **1. Closer mutex.** Advisory `(32021, 0)` exclusive serializes every close and every reopen (§7.5). Re-closing
 a closed period returns an `already_closed` no-op report — close is idempotent. **Periods close in
@@ -883,8 +922,8 @@ settlement guard.
   in the dirty set. `close_gate_config.feed_required` (default `TRUE`) governs; `FALSE` waives the leg
   for feedless fixtures. It is a **stored policy rather than a call argument** deliberately: the waiver
   should be a visible, auditable property of the database, not a flag a caller passes by habit.
-  **Force does not bypass this arm** — a forced close still returns the gate-fail report and marks the
-  period `closing`.
+  **Force does not bypass this arm** — a forced close still returns the gate-fail report, and the period
+  stays `closing`.
 - **Halt.** Any pool carrying an unresolved escalation (§7.3) fails the gate by name. **Force does not
   bypass this arm either**; the fold force promises to pay is exactly the one that is blocked.
 
@@ -901,8 +940,7 @@ So **three of the four arms are force-proof**, and only the drain arm yields. `0
 feed leg "the only non-bypassable arm" — true when written, before the halt arm existed; that
 migration is applied and therefore immutable, so this section is the authority, as §4.1 is for `0006`.
 
-A gate failure without `force` marks the period `closing` — *draining, not frozen*: appends continue,
-and the caller re-invokes — and returns the per-pool lag plus the G2b gross-value magnitude, so no
+A gate failure returns the per-pool lag plus the G2b gross-value magnitude, so no
 forced close is ever silent about the size of the move it would emit.
 
 **3. Drain and sweep.** **Force never skips the fold** — it pays the remainder synchronously, because
@@ -947,7 +985,7 @@ plus two table constraints (`0021`), rather than checks in the entry points:
 - **The monotonic frontier (`0022`).** Coverage has holes — dates before the first period, and gaps
   between periods, which `0021` deliberately permits. So admission is reframed: once any period is
   closed, **nothing physical may land at or before `max(end_date) FILTER (state = 'closed')`**,
-  covered or not. `closing` does not raise the frontier. The frontier is what makes gaps safe, which
+  covered or not. `closing` does not raise the frontier, but callers cannot submit into that period (§7.1). The frontier is what makes gaps safe, which
   is why abutment is not required.
 - **Structural integrity (`0021`).** Inverted bounds would make a period cover nothing — silently
   disabling its guards — and overlapping periods would let one date be simultaneously frozen and
@@ -966,7 +1004,7 @@ plus two table constraints (`0021`), rather than checks in the entry points:
   frontier. See §3a.
 - **Append-only (`0023`).** `UPDATE`/`DELETE` are rejected on `trx_line`, `posting_line`,
   `cost_settlement`, `cost_layer_consumption` (`AppendOnly:`, SQLSTATE `55006`), and
-  `accounting_period` transitions are confined to exactly `open → closing`, `open → closed`,
+  `accounting_period` transitions are confined to exactly `open → closing`, `closing → open`,
   `closing → closed`, and the recorded reopen of `0042` (§7.5). Closed rows reject every other update — including audit touch-ups — and deletion,
   because the frontier is monotonic *only* under the close API: a free `closed → open` lowers it wholesale,
   and extending a closed `end_date` swallows unsettled events above it. A consequence kept
@@ -1073,7 +1111,7 @@ database.
 | Acceptance — core (`ledger-direct`) | `acceptance_direct_methods`, `acceptance_staging_drain`, `acceptance_recalc_engine` (14 cases), `acceptance_recalc_stale_claim` (two deterministic multi-session interleavings), `acceptance_recalc_backpressure` (7 cases), `acceptance_close_period` (20 cases), `acceptance_average_range` (9 cases), `acceptance_transfer` (11 cases), `acceptance_standard_cost` (11 cases), `acceptance_receipt_value` (4 cases), `acceptance_reopen_period` (5 cases) |
 | Acceptance — hardening (`ledger-direct`) | `acceptance_period_admission` (11 cases: overlap/inversion rejected, no new period at or before the frontier, gaps allowed, both uncovered-date holes closed, the frontier tracking the greatest closed `end_date`, and a two-session interleaving pinning the sentinel interlock), `acceptance_append_only` (6), `acceptance_timezone_independence`, `acceptance_posted_at_contract` (5), `acceptance_slot_recovery` |
 | Acceptance (`ledger-feed`) | `acceptance_feed_ingest` (10 cases) |
-| Property | `property_ledger_submit_trx`, `property_ledger_staging_drain` (100-case drain-vs-direct equivalence), `property_recalc_engine` (**R1–R12**), `property_close_period` (**C1–C12**), `property_average_range` (**A1–A4**), `property_transfer` (**X1–X6**), `property_standard_cost` (**S1–S4**), `property_backpressure`, `property_feed_ingest` |
+| Property | `property_ledger_submit_trx`, `property_ledger_staging_drain` (100-case drain-vs-direct equivalence), `property_recalc_engine` (**R1–R12**), `property_close_period` (**C1–C13**), `property_average_range` (**A1–A4**), `property_transfer` (**X1–X6**), `property_standard_cost` (**S1–S4**), `property_backpressure`, `property_feed_ingest` |
 | At scale | `ledger-bench soak` (whole architecture concurrently, then quiesce → verify → close → immutability probes), `ledger-bench verify` (**V1–V7** conservation + at-quiesce oracle equivalence + the drift distribution), `scripts/soak.sh`, `scripts/slo-sweep.sh` |
 
 **The correctness anchor** is unchanged from the PoC line: the engine's output is validated equal to a
@@ -1085,8 +1123,7 @@ scheduler, checkpoint, and cadence optimization is measured against that replay,
 receipt-cost-volatility knob (`low`/`med`/`high`/`trend`) and a backdated-event injector
 (`--backdate-pct`, `--backdate-window-secs`) that makes business order diverge from commit order at a
 controlled rate — the exact R-2 breaking input. `--pause-workers` / `--pause-feed` demonstrate the
-two-gauge separation; `--midrun-close-at` runs an unforced close inside a rolled-back transaction as a
-non-mutating gate probe.
+two-gauge separation.
 
 **Two at-scale findings the small-case nets could not reach** are recorded in `bench/soak-results.md`:
 the re-cost write amplification that filled a disk (§4 — which motivated backpressure and remains the

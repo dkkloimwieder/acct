@@ -40,6 +40,8 @@
 //!   C12 calendar — after any sequence of new periods, closes and reopens, every
 //!       period that is not closed starts after the frontier, and the earliest of
 //!       them can close
+//!   C13 queue — every entry that waited in ledger_inbox for the period is posted or
+//!       dismissed when the period closes, and the next period's entries stay
 
 mod common;
 
@@ -59,6 +61,10 @@ const AVERAGE_RANGES: [&str; 5] = ["moving", "1", "3", "7", "period"];
 enum Op {
     Receipt { pool_idx: usize, ts_idx: usize, qty: i64, value: i64 },
     Deplete { pool_idx: usize, ts_idx: usize, qty: i64 },
+    /// Put a receipt (a positive quantity) or a depletion into ledger_inbox. Pool 9
+    /// does not exist, so its entry fails.
+    Queue { pool: i64, ts_idx: usize, qty: i64, value: i64 },
+    Drain { limit: i32 },
     Ingest,
     Step,
     CrashStep,
@@ -70,6 +76,14 @@ fn op_strategy(n_pools: usize) -> impl Strategy<Value = Op> {
             .prop_map(|(p, t, qty, value)| Op::Receipt { pool_idx: p, ts_idx: t, qty, value }),
         3 => (0..n_pools, 0..TS_GRID.len(), 1i64..=50)
             .prop_map(|(p, t, qty)| Op::Deplete { pool_idx: p, ts_idx: t, qty }),
+        3 => (0..n_pools, 0..TS_GRID.len(), prop_oneof![-50i64..=-1, 1i64..=40], 0i64..=9_000, 0..12u32)
+            .prop_map(|(p, ts_idx, qty, value, bad)| Op::Queue {
+                pool: if bad == 0 { 9 } else { p as i64 + 1 },
+                ts_idx,
+                qty,
+                value,
+            }),
+        1 => (1i32..4).prop_map(|limit| Op::Drain { limit }),
         2 => Just(Op::Ingest),
         2 => Just(Op::Step),
         1 => Just(Op::CrashStep),
@@ -126,6 +140,33 @@ async fn close_and_check(
     n_pools: usize,
     fix_id: i64,
 ) {
+    // C13 — the close posts the queue, and only a wrong entry stops it.
+    let mut report = close_with_feed(pool, consumer, 1, true).await;
+    if report["step"] == json!("queue") {
+        for entry in report["not_posted"]["entries"].as_array().unwrap() {
+            assert!(entry["error"].as_str().unwrap().contains("pool_id=9"), "C13 {report}");
+            sqlx::query("SELECT ledger_inbox_dismiss($1, 'prop', 'no such pool')")
+                .bind(entry["id"].as_i64().unwrap())
+                .execute(pool)
+                .await
+                .unwrap();
+        }
+        report = close_with_feed(pool, consumer, 1, true).await;
+    }
+    let wrong: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM ledger_inbox i \
+          WHERE CASE WHEN posted_at < '2026-07-12T00:00:00+00:00' \
+                     THEN (SELECT count(*) FROM trx t \
+                            WHERE (t.trx_type, t.source_id) = (i.trx_type, i.source_id)) \
+                          <> CASE status WHEN 'done' THEN 1 WHEN 'dismissed' THEN 0 END \
+                          OR status IN ('pending', 'failed') \
+                     ELSE status = 'dismissed' END",
+    )
+    .fetch_one(pool)
+    .await
+    .unwrap();
+    assert_eq!(wrong, 0, "C13 an entry of the period is not posted");
+
     // C8 — negative at the period end: force refuses, in-period receipts fix it.
     let negative: Vec<(i64, i64)> = sqlx::query_as(
         "SELECT pool_id, sum(qty)::bigint FROM trx_line \
@@ -137,22 +178,17 @@ async fn close_and_check(
     .await
     .unwrap();
     if !negative.is_empty() {
-        ingest_until_current(pool, consumer).await;
-        let refused = close_period(pool, 1, "prop", true).await;
+        let refused = report;
         assert_eq!(refused["closed"], json!(false), "C8 forced close refuses: {refused}");
+        assert_eq!(refused["state"], json!("open"), "C8 a receipt must be possible");
         let named: Vec<Value> =
             negative.iter().map(|(pid, qty)| json!({"pool_id": pid, "qty": qty})).collect();
         assert_eq!(refused["gate"]["negative"], json!(named), "C8 names the negative pools");
         for &(pid, qty) in &negative {
             receipt_at(pool, pid, fix_id + pid, T14, -qty, 77).await;
         }
+        report = close_with_feed(pool, consumer, 1, true).await;
     }
-
-    // The unforced attempt may itself have written WAL (the `closing` stamp),
-    // which leaves the slot behind the next gate's captured LSN — the feed
-    // must be current for every close, not just the first (0020).
-    ingest_until_current(pool, consumer).await;
-    let report = close_period(pool, 1, "prop", true).await;
     assert_eq!(report["closed"], json!(true), "forced close closes: {report}");
 
     for p in 0..n_pools {
@@ -254,6 +290,27 @@ async fn run_case(
                 )
                 .await;
             }
+            Op::Queue { pool: pid, ts_idx, qty, value } => {
+                let (trx_type, entry) = if qty > 0 {
+                    ("po_receipt", value_line(pid, "po_receipt_line", qty, value))
+                } else {
+                    ("inv_adjustment", line(pid, "inv_adjustment_line", qty, 0))
+                };
+                sqlx::query(
+                    "INSERT INTO ledger_inbox (trx_type, source_id, posted_at, lines) \
+                     VALUES ($1::trx_type, $2, $3::timestamptz, $4)",
+                )
+                .bind(trx_type)
+                .bind(source_id)
+                .bind(TS_GRID[ts_idx])
+                .bind(json!([entry]))
+                .execute(pool)
+                .await
+                .expect("the queue takes an entry of an open period");
+            }
+            Op::Drain { limit } => {
+                drain(pool, limit).await;
+            }
             Op::Ingest => {
                 consumer.ingest_once(10_000).await.expect("feed ingest");
             }
@@ -277,10 +334,11 @@ async fn run_case(
     // current (the documented close premise, G1 healthy): the gate reads the
     // floor/frontier state only the feed maintains, so a backdated event
     // whose delivery is still in the slot would be invisible to it. ────────
-    ingest_until_current(pool, &consumer).await;
-    let unforced = close_period(pool, 1, "prop", false).await;
-    if unforced["closed"] == json!(false) {
-        assert_eq!(unforced["state"], json!("closing"), "gate-fail persists closing");
+    let unforced = close_with_feed(pool, &consumer, 1, false).await;
+    if unforced["step"] == json!("gate") {
+        let negative = unforced["gate"]["negative"] != json!([]);
+        let state = if negative { "open" } else { "closing" };
+        assert_eq!(unforced["state"], json!(state), "{unforced}");
         // A blocked gate always names its cause: per-pool drain lag, negative
         // pools, or the feed-currency leg (0020) reporting why the slot is not
         // current.

@@ -3,8 +3,28 @@
 //!
 //! Under alt C the mid-period GL for FIFO/LIFO pools is qty-only; recalc's
 //! authoritative valuation lands continuously and close is a consistency gate
-//! plus a finalize stamp, not an adjustment storm (recalc-e §1). One call to
-//! `ledger_close_period(period_id, actor, force)` is one transaction:
+//! plus a finalize stamp, not an adjustment storm (recalc-e §1). Each call of
+//! `ledger_close_period(period_id, actor, force)` is one transaction, and a close
+//! takes two or more calls. The caller calls again while the report has the state
+//! `closing`. The field `step` of the report names the step that ended the call:
+//!
+//! - `pending` — the first call only makes the period pending close (`closing`).
+//!   Other sessions see that after the commit. From then on, a caller cannot
+//!   submit an entry with a date in or before the period (0046). The transition
+//!   waits for the entries that are being saved at that time.
+//! - `queue` — the call posted the entries of the period that were waiting in
+//!   `ledger_inbox`. The feed must deliver them before the gate can pass. No
+//!   entry can follow them, so the queue has no entry of this period after that.
+//! - `gate` — the gate did not pass.
+//! - `close` — the last steps failed. `error` has the message.
+//!
+//! If a person must correct something first, the period goes back to `open`, so
+//! that it takes entries again. The cases are an entry that the ledger cannot
+//! post, negative stock, a halted pool, a circle of transfers, and every error of
+//! the last steps. A lag of the feed or of the engine leaves the period
+//! `closing`, and `ledger_cancel_close()` ends the wait.
+//!
+//! The steps of a call that closes:
 //!
 //! 1. **Closer mutex** — advisory `(32021, 0)` exclusive serializes every
 //!    close and every reopen. Re-closing a closed period returns an
@@ -16,8 +36,7 @@
 //! 2. **Recalc-drain gate** (recalc-e §3, (c)'s G2a scoped to the period):
 //!    over recalculated pools (fifo, lifo, wac) with physical activity at or before the period
 //!    end, no unsettled physical event ≤ end-of-period and no recost floor
-//!    ≤ end-of-period. Gate fail without `force` marks the period `closing`
-//!    (appends continue — closing means draining, not frozen) and returns the
+//!    ≤ end-of-period. Gate fail without `force` returns the
 //!    per-pool lag + the G2b gross-value magnitude so no forced close is
 //!    silent (recalc-e §6); the caller re-invokes.
 //! 3. **Drain + sweep** (recalc-e §5/§6). Force never SKIPS the fold — there is
@@ -112,6 +131,9 @@
 use pgrx::prelude::*;
 use serde_json::{json, Value};
 
+use crate::drain::{
+    is_transient, post_entries_through, report_of, subtx_begin, subtx_release, subtx_rollback,
+};
 use crate::ledger_error_map;
 use crate::recalc::{
     circle_json, claim_pool, drain_pool_to_head, escalated_pools, lock_all_items, lock_item,
@@ -154,6 +176,8 @@ struct GatePool {
     floor_pending: bool,
     /// The last pass stopped at a circle of transfers.
     circle: bool,
+    /// The pool waits for a pass.
+    queued: bool,
 }
 
 impl GatePool {
@@ -194,6 +218,24 @@ fn ledger_close_period(period_id: i64, actor: &str, force: bool) -> pgrx::JsonB 
         }));
     }
     reject_out_of_order(period_id);
+    if period.state == "open" {
+        // The guard of 0046 waits for the entries that are being saved. Other
+        // sessions see the new state only after this call commits, so the close
+        // cannot go on in the same call.
+        set_state(period_id, "open", "closing");
+        return not_closed(period_id, "closing", "pending", json!({}));
+    }
+
+    let posted = post_entries_through(&period.end);
+    let not_posted = entries_not_posted(&period.end);
+    if not_posted["count"] != json!(0) {
+        set_state(period_id, "closing", "open");
+        let details = json!({"posted": posted, "not_posted": not_posted});
+        return not_closed(period_id, "open", "queue", details);
+    }
+    if posted > 0 {
+        return not_closed(period_id, "closing", "queue", json!({"posted": posted}));
+    }
 
     // ORDER IS LOAD-BEARING: the event baseline is read BEFORE the WAL
     // position, never after. Every event visible to this count committed
@@ -218,8 +260,8 @@ fn ledger_close_period(period_id: i64, actor: &str, force: bool) -> pgrx::JsonB 
     // The feed-currency leg (0020). Force does not bypass it: an undelivered
     // straggler is a missing INPUT to the fold force promises to pay, so
     // forcing past it mis-values the period and misbooks the straggler's value
-    // as sweep residue. A failure takes the same mark-closing path as a drain
-    // gate failure — the caller lets the feed catch up and re-invokes.
+    // as sweep residue. A failure leaves the period `closing`, as a drain gate
+    // failure does — the caller lets the feed catch up and re-invokes.
     // Pools halted by an unresolved escalation (acct-1vur.2b) cannot be
     // drained, so a close that would sweep one must fail loud and NAME it —
     // otherwise the operator sees only an un-drainable pool and no reason.
@@ -248,11 +290,17 @@ fn ledger_close_period(period_id: i64, actor: &str, force: bool) -> pgrx::JsonB 
     // Only the drain arm yields to force, which pays the remaining fold below.
     let blocked = !halted.is_empty() || feed_state.is_some() || !negative.is_empty();
     if blocked || (!lagging.is_empty() && !force) {
-        mark_closing(period_id);
-        return pgrx::JsonB(json!({
-            "period_id": period_id,
-            "closed": false,
-            "state": "closing",
+        // More work of the feed or of the engine cannot correct these. A circle
+        // can be gone after the next pass or the next delivery.
+        let stopped = gate.iter().any(|g| g.circle && !g.queued);
+        let needs_a_person = !halted.is_empty()
+            || !negative.is_empty()
+            || (feed_state.is_none() && stopped);
+        if needs_a_person {
+            set_state(period_id, "closing", "open");
+        }
+        let state = if needs_a_person { "open" } else { "closing" };
+        return not_closed(period_id, state, "gate", json!({
             // Nothing was forced, because the close did not happen.
             // `force_requested` records what the caller asked for.
             "forced": false,
@@ -271,6 +319,84 @@ fn ledger_close_period(period_id: i64, actor: &str, force: bool) -> pgrx::JsonB 
         }));
     }
 
+    // An error of the last steps undoes them, and the period goes back to `open`.
+    let sub = subtx_begin();
+    let finished = PgTryBuilder::new(std::panic::AssertUnwindSafe(|| {
+        Ok(drain_and_stamp(period_id, key, &period, actor, events_at_gate))
+    }))
+    .catch_others(Err)
+    .execute();
+    let (closed_at, swept, recheck_rounds) = match finished {
+        Ok(result) => {
+            subtx_release(sub);
+            result
+        }
+        Err(cause) => {
+            subtx_rollback(sub);
+            let report = report_of(&cause);
+            if is_transient(report.sql_error_code()) {
+                cause.rethrow();
+            }
+            let error = report.message().to_string();
+            set_state(period_id, "closing", "open");
+            return not_closed(period_id, "open", "close", json!({"error": error}));
+        }
+    };
+
+    let residues: Vec<Value> = swept
+        .iter()
+        .filter(|s| s.residue != 0)
+        .map(|s| {
+            json!({
+                "pool_id": s.pool_id,
+                "residue": s.residue,
+                "posting_line_id": s.posting_line_id,
+            })
+        })
+        .collect();
+    let residue_abs_total: i64 = swept.iter().map(|s| s.residue.abs()).sum();
+    pgrx::JsonB(json!({
+        "period_id": period_id,
+        "closed": true,
+        "state": "closed",
+        "forced": !lagging.is_empty(),
+        "closed_at": closed_at,
+        "closed_by": actor,
+        "feed_lag_bytes": feed_lag,
+        "gate": {
+            "passed": lagging.is_empty(),
+            "pools_in_scope": gate.len(),
+            "lagging": lagging,
+            "unsettled_gross_total": g2b_total,
+            "feed": {"current": true, "reason": Value::Null},
+            "halted": [],
+            "negative": [],
+        },
+        "drained": {
+            "pools": swept.len(),
+            "passes": swept.iter().map(|s| s.drain.passes).sum::<i64>(),
+            "settlements_written": swept.iter().map(|s| s.drain.settlements).sum::<i64>(),
+            "adjustments_posted": swept.iter().map(|s| s.drain.adjustments).sum::<i64>(),
+        },
+        "sweep": {
+            "pools_swept": swept.len(),
+            "residues": residues,
+            "residue_abs_total": residue_abs_total,
+        },
+        "recheck_rounds": recheck_rounds,
+    }))
+}
+
+/// The part of a close that changes the ledger: pay the fold, take the fence, look
+/// again, and stamp. Returns the close time, the swept pools and the number of
+/// re-check rounds.
+fn drain_and_stamp(
+    period_id: i64,
+    key: i32,
+    period: &Period,
+    actor: &str,
+    events_at_gate: i64,
+) -> (String, Vec<SweepResult>, usize) {
     // Drain + sweep every gate-scoped pool; then fence, re-check, and absorb
     // any straggler pools until a fresh-snapshot gate is clean.
     let mut adjustment_trx: Option<i64> = None;
@@ -328,50 +454,48 @@ fn ledger_close_period(period_id: i64, actor: &str, force: bool) -> pgrx::JsonB 
         );
     }
 
-    let closed_at = stamp_closed(period_id, actor);
+    (stamp_closed(period_id, actor), swept, recheck_rounds)
+}
 
-    let residues: Vec<Value> = swept
-        .iter()
-        .filter(|s| s.residue != 0)
-        .map(|s| {
-            json!({
-                "pool_id": s.pool_id,
-                "residue": s.residue,
-                "posting_line_id": s.posting_line_id,
-            })
-        })
-        .collect();
-    let residue_abs_total: i64 = swept.iter().map(|s| s.residue.abs()).sum();
-    pgrx::JsonB(json!({
-        "period_id": period_id,
-        "closed": true,
-        "state": "closed",
-        "forced": !lagging.is_empty(),
-        "closed_at": closed_at,
-        "closed_by": actor,
-        "feed_lag_bytes": feed_lag,
-        "gate": {
-            "passed": lagging.is_empty(),
-            "pools_in_scope": gate.len(),
-            "lagging": lagging,
-            "unsettled_gross_total": g2b_total,
-            "feed": {"current": true, "reason": Value::Null},
-            "halted": [],
-            "negative": [],
-        },
-        "drained": {
-            "pools": swept.len(),
-            "passes": swept.iter().map(|s| s.drain.passes).sum::<i64>(),
-            "settlements_written": swept.iter().map(|s| s.drain.settlements).sum::<i64>(),
-            "adjustments_posted": swept.iter().map(|s| s.drain.adjustments).sum::<i64>(),
-        },
-        "sweep": {
-            "pools_swept": swept.len(),
-            "residues": residues,
-            "residue_abs_total": residue_abs_total,
-        },
-        "recheck_rounds": recheck_rounds,
-    }))
+/// The report of a call that did not close the period.
+fn not_closed(period_id: i64, state: &str, step: &str, details: Value) -> pgrx::JsonB {
+    let mut report =
+        json!({"period_id": period_id, "closed": false, "state": state, "step": step});
+    for (key, value) in details.as_object().expect("the details are an object") {
+        report[key] = value.clone();
+    }
+    pgrx::JsonB(report)
+}
+
+/// The entries of `ledger_inbox` with a date up to the period end that the ledger
+/// did not post: the number, and the first 100.
+fn entries_not_posted(period_end: &str) -> Value {
+    Spi::connect_mut(|client| -> Result<Option<pgrx::JsonB>, pgrx::spi::Error> {
+        client
+            .update(
+                "SELECT jsonb_build_object( \
+                            'count', count(*), \
+                            'entries', COALESCE(jsonb_agg(jsonb_build_object( \
+                                'id', id, 'trx_type', trx_type, 'source_id', source_id, \
+                                'posted_at', posted_at, 'status', status, 'error', error) \
+                                ORDER BY id) FILTER (WHERE n <= 100), '[]')) \
+                   FROM (SELECT *, row_number() OVER (ORDER BY id) AS n FROM ledger_inbox \
+                          WHERE status IN ('pending', 'failed') \
+                            AND posted_at < (($1::date + 1)::timestamp AT TIME ZONE 'UTC')) e",
+                None,
+                &[period_end.to_string().into()],
+            )?
+            .first()
+            .get::<pgrx::JsonB>(1)
+    })
+    .unwrap_or_else(|e| {
+        bail(
+            PgSqlErrorCode::ERRCODE_INTERNAL_ERROR,
+            format!("ledger_close_period: read of ledger_inbox failed: {e}"),
+        )
+    })
+    .expect("an aggregate returns a row")
+    .0
 }
 
 /// Sweep every gate-scoped pool that is not swept yet, or that is dirty again,
@@ -787,7 +911,8 @@ fn gate_pools(end_date: &str) -> Vec<GatePool> {
             "SELECT p.id, lag.cnt, lag.gross, \
                     (ps.recost_floor_posted_at IS NOT NULL \
                      AND ps.recost_floor_posted_at < (($1::date + 1)::timestamp AT TIME ZONE 'UTC')), \
-                    ps.circle_trx_line_id IS NOT NULL \
+                    ps.circle_trx_line_id IS NOT NULL, \
+                    EXISTS (SELECT 1 FROM recalc_queue q WHERE q.pool_id = p.id) \
                FROM pool p \
                LEFT JOIN pool_settlement ps ON ps.pool_id = p.id \
                LEFT JOIN LATERAL ( \
@@ -818,6 +943,7 @@ fn gate_pools(end_date: &str) -> Vec<GatePool> {
                 unsettled_gross: row.get::<i64>(3)?.unwrap_or(0),
                 floor_pending: row.get::<bool>(4)?.unwrap_or(false),
                 circle: row.get::<bool>(5)?.unwrap_or(false),
+                queued: row.get::<bool>(6)?.unwrap_or(false),
             });
         }
         Ok(out)
@@ -836,17 +962,20 @@ fn gate_json(g: &GatePool) -> Value {
     })
 }
 
-fn mark_closing(period_id: i64) {
+fn set_state(period_id: i64, from: &str, to: &str) {
     Spi::connect_mut(|client| -> Result<(), pgrx::spi::Error> {
         client.update(
-            "UPDATE accounting_period SET state = 'closing' WHERE id = $1 AND state = 'open'",
+            "UPDATE accounting_period SET state = $3 WHERE id = $1 AND state = $2",
             None,
-            &[period_id.into()],
+            &[period_id.into(), from.to_string().into(), to.to_string().into()],
         )?;
         Ok(())
     })
     .unwrap_or_else(|e| {
-        bail(PgSqlErrorCode::ERRCODE_INTERNAL_ERROR, format!("ledger_close_period: mark closing failed: {e}"))
+        bail(
+            PgSqlErrorCode::ERRCODE_INTERNAL_ERROR,
+            format!("ledger_close_period: change of period {period_id} to {to} failed: {e}"),
+        )
     })
 }
 
@@ -855,7 +984,7 @@ fn stamp_closed(period_id: i64, actor: &str) -> String {
         let mut t = client.update(
             "UPDATE accounting_period \
                 SET state = 'closed', closed_at = now(), closed_by = $2 \
-              WHERE id = $1 AND state IN ('open', 'closing') \
+              WHERE id = $1 AND state = 'closing' \
               RETURNING closed_at::text",
             None,
             &[period_id.into(), actor.to_string().into()],

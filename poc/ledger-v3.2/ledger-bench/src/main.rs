@@ -157,9 +157,6 @@ enum Cmd {
         /// Pause the feed consumer over [A,B) seconds (G1 climbs; "A:B").
         #[arg(long, value_parser = parse_window)]
         pause_feed: Option<(u64, u64)>,
-        /// Dry-run (rolled-back) unforced close probe at this offset, seconds.
-        #[arg(long)]
-        midrun_close_at: Option<u64>,
         #[arg(long, default_value_t = 1000)]
         gauge_interval_ms: u64,
         #[arg(long, default_value_t = 180)]
@@ -249,7 +246,6 @@ async fn main() {
             drain_batch,
             pause_workers,
             pause_feed,
-            midrun_close_at,
             gauge_interval_ms,
             quiesce_timeout_secs,
             skip_seed,
@@ -271,8 +267,7 @@ async fn main() {
                 drain_batch,
                 pause_workers,
                 pause_feed,
-                midrun_close_at,
-                gauge_interval_ms,
+                    gauge_interval_ms,
                 quiesce_timeout: Duration::from_secs(quiesce_timeout_secs),
                 out_dir,
                 seed: workload.seed,
