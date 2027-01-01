@@ -1,7 +1,7 @@
 # design-v3.2: cost-ledger spec-of-record — the surviving architecture
 
 > **Status: spec-of-record.** This describes the v3.2 costing plane **as built** on `main` through
-> migration `0039` (see §2 for the migration high-water mark) and the `acct-1vur` hardening lane. It is
+> migration `0040` (see §2 for the migration high-water mark) and the `acct-1vur` hardening lane. It is
 > the authoritative description of the costing plane; the code is the implementation of this document,
 > not the other way round. Authoring work item: `acct-476a.1`.
 >
@@ -10,8 +10,7 @@
 > approved 13 rules for average cost on 2027-01-01. See
 > [`average-cost-design-proposal-2027-01-01.md`](average-cost-design-proposal-2027-01-01.md). The
 > moving weighted average (§3.3, §3a, §5.1b), the period weighted average (§5.1c) and the correction of
-> transfers (§5.1d) are built. One valuation rule waits for an owner decision: `acct-zrju.11` (standard
-> cost change on held stock).
+> transfers (§5.1d) are built. The change of a standard cost (§5.1e) is built too.
 >
 > Decided inputs are consolidated **by reference** from design-v3.1 §16 (posture) / §17 (feed) / §18
 > (gate verdict) / §19 (recalc risk) / §20 (alternatives) / §3.7 (wire contract), and from
@@ -63,7 +62,7 @@ dominated at the gate — by SPIKE-A, SPIKE-B, and the §16 alt-C endpoint respe
 
 ## 2. Schema
 
-Thirty-eight migrations under `poc/ledger-v3.2/db/migrations/`, all applied to database `poc_v3_2`.
+Thirty-nine migrations under `poc/ledger-v3.2/db/migrations/`, all applied to database `poc_v3_2`.
 The sequence skips `0025`: it was reserved for the documentation-only migration that eventually landed
 as `0029`, and because `sqlx` refuses a version below the highest applied one the gap is permanent and
 harmless.
@@ -110,6 +109,7 @@ as new migrations, never as edits.
 | `0037` | Range in days | `average_cost_range.range_days`: a range is any number of days from the start of the accounting period, or the full period. Replaces the calendar day and week of `0035`. See §5.1c |
 | `0038` | Transfer receipt cost | `trx_line.shipment_line_id`: the shipment that a transfer receipt receives. `transfer_receipt_value()`: the share of the shipment cost that a receipt carries. Adds `circle_trx_line_id` to `pool_settlement` and the view `transfer_circles`. See §5.1d |
 | `0039` | Range change while closing | The range of an item can change from the first day of a period in state `closing`, which still takes entries. See §5.1d |
+| `0040` | Standard cost history | `standard_cost` keeps every standard cost with its start in `start_at`, and it is append-only. `standard_cost_at(sku_id, location_id, at)`: the cost that is valid at a time. A later standard cost needs its revaluation trx. The date guard of `0033` also covers the event `revaluation`. See §5.1e |
 
 Two schema properties are load-bearing rather than incidental:
 
@@ -194,7 +194,7 @@ quantity. `pool.provisional_basis` selects the temporary cost for each pool:
 |---|---|---|
 | `running_avg` (default) | The pool's average before the issue. The last average survives an empty pool | The standard cost, else 0 |
 | `last_purchase` | The unit cost of the latest `po_receipt_line` receipt in business order | The `running_avg` rule |
-| `standard` | `standard_cost` for the SKU and location | The issue is rejected (`MissingStandardCost`) |
+| `standard` | The standard cost of the SKU and location on the date of the issue | The issue is rejected (`MissingStandardCost`) |
 
 A temporary cost of 0 cannot reach a closed period. The quantity that still carries a temporary cost
 is a shortage, and a period with a shortage at its end does not close (§7.1).
@@ -317,6 +317,8 @@ A manual adjustment of a period weighted average also has `value` (§5.1c). A tr
 - `ledger_recalc_step()` — one claim-driven recalc worker tick (§5).
 - `ledger_settle_pool(pool_id)` — on-demand: drain one pool to its stream head synchronously.
 - `ledger_close_period(period_id, actor, force) → report` — see §7.
+- `ledger_change_standard_cost(sku_id, location_id, unit_cost, start_at) → standard_cost.id` — see §5.1e.
+  `start_at` is RFC3339 text.
 
 **Account resolution.** The ledger resolves `debit` / `credit` from `posting_account_map`. Posting
 accounts and standard cost are *configuration*, not contended hot state, and the two paths read them
@@ -326,7 +328,8 @@ that precedes any write. Each operation's pair is stored in the **receipt** (inv
 direction; the engine uses it as-is for receipts and **swaps** it for depletions. `line_type` selects
 the operation: `receipt ← po_receipt_line`; `transfer ← transfer_shipment_line / transfer_receipt_line`;
 `build ← wo_output / wo_backflush`; `scrap ← wo_scrap`; `adjustment ← inv_adjustment_line /
-manual_adjustment_line`; `revaluation ← revaluation_line`.
+manual_adjustment_line`; `revaluation ← revaluation_line`. A caller cannot submit the trx type
+`revaluation_run` or the line type `revaluation_line`. Only `ledger_change_standard_cost` writes them.
 
 A touched pool whose `(sku_id, location_id)` has no map row **fails loud** (`MissingPostingAccounts`)
 at submit time — including for FIFO/LIFO, which post no journal row on the hot path, because the
@@ -543,7 +546,8 @@ in transit. For example, a shipment of 3 units worth 1,000 arrives as 333, 334 a
 **Corrections.** A pass that changes the value of a shipment queues the receiving pools, and it sets their recost
 floor at the receipt. The pass of a receiving pool then posts the difference for the receipt, dated on the receipt.
 The receipt also gets a `cost_settlement` row, but only if its value changed. A chain of locations needs one pass per
-location. A standard cost pool keeps its own standard cost, and the difference is a variance.
+location. A standard cost pool keeps its own standard cost, and the difference is a variance. The engine does not
+own standard cost pools, so a change of the sender's standard cost posts this correction itself (§5.1e).
 
 **Locks.** The passes of one item never run at the same time, because one pass writes to the settlement row of
 another pool. Each pass holds the advisory lock `(32023, item)`. A worker skips an item that is in work. Each pass
@@ -573,6 +577,56 @@ These limits are known:
 - A pool that received goods from a stopped pool keeps the last known cost until the circle ends. Its sender blocks
   the close.
 - If a pool is short, the search can also report a circle when the returned goods fill only another short issue.
+
+### 5.1e Change of a standard cost
+
+Owner decision of 2027-01-01, `acct-zrju.11`. The research and the 11 rules are in
+[`standard-cost-revaluation-2027-01-01.md`](standard-cost-revaluation-2027-01-01.md). `standard_cost` keeps each
+standard cost with the time from which it is valid. An entry uses the standard cost of its own date, and an entry
+at the exact start uses the new one.
+
+**The change.** `ledger_change_standard_cost` adds the cost and posts the difference in one transaction. The new
+cost is valid from `start_at` to the next change. With `delta = new - old`, the call posts:
+
+| Date | Amount | Accounts |
+|---|---|---|
+| The start | stock at the start × `delta` | Inventory and revaluation |
+| The next change, if there is one | -(stock at that time) × `delta` | Inventory and revaluation |
+| Each entry between them, on its own date | quantity × `delta` | Inventory, and the cost account of an issue or the variance account of a receipt |
+| Each receipt of a shipment between them, on the date of the receipt | quantity × `delta` | Variance and transit |
+
+Example: the stock is 10 on July 1 at a standard cost of 100. On July 2, a receipt of 5 and an issue of 4 post. A
+later call sets 120 from July 1. It posts +200 on July 1, and +100 and -80 on July 2. The stock is 11 units worth
+1,320.
+
+The trx has the type `revaluation_run`, and its `source_id` is the id of the `standard_cost` row. It has one
+`revaluation_line` for each pool, dated at the start. Each corrected entry gets a `cost_adjustment_line` that names
+it in `source_trx_line_id`, with the same dates as a correction of the engine (§3a). Every amount is a whole
+multiple of a quantity, so nothing needs rounding.
+
+**Late entries.** An entry with a date before a change posts at the standard cost of its own date. The same
+submission also posts quantity × (new - old) to the revaluation accounts on the start of each later change.
+`pool_state` always holds the quantity at the newest standard cost.
+
+**Rules of the start.**
+
+- The start is in an open period and not in the future. A start in a closed period fails with `PeriodClosed:`
+  (SQLSTATE `55000`), and a future start with `StandardCost:` (SQLSTATE `22023`).
+- The first standard cost of an item at a location has no start. It is valid for all dates.
+- A second change with the same start replaces the first and posts the difference. In this way, a user corrects a
+  wrong cost. The same call again posts nothing.
+
+**Scope.** A change covers every standard cost pool of one item at one location. It does not cover work in process.
+A transfer in transit keeps the standard cost of the shipment date at the sender. A return enters the stock at the
+standard cost, and the difference from its entered cost is a variance.
+
+**Guards.** Rows of `standard_cost` never change. At commit, the database rejects a later standard cost without its
+revaluation trx, if the item has a standard cost pool at the location. The first cost is an ordinary insert.
+
+**Locks.** The change locks the `pool` table in `SHARE` mode, so no new pool can appear. Then it locks the pool rows, as a
+submission does, and the shipments in its range, as a transfer receipt does. A receipt under way finishes first and
+gets a correction. A later receipt reads the new cost. A transfer receipt and an issue in one submission can form a
+deadlock with a change, and Postgres then aborts one of them. The caller repeats it.
 
 ### 5.2 Idempotency (generation-delta, Model 1)
 
@@ -936,15 +990,15 @@ exist so the operator sees that number *before* forcing.
 
 ## 8. Testing estate
 
-Twenty-two test binaries, all against `poc_v3_2`. **One test run in flight at a time** — they share the
+Twenty-four test binaries, all against `poc_v3_2`. **One test run in flight at a time** — they share the
 database.
 
 | Layer | Coverage |
 |---|---|
-| Acceptance — core (`ledger-direct`) | `acceptance_direct_methods`, `acceptance_staging_drain`, `acceptance_recalc_engine` (14 cases), `acceptance_recalc_stale_claim` (two deterministic multi-session interleavings), `acceptance_recalc_backpressure` (7 cases), `acceptance_close_period` (20 cases), `acceptance_average_range` (9 cases), `acceptance_transfer` (11 cases) |
+| Acceptance — core (`ledger-direct`) | `acceptance_direct_methods`, `acceptance_staging_drain`, `acceptance_recalc_engine` (14 cases), `acceptance_recalc_stale_claim` (two deterministic multi-session interleavings), `acceptance_recalc_backpressure` (7 cases), `acceptance_close_period` (20 cases), `acceptance_average_range` (9 cases), `acceptance_transfer` (11 cases), `acceptance_standard_cost` (11 cases) |
 | Acceptance — hardening (`ledger-direct`) | `acceptance_period_admission` (8 cases: overlap/inversion rejected, gaps allowed, both uncovered-date holes closed, the frontier tracking the greatest closed `end_date`, and a two-session interleaving pinning the sentinel interlock), `acceptance_append_only` (6), `acceptance_timezone_independence`, `acceptance_posted_at_contract` (5), `acceptance_slot_recovery` |
 | Acceptance (`ledger-feed`) | `acceptance_feed_ingest` (10 cases) |
-| Property | `property_ledger_submit_trx`, `property_ledger_staging_drain` (100-case drain-vs-direct equivalence), `property_recalc_engine` (**R1–R12**), `property_close_period` (**C1–C10**), `property_average_range` (**A1–A4**), `property_transfer` (**X1–X6**), `property_backpressure`, `property_feed_ingest` |
+| Property | `property_ledger_submit_trx`, `property_ledger_staging_drain` (100-case drain-vs-direct equivalence), `property_recalc_engine` (**R1–R12**), `property_close_period` (**C1–C10**), `property_average_range` (**A1–A4**), `property_transfer` (**X1–X6**), `property_standard_cost` (**S1–S4**), `property_backpressure`, `property_feed_ingest` |
 | At scale | `ledger-bench soak` (whole architecture concurrently, then quiesce → verify → close → immutability probes), `ledger-bench verify` (**V1–V7** conservation + at-quiesce oracle equivalence + the drift distribution), `scripts/soak.sh`, `scripts/slo-sweep.sh` |
 
 **The correctness anchor** is unchanged from the PoC line: the engine's output is validated equal to a
@@ -1025,7 +1079,7 @@ carrying it here would re-import the parity tax the whole line exists to avoid.
 - **TigerBeetle split (F)** — recorded and **rejected**. The alt-C insert-only path recovers TB's
   load-bearing write-path property inside a single datastore; the parent repo's Postgres-native,
   no-TB-parity direction stands.
-- **Multi-currency** (Q7 fixes the seam instead), effective-dated standard costs, multi-tenant
+- **Multi-currency** (Q7 fixes the seam instead), multi-tenant
   isolation, webhook delivery.
 - **Period reopen is no longer out of scope.** Convergence **Q8** resolved it *into* scope: the
   escalation contract (§7.3) makes reopen the only exit from a halted pool, so D14 is required work,

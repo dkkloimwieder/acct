@@ -7,6 +7,8 @@
 
 use std::collections::HashMap;
 
+use chrono::{DateTime, Utc};
+
 use crate::error::LedgerError;
 use crate::method::PoolMethod;
 use crate::plan::LineType;
@@ -63,14 +65,21 @@ pub struct PoolStateRow {
     pub value_sum: i64,
 }
 
+/// A standard cost and the time from which it is valid.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct StandardCost {
+    pub start_at: DateTime<Utc>,
+    pub unit_cost: i64,
+}
+
 /// Snapshot of the pools touched by a submission.
 ///
 /// Caller responsibilities:
 ///  - Hold PG row locks (FOR UPDATE) on every touched pool's `pool_state` rows
 ///    before reading.
 ///  - Populate `method_of` from `pool.method`.
-///  - For STD pools, resolve the pool's `standard_cost.unit_cost` into
-///    `standard_cost_of`; populate `sku_location_of` so a missing standard
+///  - For STD pools, resolve the standard cost on the date of the submission into
+///    `standard_cost_of`, and the later ones into `later_standards_of`; populate `sku_location_of` so a missing standard
 ///    surfaces sku/location in the error.
 #[derive(Debug, Clone, Default)]
 pub struct Snapshot {
@@ -85,9 +94,13 @@ pub struct Snapshot {
     /// error message.
     pub sku_location_of: HashMap<i64, (i64, i64)>,
 
-    /// Per-pool resolved standard cost (`standard_cost.unit_cost`). Populated by
-    /// the caller for STD pools.
+    /// Per-pool standard cost on the date of the submission. Populated by the
+    /// caller for STD pools.
     pub standard_cost_of: HashMap<i64, i64>,
+
+    /// Per-pool standard costs that start after the date of the submission, in
+    /// the order of their start. A pool without one has no entry.
+    pub later_standards_of: HashMap<i64, Vec<StandardCost>>,
 
     /// Per-pool posting accounts, from `posting_account_map` joined on the pool's
     /// `(sku_id, location_id)` (§3.7). Populated by the caller for every touched

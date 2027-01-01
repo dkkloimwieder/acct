@@ -166,18 +166,32 @@ pub async fn seed_pool(
     Fixture { sku_id, loc_id, pool_id }
 }
 
-/// Insert a standard_cost row for a fixture's (sku, location).
+/// Insert the first standard cost of a fixture's (sku, location).
 pub async fn set_standard_cost(pool: &PgPool, f: &Fixture, unit_cost: i64) {
-    sqlx::query(
-        "INSERT INTO standard_cost (sku_id, location_id, unit_cost) VALUES ($1, $2, $3) \
-         ON CONFLICT (sku_id, location_id) DO UPDATE SET unit_cost = EXCLUDED.unit_cost",
-    )
-    .bind(f.sku_id)
-    .bind(f.loc_id)
-    .bind(unit_cost)
-    .execute(pool)
-    .await
-    .expect("insert standard_cost");
+    sqlx::query("INSERT INTO standard_cost (sku_id, location_id, unit_cost) VALUES ($1, $2, $3)")
+        .bind(f.sku_id)
+        .bind(f.loc_id)
+        .bind(unit_cost)
+        .execute(pool)
+        .await
+        .expect("insert standard_cost");
+}
+
+/// Call ledger_change_standard_cost. Returns the id of the standard cost row.
+pub async fn change_standard_cost(
+    pool: &PgPool,
+    sku_id: i64,
+    location_id: i64,
+    unit_cost: i64,
+    start_at: &str,
+) -> Result<i64, sqlx::Error> {
+    sqlx::query_scalar("SELECT ledger_change_standard_cost($1, $2, $3, $4)")
+        .bind(sku_id)
+        .bind(location_id)
+        .bind(unit_cost)
+        .bind(start_at)
+        .fetch_one(pool)
+        .await
 }
 
 /// One-line JSONB payload builder.

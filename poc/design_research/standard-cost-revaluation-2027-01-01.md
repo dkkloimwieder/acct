@@ -1,6 +1,6 @@
 # Standard cost revaluation: research and options
 
-Status: research and options. The owner did not decide yet. No code changed.
+Status: the owner accepted options 1C and 2C on 2027-01-01. They are built. See design-v3.2 §5.1e.
 Issue: `acct-zrju.11`.
 
 This paper replaces the limits for a standard cost change in
@@ -14,7 +14,7 @@ the time of the call. The new evidence does not support that limit.
 - Late entry: a movement that arrives after the change, with a date before the change.
 - Purchase variance: the difference between the purchase cost and the standard cost.
 
-## The problem
+## The problem at the time of the research
 
 `standard_cost` holds one cost for each SKU and location. An update of the table posts nothing. Receive
 10 at 100, change the standard to 120, and issue 10. The stock is 0 and the inventory account holds -200.
@@ -170,12 +170,9 @@ change. The comparison found both. This is a test of the rules in Python. It is 
 
 ## Conflict with the design
 
-`design-v3.2.md` section 10 lists "effective-dated standard costs" as out of scope. `design-v3.1.md`
-says that a backdated transaction uses the current standard. Option 1C changes both statements. Options
-1A and 1B keep the table without dates. If the owner accepts 1C, the same change must update the design.
-
-The present schema also needs two additions: a history of `standard_cost`, and a period guard for the
-new postings. The existing correction guard covers only the event type `cost_adjustment`.
+`design-v3.2.md` section 10 listed "effective-dated standard costs" as out of scope. `design-v3.1.md`
+says that a backdated transaction uses the current standard. Option 1C replaces both statements. Options
+1A and 1B keep the table without dates. The owner accepted 1C, and design-v3.2 now agrees.
 
 ## Sources
 

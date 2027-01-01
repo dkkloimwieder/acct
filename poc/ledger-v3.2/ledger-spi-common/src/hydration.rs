@@ -5,8 +5,9 @@
 //!   2. aggregate row (`layer_id = 0`) for every pool — one row per pool.
 //!   3. materialized layer rows (`layer_id > 0`) ONLY for specific pools (K=1
 //!      each). Skipped entirely when no specific pool is touched.
-//!   4. standard_cost — joined on `(sku_id, location_id)`, only when the touched
-//!      set contains an STD pool. An STD pool with no matching standard_cost row
+//!   4. standard_cost — the one on the date of the submission and the later
+//!      ones, by `(sku_id, location_id)`, only when the touched set contains an
+//!      STD pool. An STD pool with no matching standard_cost row
 //!      simply has no entry in `standard_cost_of`; ledger-core raises
 //!      `MissingStandardCost` when (and only when) it tries to use it.
 //!   5. posting accounts — every touched pool (§3.7), same join shape as
@@ -17,14 +18,18 @@
 //! on every pool_id — otherwise reads can race a concurrent writer and produce a
 //! stale snapshot.
 
-use ledger_core::{PoolMethod, PoolStateRow, PostingAccounts, Snapshot};
+use chrono::{DateTime, Utc};
+use ledger_core::{PoolMethod, PoolStateRow, PostingAccounts, Snapshot, StandardCost};
 use pgrx::prelude::*;
 
-/// Hydrate a [`Snapshot`] for the given pool_ids.
+/// Hydrate a [`Snapshot`] for the given pool_ids and the date of the submission.
 ///
 /// A pool_id present in `lines` but absent from `pool` lands with no entry in
 /// `method_of`; ledger-core then surfaces it as `LedgerError::UnknownPool`.
-pub fn hydrate_snapshot(pool_ids: &[i64]) -> Result<Snapshot, pgrx::spi::Error> {
+pub fn hydrate_snapshot(
+    pool_ids: &[i64],
+    posted_at: DateTime<Utc>,
+) -> Result<Snapshot, pgrx::spi::Error> {
     if pool_ids.is_empty() {
         return Ok(Snapshot::default());
     }
@@ -130,18 +135,39 @@ pub fn hydrate_snapshot(pool_ids: &[i64]) -> Result<Snapshot, pgrx::spi::Error> 
     if !needs_standard.is_empty() {
         Spi::connect(|client| -> Result<(), pgrx::spi::Error> {
             let mut t = client.select(
-                "SELECT p.id, sc.unit_cost \
+                "SELECT p.id, standard_cost_at(p.sku_id, p.location_id, $2::timestamptz), NULL::bigint \
+                   FROM pool p WHERE p.id = ANY($1::bigint[]) \
+                 UNION ALL \
+                 SELECT p.id, later.unit_cost, \
+                        (extract(epoch FROM later.start_at) * 1000000)::bigint \
                    FROM pool p \
-                   JOIN standard_cost sc \
-                     ON sc.sku_id = p.sku_id AND sc.location_id = p.location_id \
-                  WHERE p.id = ANY($1::bigint[])",
+                   JOIN LATERAL (SELECT DISTINCT ON (start_at) start_at, unit_cost \
+                                   FROM standard_cost \
+                                  WHERE sku_id = p.sku_id AND location_id = p.location_id \
+                                    AND start_at > $2::timestamptz \
+                                  ORDER BY start_at, id DESC) later ON true \
+                  WHERE p.id = ANY($1::bigint[]) \
+                  ORDER BY 1, 3 NULLS FIRST",
                 None,
-                &[needs_standard.into()],
+                &[needs_standard.into(), posted_at.to_rfc3339().into()],
             )?;
             while let Some(row) = t.next() {
                 let pid: i64 = row.get::<i64>(1)?.unwrap_or(0);
-                let unit_cost: i64 = row.get::<i64>(2)?.unwrap_or(0);
-                snapshot.standard_cost_of.insert(pid, unit_cost);
+                let Some(unit_cost) = row.get::<i64>(2)? else { continue };
+                match row.get::<i64>(3)? {
+                    None => {
+                        snapshot.standard_cost_of.insert(pid, unit_cost);
+                    }
+                    Some(micros) => {
+                        let start_at = DateTime::from_timestamp_micros(micros)
+                            .expect("the start of a standard cost is a finite date");
+                        snapshot
+                            .later_standards_of
+                            .entry(pid)
+                            .or_default()
+                            .push(StandardCost { start_at, unit_cost });
+                    }
+                }
             }
             Ok(())
         })?;

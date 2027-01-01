@@ -1,12 +1,15 @@
 //! STD method (design-v3.1 §3.3).
 //!
-//! Both receipts and depletions record at the standard cost `C_std` from
-//! `standard_cost` (resolved into `snapshot.standard_cost_of`). Receipts post
-//! the actual-vs-standard purchase-price variance to a variance account.
+//! Both receipts and depletions record at the standard cost `C_std` of their own
+//! date (`snapshot.standard_cost_of`). Receipts post the actual-vs-standard
+//! purchase-price variance to a variance account.
+//!
+//! A late entry has later standard costs (`snapshot.later_standards_of`). It also
+//! posts `qty * (new - old)` on the start of each one (design-v3.2 §5.1e).
 //!
 //! STD maintains an aggregate row (`layer_id = 0`) for qty tracking; depletions
 //! gate synchronously on available qty (strict methods keep their gate,
-//! design-v3.2 §3). The aggregate's unit_cost mirrors `C_std`.
+//! design-v3.2 §3). The aggregate's unit_cost is the newest standard cost.
 //!
 //! File named `standard` (not `std`) to avoid `mod std` shadowing `::std`.
 
@@ -48,21 +51,70 @@ pub(crate) fn apply_std(
     let c_std = resolve_standard_cost(snapshot, line.pool_id)?;
     let (old_qty, _old_uc, _old_vs, _existed) = snapshot.read_aggregate(line.pool_id);
 
-    if line.qty > 0 {
-        receipt(snapshot, line, result, posted_at, c_std, old_qty)
+    let trx_line_idx = result.trx_lines.len();
+    let new_qty = if line.qty > 0 {
+        receipt(snapshot, line, result, posted_at, c_std, old_qty)?
     } else {
-        deplete(snapshot, line, result, posted_at, c_std, old_qty)
-    }
+        deplete(snapshot, line, result, posted_at, c_std, old_qty)?
+    };
+    let c_now = revalue_late_entry(snapshot, line, result, trx_line_idx, c_std)?;
+
+    let value_sum: i64 = (new_qty as i128 * c_now as i128)
+        .try_into()
+        .map_err(|_| overflow(format!("std value_sum on pool {}", line.pool_id)))?;
+    result.pool_state_mutations.push(PoolStateMutation::UpsertAggregate {
+        pool_id: line.pool_id,
+        qty: new_qty,
+        unit_cost: c_now,
+        value_sum,
+    });
+    snapshot.put_aggregate(line.pool_id, new_qty, c_now, value_sum);
+    Ok(())
 }
 
+/// Post the value change of this line on the start of each later standard cost.
+/// Returns the newest standard cost.
+fn revalue_late_entry(
+    snapshot: &Snapshot,
+    line: &TrxLineRequest,
+    result: &mut PlanResult,
+    trx_line_idx: usize,
+    c_std: i64,
+) -> Result<i64, LedgerError> {
+    let mut old = c_std;
+    for later in snapshot.later_standards_of.get(&line.pool_id).into_iter().flatten() {
+        let delta = line.qty as i128 * (later.unit_cost as i128 - old as i128);
+        old = later.unit_cost;
+        if delta == 0 {
+            continue;
+        }
+        let (debit, credit) = snapshot.resolve_posting_accounts(line.pool_id)?.revaluation;
+        let (debit_account, credit_account) =
+            if delta > 0 { (debit, credit) } else { (credit, debit) };
+        result.posting_lines.push(PostingLineRequest {
+            trx_line_idx,
+            event_type: PostingEventType::Revaluation,
+            amount: delta
+                .abs()
+                .try_into()
+                .map_err(|_| overflow(format!("std revaluation on pool {}", line.pool_id)))?,
+            debit_account,
+            credit_account,
+            posted_at: later.start_at,
+        });
+    }
+    Ok(old)
+}
+
+/// Returns the quantity of the pool after the receipt.
 fn receipt(
-    snapshot: &mut Snapshot,
+    snapshot: &Snapshot,
     line: &TrxLineRequest,
     result: &mut PlanResult,
     posted_at: DateTime<Utc>,
     c_std: i64,
     old_qty: i64,
-) -> Result<(), LedgerError> {
+) -> Result<i64, LedgerError> {
     // Receipt direction: debit inventory, credit contra. The variance leg flips
     // between the contra (credit_account) and the configured variance account.
     let accounts = snapshot.resolve_posting_accounts(line.pool_id)?;
@@ -84,20 +136,6 @@ fn receipt(
         source_id: line.source_id,
         shipment_line_id: line.shipment_line_id,
     });
-
-    // STD's book value mirrors the standard: value_sum = qty*C_std, so the
-    // derived unit_cost stays exactly C_std and value_sum tracks the posted std
-    // value (Q*C_std main leg).
-    let value_sum: i64 = (new_qty as i128 * c_std as i128)
-        .try_into()
-        .map_err(|_| overflow(format!("std receipt value_sum on pool {}", line.pool_id)))?;
-    result.pool_state_mutations.push(PoolStateMutation::UpsertAggregate {
-        pool_id: line.pool_id,
-        qty: new_qty,
-        unit_cost: c_std, // aggregate mirrors the standard
-        value_sum,
-    });
-    snapshot.put_aggregate(line.pool_id, new_qty, c_std, value_sum);
 
     // Main leg: inventory (debit) <- source (credit) at standard value Q*C_std.
     let std_value: i64 = (q as i128 * c_std as i128)
@@ -138,17 +176,18 @@ fn receipt(
             posted_at,
         });
     }
-    Ok(())
+    Ok(new_qty)
 }
 
+/// Returns the quantity of the pool after the depletion.
 fn deplete(
-    snapshot: &mut Snapshot,
+    snapshot: &Snapshot,
     line: &TrxLineRequest,
     result: &mut PlanResult,
     posted_at: DateTime<Utc>,
     c_std: i64,
     old_qty: i64,
-) -> Result<(), LedgerError> {
+) -> Result<i64, LedgerError> {
     // Depletion direction: swap the receipt-direction pair (debit contra, credit
     // inventory).
     let (rcv_debit, rcv_credit) =
@@ -179,17 +218,6 @@ fn deplete(
         shipment_line_id: line.shipment_line_id,
     });
 
-    let value_sum: i64 = (new_qty as i128 * c_std as i128)
-        .try_into()
-        .map_err(|_| overflow(format!("std deplete value_sum on pool {}", line.pool_id)))?;
-    result.pool_state_mutations.push(PoolStateMutation::UpsertAggregate {
-        pool_id: line.pool_id,
-        qty: new_qty,
-        unit_cost: c_std,
-        value_sum,
-    });
-    snapshot.put_aggregate(line.pool_id, new_qty, c_std, value_sum);
-
     let amount: i64 = (qty_to_deplete as i128 * c_std as i128)
         .try_into()
         .map_err(|_| overflow(format!("std deplete amount on pool {}", line.pool_id)))?;
@@ -201,7 +229,7 @@ fn deplete(
         credit_account,
         posted_at,
     });
-    Ok(())
+    Ok(new_qty)
 }
 
 fn overflow(detail: String) -> LedgerError {

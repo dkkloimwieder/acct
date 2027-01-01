@@ -275,6 +275,11 @@ stays in transit. If transfers form a circle, the engine stops those pools, and 
 `0038` and `0039`. See design-v3.2 §5.1d. Tests: `acceptance_transfer`, X1 to X6 in `property_transfer`, and the
 circle search in `ledger-core`.
 
+**Dated standard costs (acct-zrju.11) SHIPPED**: `standard_cost` keeps every standard cost with its start, and an
+entry uses the one of its own date. `ledger_change_standard_cost()` starts a new cost at any time in an open period.
+It revalues the stock at that time and corrects the later entries. Migration `0040`. See design-v3.2 §5.1e. Tests:
+`acceptance_standard_cost`, and S1 to S4 in `property_standard_cost`.
+
 ## Stack
 
 Rust + `sqlx` (raw SQL, compile-time-checked) + `sqlx-cli` migrations under `db/migrations/`, same as the

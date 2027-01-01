@@ -129,6 +129,14 @@ pub(crate) fn apply_submission(
     line_jsons: &[LineJson],
     enforce_backpressure: bool,
 ) -> i64 {
+    if trx_type == "revaluation_run" || line_jsons.iter().any(|l| l.line_type == "revaluation_line")
+    {
+        bail(
+            PgSqlErrorCode::ERRCODE_INVALID_PARAMETER_VALUE,
+            "StandardCost: only ledger_change_standard_cost() posts a revaluation".to_string(),
+        );
+    }
+
     // Decode lines; a line with no quantity and no value is a no-op.
     // `adjustments` holds the value of each adjustment line, by line index.
     let mut adjustments: HashMap<usize, i64> = HashMap::new();
@@ -189,7 +197,7 @@ pub(crate) fn apply_submission(
     if enforce_backpressure {
         check_backpressure(&touched);
     }
-    let cfgs = resolve_cfgs(&touched);
+    let cfgs = resolve_cfgs(&touched, posted_at);
     for pid in &touched {
         let cfg = match cfgs.get(pid) {
             Some(c) => c,
@@ -260,7 +268,7 @@ pub(crate) fn apply_submission(
                 format!("ledger_submit_trx: pool-row lock acquisition failed: {e}"),
             );
         }
-        let mut snapshot = match hydration::hydrate_snapshot(&core_pools) {
+        let mut snapshot = match hydration::hydrate_snapshot(&core_pools, posted_at) {
             Ok(s) => s,
             Err(e) => bail(
                 PgSqlErrorCode::ERRCODE_INTERNAL_ERROR,
@@ -673,8 +681,9 @@ fn check_backpressure(touched: &[i64]) {
 /// pool in one UNLOCKED reference-data read (static config, not the contended
 /// hot state). A pool absent from `pool` is absent from the map (UnknownPool);
 /// a pool with no posting_account_map row gets `accounts: None`
-/// (MissingPostingAccounts — checked for every touched pool, §4).
-fn resolve_cfgs(pool_ids: &[i64]) -> HashMap<i64, PoolCfg> {
+/// (MissingPostingAccounts — checked for every touched pool, §4). The standard
+/// cost is the one on the date of the submission.
+fn resolve_cfgs(pool_ids: &[i64], posted_at: DateTime<Utc>) -> HashMap<i64, PoolCfg> {
     if pool_ids.is_empty() {
         return HashMap::new();
     }
@@ -690,15 +699,13 @@ fn resolve_cfgs(pool_ids: &[i64]) -> HashMap<i64, PoolCfg> {
                     m.adjustment_debit, m.adjustment_credit, \
                     m.revaluation_debit, m.revaluation_credit, \
                     m.variance_acct, \
-                    sc.unit_cost \
+                    standard_cost_at(p.sku_id, p.location_id, $2::timestamptz) \
                FROM pool p \
                LEFT JOIN posting_account_map m \
                  ON m.sku_id = p.sku_id AND m.location_id = p.location_id \
-               LEFT JOIN standard_cost sc \
-                 ON sc.sku_id = p.sku_id AND sc.location_id = p.location_id \
               WHERE p.id = ANY($1::bigint[])",
             None,
-            &[ids.into()],
+            &[ids.into(), posted_at.to_rfc3339().into()],
         )?;
         while let Some(row) = t.next() {
             let pid: i64 = row.get::<i64>(1)?.unwrap_or(0);

@@ -4,7 +4,7 @@
 use chrono::{DateTime, TimeZone, Utc};
 use ledger_core::{
     plan_apply, LedgerError, LineType, PoolMethod, PoolStateMutation, PoolStateRow,
-    PostingAccounts, PostingEventType, Snapshot, TrxLineRequest,
+    PostingAccounts, PostingEventType, Snapshot, StandardCost, TrxLineRequest,
 };
 
 fn ts() -> DateTime<Utc> {
@@ -263,6 +263,51 @@ fn std_depletion_at_standard_cost() {
         // STD deplete 4 of 10: new qty 6, value_sum = 6*100 = 600.
         vec![PoolStateMutation::UpsertAggregate { pool_id: 1, qty: 6, unit_cost: 100, value_sum: 600 }]
     );
+}
+
+/// The line keeps the standard cost of its own date, each later change gets its
+/// own posting on its own date, and the pool ends at the newest standard cost.
+#[test]
+fn a_late_std_entry_posts_each_later_change() {
+    let day = |n: i64| ts() + chrono::Duration::days(n);
+    for (line, qty) in [(receipt(1, 5, 100), 15), (deplete(1, 4), 6)] {
+        let mut s = Snapshot::default();
+        pool(&mut s, 1, PoolMethod::Std);
+        s.standard_cost_of.insert(1, 100);
+        s.later_standards_of.insert(
+            1,
+            [(1, 130), (2, 130), (3, 110)]
+                .map(|(n, unit_cost)| StandardCost { start_at: day(n), unit_cost })
+                .to_vec(),
+        );
+        seed_aggregate(&mut s, 1, 10, 110);
+        let moved = line.qty;
+        let r = plan_apply(&mut s, &[line], ts()).unwrap();
+        assert_eq!(r.trx_lines[0].unit_cost, 100);
+        assert_eq!((r.posting_lines[0].amount, r.posting_lines[0].posted_at), (moved.abs() * 100, ts()));
+        let up = if moved > 0 { (100, 900) } else { (900, 100) };
+        let legs: Vec<_> = r.posting_lines[1..]
+            .iter()
+            .map(|p| (p.event_type, p.amount, (p.debit_account, p.credit_account), p.posted_at))
+            .collect();
+        let revaluation = PostingEventType::Revaluation;
+        assert_eq!(
+            legs,
+            vec![
+                (revaluation, moved.abs() * 30, up, day(1)),
+                (revaluation, moved.abs() * 20, (up.1, up.0), day(3)),
+            ]
+        );
+        assert_eq!(
+            r.pool_state_mutations,
+            vec![PoolStateMutation::UpsertAggregate {
+                pool_id: 1,
+                qty,
+                unit_cost: 110,
+                value_sum: qty * 110
+            }]
+        );
+    }
 }
 
 #[test]

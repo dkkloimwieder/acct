@@ -52,7 +52,7 @@ pub use plan::{
     LineType, PlanResult, PoolStateMutation, PostingEventType, PostingLineRequest, TrxLineOutput,
     TrxLineRequest,
 };
-pub use snapshot::{PoolStateRow, PostingAccounts, Snapshot};
+pub use snapshot::{PoolStateRow, PostingAccounts, Snapshot, StandardCost};
 pub use strict::{
     open_shortage, DepletionCosting, LayerDraw, StrictEvent, StrictFoldOutput, StrictLayer,
 };

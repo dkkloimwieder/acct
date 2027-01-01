@@ -44,6 +44,10 @@
 //! - `ledger_settle_pool(pool_id)` — force-drain ONE pool to its stream head
 //!   synchronously (the on-demand worker shape; recalc-e §7).
 //!
+//! - `ledger_change_standard_cost(sku_id, location_id, unit_cost, start_at)` —
+//!   a standard cost that is valid from a date in an open period. It revalues
+//!   the stock at that date and corrects the later entries (§5.1e).
+//!
 //! The extension allocates no shared memory: every submission's work happens in
 //! the calling backend, so `_PG_init` is a no-op beyond pgrx wiring.
 //!
@@ -53,6 +57,7 @@
 //! - `drain`            — `ledger_staging_drain`
 //! - `recalc`           — `ledger_recalc_step` + the claimed-pass machinery
 //! - `close`            — `ledger_close_period` / `ledger_settle_pool`
+//! - `revalue`          — `ledger_change_standard_cost`
 //! - `ledger_error_map` — LedgerError → ereport!(ERROR, ...) at the SPI boundary
 
 #![allow(unexpected_cfgs)]
@@ -66,6 +71,7 @@ pub(crate) mod cte;
 pub(crate) mod drain;
 pub(crate) mod ledger_error_map;
 pub(crate) mod recalc;
+pub(crate) mod revalue;
 pub(crate) mod submit;
 
 #[pg_guard]
