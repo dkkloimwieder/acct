@@ -55,4 +55,4 @@ pub use snapshot::{PoolStateRow, PostingAccounts, Snapshot};
 pub use strict::{
     open_shortage, DepletionCosting, LayerDraw, StrictEvent, StrictFoldOutput, StrictLayer,
 };
-pub use wac::{average_fold, AverageStock};
+pub use wac::{average_fold, AverageEvent, AverageFold, AverageStock, Resume, Unapplied};

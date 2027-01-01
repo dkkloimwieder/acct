@@ -71,11 +71,14 @@ use std::collections::HashMap;
 
 const TS_GRID: [&str; 6] = [T09, T10, T11, T12, T13, T14];
 const METHODS: [&str; 4] = ["fifo", "lifo", "wac", "std"];
+const AVERAGE_RANGES: [&str; 4] = ["moving", "day", "week", "period"];
 
 #[derive(Clone, Debug)]
 enum Op {
     Receipt { pool_idx: usize, ts_idx: usize, qty: i64, unit_cost: i64 },
     Deplete { pool_idx: usize, ts_idx: usize, qty: i64 },
+    /// Manual adjustment of the average cost pool, if it has a range.
+    Adjust { ts_idx: usize, value: i64 },
     Ingest,
     Step,
     CrashStep,
@@ -87,15 +90,21 @@ fn op_strategy(n_pools: usize) -> impl Strategy<Value = Op> {
             .prop_map(|(p, t, qty, unit_cost)| Op::Receipt { pool_idx: p, ts_idx: t, qty, unit_cost }),
         3 => (0..n_pools, 0..TS_GRID.len(), 1i64..=50)
             .prop_map(|(p, t, qty)| Op::Deplete { pool_idx: p, ts_idx: t, qty }),
+        1 => (0..TS_GRID.len(), -300i64..=300)
+            .prop_map(|(t, value)| Op::Adjust { ts_idx: t, value }),
         2 => Just(Op::Ingest),
         2 => Just(Op::Step),
         1 => Just(Op::CrashStep),
     ]
 }
 
-fn case_strategy() -> impl Strategy<Value = (usize, Vec<Op>)> {
+fn case_strategy() -> impl Strategy<Value = (usize, &'static str, Vec<Op>)> {
     (1usize..=METHODS.len()).prop_flat_map(|n_pools| {
-        (Just(n_pools), proptest::collection::vec(op_strategy(n_pools), 4..=14))
+        (
+            Just(n_pools),
+            proptest::sample::select(&AVERAGE_RANGES[..]),
+            proptest::collection::vec(op_strategy(n_pools), 4..=14),
+        )
     })
 }
 
@@ -119,12 +128,14 @@ async fn assert_gen_monotonic(pool: &PgPool, max_gen: &mut HashMap<i64, i64>) {
     assert_eq!(engaged, 0, "R9 backpressure engaged under a workload far below the bound");
 }
 
-async fn run_case(pool: &PgPool, n_pools: usize, ops: &[Op]) {
+async fn run_case(pool: &PgPool, n_pools: usize, range: &str, ops: &[Op]) {
     reset_state(pool).await;
     let consumer = reset_feed(pool).await;
     let mut max_gen: HashMap<i64, i64> = HashMap::new();
 
     seed_method_pools(pool, &METHODS[..n_pools]).await;
+    // The third pool is the average cost pool.
+    set_average_range(pool, 3, "-infinity", range).await.unwrap();
 
     // ── drive the random interleaving ────────────────────────────────────
     for (i, op) in ops.iter().enumerate() {
@@ -156,6 +167,11 @@ async fn run_case(pool: &PgPool, n_pools: usize, ops: &[Op]) {
                 .await;
                 if let Err(e) = res {
                     assert_eq!(sqlstate(&e), "23000", "only the strict qty gate may reject");
+                }
+            }
+            Op::Adjust { ts_idx, value } => {
+                if n_pools >= 3 && range != "moving" && value != 0 {
+                    adjust_at(pool, 3, source_id, TS_GRID[ts_idx], value).await.unwrap();
                 }
             }
             Op::Ingest => {
@@ -465,9 +481,9 @@ async fn recalc_matches_strict_replay_across_random_interleavings() {
     let strategy = case_strategy();
 
     for case_no in 0..cases {
-        let (n_pools, ops) = strategy.new_tree(&mut runner).expect("generate case").current();
-        println!("case {case_no}: pools={n_pools} ops={ops:?}");
-        run_case(&pool, n_pools, &ops).await;
+        let (n_pools, range, ops) = strategy.new_tree(&mut runner).expect("generate case").current();
+        println!("case {case_no}: pools={n_pools} range={range} ops={ops:?}");
+        run_case(&pool, n_pools, range, &ops).await;
     }
 
     drop_feed_slot(&pool).await;

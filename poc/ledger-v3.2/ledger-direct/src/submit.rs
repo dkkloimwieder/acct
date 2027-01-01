@@ -31,13 +31,19 @@
 //! touches only its own pool); within one pool, submission order is preserved
 //! (same-pool lines share a dispatch path and the sort is stable on index).
 //!
+//! A manual average cost adjustment is a `manual_adjustment_line` with `qty` 0
+//! and a signed `value`. It is valid only for a pool whose item uses a period
+//! weighted average on that date (design-v3.2 §5.1c).
+//!
 //! Any line failure raises ereport(ERROR) and aborts the whole submission —
 //! the trx row and every already-applied line roll back together.
 
 use std::collections::{BTreeSet, HashMap};
 
 use chrono::{DateTime, Utc};
-use ledger_core::{plan_apply, PoolMethod, PostingAccounts, ProvisionalBasis, TrxLineRequest};
+use ledger_core::{
+    plan_apply, LineType, PoolMethod, PostingAccounts, ProvisionalBasis, TrxLineRequest,
+};
 use pgrx::prelude::*;
 use serde::Deserialize;
 
@@ -56,6 +62,9 @@ pub(crate) struct LineJson {
     pub source_id: Option<i64>,
     pub qty: i64,
     pub unit_cost: i64,
+    /// The signed value of a manual average cost adjustment.
+    #[serde(default)]
+    pub value: i64,
 }
 
 /// Per-pool config resolved by the unlocked reference-data read.
@@ -75,6 +84,7 @@ struct PoolCfg {
 /// it lands on every trx_line as the recalc engine's R-1 ordering key
 /// (recalc-d D1).
 /// `lines` is a JSONB array of `{pool_id, line_type, source_id?, qty, unit_cost}`.
+/// A manual average cost adjustment also has `value`, with `qty` 0.
 ///
 /// Returns the new trx.id. Raises ereport!(ERROR, ...) on any failure; the
 /// caller's user-tx then aborts.
@@ -111,10 +121,12 @@ pub(crate) fn apply_submission(
     line_jsons: &[LineJson],
     enforce_backpressure: bool,
 ) -> i64 {
-    // Decode lines; zero-qty lines are no-ops (ledger-core's own convention).
+    // Decode lines; a line with no quantity and no value is a no-op.
+    // `adjustments` holds the value of each adjustment line, by line index.
+    let mut adjustments: HashMap<usize, i64> = HashMap::new();
     let mut lines: Vec<(usize, TrxLineRequest)> = Vec::with_capacity(line_jsons.len());
     for (idx, l) in line_jsons.iter().enumerate() {
-        if l.qty == 0 {
+        if l.qty == 0 && l.value == 0 {
             continue;
         }
         let lt = match decode_line_type(&l.line_type) {
@@ -124,6 +136,19 @@ pub(crate) fn apply_submission(
                 format!("ledger_submit_trx: unknown line_type '{}'", l.line_type),
             ),
         };
+        if l.value != 0 {
+            if lt != LineType::ManualAdjustmentLine || l.qty != 0 || l.unit_cost != 0 {
+                bail(
+                    PgSqlErrorCode::ERRCODE_INVALID_PARAMETER_VALUE,
+                    format!(
+                        "ledger_submit_trx: pool {}: a value needs a manual_adjustment_line with \
+                         qty 0 and unit_cost 0",
+                        l.pool_id
+                    ),
+                );
+            }
+            adjustments.insert(idx, l.value);
+        }
         lines.push((
             idx,
             TrxLineRequest {
@@ -160,6 +185,12 @@ pub(crate) fn apply_submission(
                 },
             );
             unreachable!()
+        }
+    }
+
+    for (idx, line) in &lines {
+        if adjustments.contains_key(idx) {
+            require_period_average(line.pool_id, &cfgs[&line.pool_id], posted_at);
         }
     }
 
@@ -226,12 +257,67 @@ pub(crate) fn apply_submission(
     cte_lines.sort_by_key(|(idx, l)| (l.pool_id, *idx));
 
     let posted_at_txt = posted_at.to_rfc3339();
-    for (_, line) in cte_lines {
+    for (idx, line) in cte_lines {
         let cfg = cfgs.get(&line.pool_id).expect("validated above");
-        dispatch_cte_line(line, cfg, trx_id, &posted_at_txt);
+        match adjustments.get(idx) {
+            Some(&value) => dispatch_adjustment(line, value, cfg, trx_id, &posted_at_txt),
+            None => dispatch_cte_line(line, cfg, trx_id, &posted_at_txt),
+        }
     }
 
     trx_id
+}
+
+/// Reject a manual adjustment of a pool that has no period weighted average on
+/// the date of the adjustment.
+fn require_period_average(pool_id: i64, cfg: &PoolCfg, posted_at: DateTime<Utc>) {
+    let has_range = cfg.method == PoolMethod::Wac
+        && Spi::get_one_with_args::<bool>(
+            "SELECT average_range_start($1, $2::timestamptz) IS NOT NULL",
+            &[cfg.sku_id.into(), posted_at.to_rfc3339().into()],
+        )
+        .unwrap_or_else(|e| {
+            bail(
+                PgSqlErrorCode::ERRCODE_INTERNAL_ERROR,
+                format!("ledger_submit_trx: average range read failed on pool {pool_id}: {e}"),
+            )
+        })
+        .unwrap_or(false);
+    if !has_range {
+        bail(
+            PgSqlErrorCode::ERRCODE_INVALID_PARAMETER_VALUE,
+            format!(
+                "ledger_submit_trx: pool {pool_id} has no period weighted average on {}, so a \
+                 manual cost adjustment is not possible",
+                posted_at.date_naive()
+            ),
+        );
+    }
+}
+
+/// One manual average cost adjustment: the line type's account pair, swapped for
+/// a negative value.
+fn dispatch_adjustment(
+    line: &TrxLineRequest,
+    value: i64,
+    cfg: &PoolCfg,
+    trx_id: i64,
+    posted_at_txt: &str,
+) {
+    let accounts = cfg.accounts.as_ref().expect("validated in apply_submission");
+    let (rcv_debit, rcv_credit) = accounts.pair_for(line.line_type);
+    let (debit, credit) = if value > 0 { (rcv_debit, rcv_credit) } else { (rcv_credit, rcv_debit) };
+    let res = cte::wac_adjust(
+        line.pool_id,
+        value,
+        trx_id,
+        line.line_type.as_sql(),
+        line.source_id,
+        posted_at_txt,
+        debit,
+        credit,
+    );
+    expect_row(res, "average cost adjustment", line.pool_id);
 }
 
 /// One commutative line: pick the statement by (method, qty sign), the account
@@ -388,7 +474,7 @@ fn expect_row(res: Result<Option<i64>, pgrx::spi::Error>, what: &str, pool_id: i
 /// backpressure-throttled pool with SQLSTATE 53400. The probe doubles as the
 /// design's cheap global "backpressure active" flag — the throttled set is
 /// empty in the common case, so the ANY-lookup is one empty-index probe; only
-/// an engaged pool makes it a consult. Zero-qty lines were dropped before
+/// an engaged pool makes it a consult. No-op lines were dropped before
 /// `touched` was built, matching the `ledger_inbox` trigger's gate.
 fn check_backpressure(touched: &[i64]) {
     if touched.is_empty() {

@@ -11,13 +11,14 @@
 //! off the aggregate mutation, so an empty `mv` (the WAC qty gate failing)
 //! atomically writes nothing and surfaces as a `None` return.
 //!
-//! Four statements:
+//! Five statements:
 //! - WAC receipt / depletion — strict: the qty gate rides in the depletion's
 //!   WHERE (`qty - Δ >= 0`), and the cost leg posts. A depletion posts its
 //!   share of the book value (design-v3.2 §3.3) as an estimate, which the
 //!   recalc engine replaces (§5.1b); its line records the
 //!   pre-update running average for display. Formula-equal to
 //!   `ledger_core::wac`.
+//! - WAC value adjustment — adds a value to the aggregate, with no quantity.
 //! - FIFO/LIFO receipt / depletion — alt-C appends (design-v3.1 §16): no gate
 //!   (the aggregate goes negative and is flagged, not rejected), no posting_line
 //!   (recalc posts the only cost legs), observed cost recorded on the line
@@ -44,6 +45,7 @@ type Text = String;
 thread_local! {
     static PLAN_WAC_RECEIPT: RefCell<Option<OwnedPreparedStatement>> = const { RefCell::new(None) };
     static PLAN_WAC_DEPLETE: RefCell<Option<OwnedPreparedStatement>> = const { RefCell::new(None) };
+    static PLAN_WAC_ADJUST: RefCell<Option<OwnedPreparedStatement>> = const { RefCell::new(None) };
     static PLAN_FL_RECEIPT: RefCell<Option<OwnedPreparedStatement>> = const { RefCell::new(None) };
     static PLAN_FL_DEPLETE: RefCell<Option<OwnedPreparedStatement>> = const { RefCell::new(None) };
 }
@@ -104,6 +106,32 @@ ins_pl AS ( \
   INSERT INTO posting_line (trx_line_id, event_type, amount, debit_account, credit_account, posted_at) \
   SELECT ins_tl.id, 'inventory_depletion'::posting_event_type, \
          mv.amount, $7, $8, $6::timestamptz FROM ins_tl, mv \
+) \
+SELECT id FROM ins_tl";
+
+/// $1 pool_id, $2 signed value, $3 trx_id, $4 line_type, $5 line source_id,
+/// $6 posted_at, $7 debit, $8 credit (swapped for a negative value). The new
+/// average is an estimate for the next issues. The recalc engine gives the value
+/// to the whole range.
+const WAC_ADJUST: &str = "\
+WITH mv AS ( \
+  INSERT INTO pool_state (pool_id, layer_id, qty, unit_cost, value_sum) \
+  VALUES ($1, 0, 0, 0, $2) \
+  ON CONFLICT (pool_id, layer_id) DO UPDATE \
+     SET value_sum = pool_state.value_sum + $2, \
+         unit_cost = CASE WHEN pool_state.qty > 0 \
+                          THEN banker_div(pool_state.value_sum::numeric + $2::numeric, pool_state.qty) \
+                          ELSE pool_state.unit_cost END \
+  RETURNING 1 AS ok \
+), \
+ins_tl AS ( \
+  INSERT INTO trx_line (trx_id, pool_id, line_type, source_id, qty, unit_cost, value_amount, posted_at) \
+  SELECT $3, $1, $4::line_type, $5, 0, 0, $2, $6::timestamptz FROM mv \
+  RETURNING id \
+), \
+ins_pl AS ( \
+  INSERT INTO posting_line (trx_line_id, event_type, amount, debit_account, credit_account, posted_at) \
+  SELECT ins_tl.id, 'adjustment'::posting_event_type, abs($2), $7, $8, $6::timestamptz FROM ins_tl \
 ) \
 SELECT id FROM ins_tl";
 
@@ -253,6 +281,34 @@ pub(crate) fn wac_deplete(
     run_cte(
         &PLAN_WAC_DEPLETE,
         WAC_DEPLETE,
+        &pgrx::oids_of![Int8, Int8, Int8, Text, Int8, Text, Int8, Int8],
+        &args,
+    )
+}
+
+pub(crate) fn wac_adjust(
+    pool_id: i64,
+    value: i64,
+    trx_id: i64,
+    line_type: &str,
+    line_source_id: Option<i64>,
+    posted_at_rfc3339: &str,
+    debit: i64,
+    credit: i64,
+) -> Result<Option<i64>, pgrx::spi::Error> {
+    let args: [DatumWithOid<'_>; 8] = [
+        pool_id.into(),
+        value.into(),
+        trx_id.into(),
+        line_type.to_string().into(),
+        line_source_id.into(),
+        posted_at_rfc3339.to_string().into(),
+        debit.into(),
+        credit.into(),
+    ];
+    run_cte(
+        &PLAN_WAC_ADJUST,
+        WAC_ADJUST,
         &pgrx::oids_of![Int8, Int8, Int8, Text, Int8, Text, Int8, Int8],
         &args,
     )

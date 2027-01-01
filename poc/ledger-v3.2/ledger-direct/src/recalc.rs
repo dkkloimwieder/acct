@@ -4,7 +4,8 @@
 //! The recalc engine assigns the final cost of every FIFO, LIFO and average cost
 //! depletion. FIFO/LIFO hot-path appends record an observed provisional cost and
 //! post no GL (alt C, design-v3.1 §16). An average cost issue posts an estimate
-//! from the average in arrival order (design-v3.2 §5.1b). Each call to this function is one worker tick:
+//! from the average in arrival order (design-v3.2 §5.1b, §5.1c). Each call to
+//! this function is one worker tick:
 //!
 //! 1. **Claim** ONE dirty pool from `recalc_queue` (`FOR UPDATE SKIP LOCKED`,
 //!    oldest mark first — recalc-b D9). The queue-row lock is the per-pool
@@ -15,12 +16,14 @@
 //! 2. **Replay** the pool's physical events in R-1 `(posted_at, id)` order
 //!    through `ledger_core::{fifo,lifo}::strict_fold` or
 //!    `ledger_core::average_fold`. A clean pool replays incrementally from the
-//!    persisted layers, or the persisted average cost stock, at `settled_through` (the
-//!    live checkpoint — recalc-b D2/D4, O(new events)); a pool with a recost
-//!    floor set (a backdated event, R-2), an open shortage (the layers cannot
-//!    express it) or no frontier yet replays from opening (the oracle-equivalent correctness baseline; no historical
-//!    checkpoints in v3.2 — recalc-c D11). `cost_adjustment_line` rows are the
-//!    engine's own output and are never replay input.
+//!    persisted layers, or the persisted average cost stock, at
+//!    `settled_through` (the live checkpoint — recalc-b D2/D4, O(new events)).
+//!    A period weighted average replays from the start of its open range. A
+//!    pool with a recost floor set (a backdated event, R-2), an open shortage
+//!    or an unapplied adjustment (no checkpoint holds them), or no frontier yet
+//!    replays from opening (the oracle-equivalent correctness baseline; no
+//!    historical checkpoints in v3.2 — recalc-c D11). `cost_adjustment_line`
+//!    rows are the engine's own output and are never replay input.
 //! 3. **Write generation N** (recalc-d §5, Model 1) in this same transaction:
 //!    a `cost_settlement` + `cost_layer_consumption` row set per depletion
 //!    that is newly costed or whose authoritative cost changed; ONE
@@ -57,7 +60,10 @@
 
 use std::collections::HashMap;
 
-use ledger_core::{open_shortage, AverageStock, DepletionCosting, StrictEvent, StrictLayer};
+use ledger_core::{
+    average_fold, open_shortage, AverageEvent, AverageStock, DepletionCosting, Resume, StrictEvent,
+    StrictLayer, Unapplied,
+};
 use pgrx::prelude::*;
 use serde_json::json;
 
@@ -76,10 +82,14 @@ pub(crate) struct Claim {
     settled_id: Option<i64>,
     floor_at: Option<String>,
     floor_id: Option<i64>,
-    /// The pool was short at `settled_through`.
-    short: bool,
+    /// At `settled_through` the pool had a shortage or an unapplied adjustment,
+    /// which no checkpoint holds.
+    incomplete: bool,
     /// An average cost pool's stock at `settled_through`.
     stock: AverageStock,
+    /// Set if the last range of an average cost pool is still open: the start of
+    /// that range, and the stock that it opened with.
+    resume: Option<(String, AverageStock)>,
 }
 
 /// The methods whose final cost this engine assigns. The SQL side of the same
@@ -92,8 +102,25 @@ pub(crate) fn recalculated(method: &str) -> bool {
 enum Checkpoint {
     /// FIFO/LIFO: the open layers, persisted in `pool_state`.
     Layers(Vec<StrictLayer>),
-    /// Average cost: the stock, persisted in `pool_settlement`.
-    Average(AverageStock),
+    /// Average cost, persisted in `pool_settlement`.
+    Average(AverageCheckpoint),
+}
+
+#[derive(Default)]
+struct AverageCheckpoint {
+    /// The stock at the frontier.
+    stock: AverageStock,
+    resume: Option<(String, AverageStock)>,
+    unapplied: Option<Unapplied>,
+}
+
+/// Where a pass starts to read the pool's stream.
+enum ScanFrom {
+    Opening,
+    /// After this `(posted_at, id)`.
+    After(String, i64),
+    /// At this instant.
+    At(String),
 }
 
 /// What the journal carries for a depletion before this pass.
@@ -151,6 +178,10 @@ struct Scanned {
     unit_cost: i64,
     line_type: String,
     posted_at: String,
+    /// The value of a manual average cost adjustment, else 0.
+    value: i64,
+    /// `average_range_start` of an average cost entry.
+    range: Option<String>,
 }
 
 /// A depletion whose generation-N rows will be written this pass.
@@ -218,22 +249,45 @@ pub(crate) fn run_claimed_pass(claim: &Claim) -> PassOutcome {
     // at settled_through, which is always ABOVE the floor — recalc-b D4). A
     // pool that was short at the checkpoint also replays from opening, because
     // the next receipt re-costs depletions below the frontier.
-    let full_replay = claim.floor_at.is_some() || claim.settled_at.is_none() || claim.short;
+    let settled = match &claim.settled_at {
+        Some(at) if claim.floor_at.is_none() && !claim.incomplete => {
+            Some((at.clone(), claim.settled_id.unwrap_or(0)))
+        }
+        _ => None,
+    };
+    let full_replay = settled.is_none();
+    let (scan_from, opening_stock) = match (settled, &claim.resume) {
+        (None, _) => (ScanFrom::Opening, AverageStock::default()),
+        (Some(_), Some((at, stock))) => (ScanFrom::At(at.clone()), *stock),
+        (Some((at, id)), None) => (ScanFrom::After(at, id), claim.stock),
+    };
+    let scanned = scan_events(claim.pool_id, &scan_from);
 
-    let scanned = scan_events(
-        claim.pool_id,
-        if full_replay { None } else { Some((claim.settled_at.clone(), claim.settled_id)) },
-    );
-
-    let events: Vec<StrictEvent> = scanned
-        .iter()
-        .map(|s| StrictEvent { trx_line_id: s.id, qty: s.qty, unit_cost: s.unit_cost })
-        .collect();
     let (costings, checkpoint) = if claim.method == "wac" {
-        let opening = if full_replay { AverageStock::default() } else { claim.stock };
-        let (costings, stock) = ledger_core::average_fold(opening, &events);
-        (costings, Checkpoint::Average(stock))
+        let events: Vec<AverageEvent> = scanned
+            .iter()
+            .map(|s| AverageEvent {
+                trx_line_id: s.id,
+                qty: s.qty,
+                unit_cost: s.unit_cost,
+                value: s.value,
+                range: s.range.as_deref(),
+            })
+            .collect();
+        let fold = average_fold(opening_stock, &events);
+        let resume = match fold.resume {
+            Resume::Frontier => None,
+            Resume::Range(start, stock) => Some((start.to_string(), stock)),
+            Resume::Opening => Some(("-infinity".to_string(), AverageStock::default())),
+        };
+        let checkpoint =
+            AverageCheckpoint { stock: fold.stock, resume, unapplied: fold.unapplied };
+        (fold.costings, Checkpoint::Average(checkpoint))
     } else {
+        let events: Vec<StrictEvent> = scanned
+            .iter()
+            .map(|s| StrictEvent { trx_line_id: s.id, qty: s.qty, unit_cost: s.unit_cost })
+            .collect();
         let opening = if full_replay { Vec::new() } else { hydrate_layers(claim.pool_id) };
         let fold = match claim.method.as_str() {
             "fifo" => ledger_core::fifo::strict_fold(opening, &events),
@@ -315,14 +369,14 @@ pub(crate) fn run_claimed_pass(claim: &Claim) -> PassOutcome {
     // The persisted layers ARE the next pass's checkpoint; rewrite them
     // whenever the replay advanced state. Only this engine writes FIFO/LIFO
     // layer rows, and the claim lock excludes sibling workers.
-    let stock = match &checkpoint {
+    let average = match checkpoint {
         Checkpoint::Layers(layers) => {
             if !scanned.is_empty() {
-                materialize_layers(claim.pool_id, layers);
+                materialize_layers(claim.pool_id, &layers);
             }
-            AverageStock::default()
+            AverageCheckpoint::default()
         }
-        Checkpoint::Average(stock) => *stock,
+        Checkpoint::Average(average) => average,
     };
     let net_delta: i128 = pending.iter().map(|p| p.delta).sum();
     if net_delta != 0 {
@@ -336,7 +390,7 @@ pub(crate) fn run_claimed_pass(claim: &Claim) -> PassOutcome {
         .or_else(|| claim.settled_at.clone().map(|at| (at, claim.settled_id.unwrap_or(0))));
 
     let floor_pending = match &frontier {
-        Some((at, id)) => settle(claim, generation, at, *id, shortage, stock),
+        Some((at, id)) => settle(claim, generation, at, *id, shortage, &average),
         None => false, // nothing ever scanned and no frontier: pure no-op
     };
 
@@ -707,8 +761,9 @@ fn read_claim(
                 COALESCE(ps.recalc_generation, 0), \
                 ps.settled_through_posted_at::text, ps.settled_through_id, \
                 ps.recost_floor_posted_at::text, ps.recost_floor_id, \
-                COALESCE(ps.short_qty, 0) > 0, \
-                COALESCE(ps.settled_qty, 0), COALESCE(ps.settled_value, 0) \
+                COALESCE(ps.short_qty, 0) > 0 OR ps.unapplied_trx_line_id IS NOT NULL, \
+                COALESCE(ps.settled_qty, 0), COALESCE(ps.settled_value, 0), \
+                ps.resume_at::text, ps.resume_qty, ps.resume_value \
            FROM pool p \
            LEFT JOIN pool_settlement ps ON ps.pool_id = p.id \
           WHERE p.id = $1",
@@ -729,10 +784,20 @@ fn read_claim(
         settled_id: row.get::<i64>(4)?,
         floor_at: row.get::<String>(5)?,
         floor_id: row.get::<i64>(6)?,
-        short: row.get::<bool>(7)?.unwrap_or(false),
+        incomplete: row.get::<bool>(7)?.unwrap_or(false),
         stock: AverageStock {
             qty: row.get::<i64>(8)?.unwrap_or(0),
             value: row.get::<i64>(9)?.unwrap_or(0) as i128,
+        },
+        resume: match row.get::<String>(10)? {
+            Some(at) => Some((
+                at,
+                AverageStock {
+                    qty: row.get::<i64>(11)?.expect("resume_qty NOT NULL"),
+                    value: row.get::<i64>(12)?.expect("resume_value NOT NULL") as i128,
+                },
+            )),
+            None => None,
         },
     })
 }
@@ -784,23 +849,33 @@ fn hydrate_layers(pool_id: i64) -> Vec<StrictLayer> {
 }
 
 /// R-1 ordered scan of the pool's physical events — index range scan on
-/// `(pool_id, posted_at, id)`. `after` = the exclusive frontier for an
-/// incremental pass; `None` scans from opening.
-fn scan_events(pool_id: i64, after: Option<(Option<String>, Option<i64>)>) -> Vec<Scanned> {
-    let (after_at, after_id) = match after {
-        Some((at, id)) => (at, id),
-        None => (None, None),
+/// `(pool_id, posted_at, id)`.
+fn scan_events(pool_id: i64, from: &ScanFrom) -> Vec<Scanned> {
+    let (after_at, after_id, at) = match from {
+        ScanFrom::Opening => (None, None, None),
+        ScanFrom::After(at, id) => (Some(at.clone()), Some(*id), None),
+        ScanFrom::At(at) => (None, None, Some(at.clone())),
     };
     Spi::connect(|client| -> Result<Vec<Scanned>, pgrx::spi::Error> {
         let mut t = client.select(
-            "SELECT t.id, t.qty, t.unit_cost, t.line_type::text, t.posted_at::text \
+            // The item's range rules matter only to an average cost pool, and
+            // most items have none, so the lookup per entry is conditional.
+            "SELECT t.id, t.qty, t.unit_cost, t.line_type::text, t.posted_at::text, \
+                    COALESCE(t.value_amount, 0), \
+                    CASE WHEN r.sku_id IS NOT NULL \
+                         THEN average_range_start(r.sku_id, t.posted_at)::text END \
                FROM trx_line t \
+               LEFT JOIN (SELECT p.sku_id FROM pool p \
+                           WHERE p.id = $1 AND p.method = 'wac' \
+                             AND EXISTS (SELECT 1 FROM average_cost_range a \
+                                          WHERE a.sku_id = p.sku_id)) r ON true \
               WHERE t.pool_id = $1 \
                 AND t.line_type <> 'cost_adjustment_line' \
                 AND ($2::timestamptz IS NULL OR (t.posted_at, t.id) > ($2::timestamptz, $3)) \
+                AND ($4::timestamptz IS NULL OR t.posted_at >= $4::timestamptz) \
               ORDER BY t.posted_at, t.id",
             None,
-            &[pool_id.into(), after_at.into(), after_id.into()],
+            &[pool_id.into(), after_at.into(), after_id.into(), at.into()],
         )?;
         let mut out = Vec::new();
         while let Some(row) = t.next() {
@@ -810,6 +885,8 @@ fn scan_events(pool_id: i64, after: Option<(Option<String>, Option<i64>)>) -> Ve
                 unit_cost: row.get::<i64>(3)?.expect("trx_line.unit_cost NOT NULL"),
                 line_type: row.get::<String>(4)?.expect("trx_line.line_type NOT NULL"),
                 posted_at: row.get::<String>(5)?.expect("trx_line.posted_at NOT NULL"),
+                value: row.get::<i64>(6)?.expect("COALESCE is NOT NULL"),
+                range: row.get::<String>(7)?,
             });
         }
         Ok(out)
@@ -1175,8 +1252,8 @@ fn reconcile_aggregate_value(pool_id: i64, net_delta: i128) {
 /// are load-bearing for `cost_layer_consumption`'s primary key, so no pass may
 /// ever lower one; a no-op pass writes its claimed generation back unchanged
 /// (`GREATEST(g, g) = g` — D6 preserved). `open_shortage` is the fold's
-/// (quantity, temporary value) still short at the frontier, and `stock` is an
-/// average cost pool's checkpoint there. Returns whether a floor is still pending
+/// (quantity, temporary value) still short at the frontier, and `average` is an
+/// average cost pool's checkpoint. Returns whether a floor is still pending
 /// after this settle.
 fn settle(
     claim: &Claim,
@@ -1184,17 +1261,24 @@ fn settle(
     frontier_at: &str,
     frontier_id: i64,
     open_shortage: (i64, i128),
-    stock: AverageStock,
+    average: &AverageCheckpoint,
 ) -> bool {
     let (short_qty, short_value) = open_shortage;
     let short_value = value_i64(short_value, claim.pool_id);
-    let stock_value = value_i64(stock.value, claim.pool_id);
+    let (resume_at, resume) = match &average.resume {
+        Some((at, stock)) => (Some(at.clone()), *stock),
+        None => (None, AverageStock::default()),
+    };
+    let unapplied_value = average.unapplied.map_or(0, |u| value_i64(u.value, claim.pool_id));
     Spi::connect_mut(|client| -> Result<bool, pgrx::spi::Error> {
         let mut t = client.update(
             "INSERT INTO pool_settlement \
                     (pool_id, recalc_generation, settled_through_posted_at, settled_through_id, \
-                     last_recalc_at, short_qty, short_value, settled_qty, settled_value) \
-             VALUES ($1, $2, $3::timestamptz, $4, now(), $7, $8, $9, $10) \
+                     last_recalc_at, short_qty, short_value, settled_qty, settled_value, \
+                     resume_at, resume_qty, resume_value, \
+                     unapplied_value, unapplied_trx_line_id) \
+             VALUES ($1, $2, $3::timestamptz, $4, now(), $7, $8, $9, $10, \
+                     $11::timestamptz, $12, $13, $14, $15) \
              ON CONFLICT (pool_id) DO UPDATE SET \
                  recalc_generation = GREATEST(pool_settlement.recalc_generation, \
                                               EXCLUDED.recalc_generation), \
@@ -1212,7 +1296,12 @@ fn settle(
                  short_qty = EXCLUDED.short_qty, \
                  short_value = EXCLUDED.short_value, \
                  settled_qty = EXCLUDED.settled_qty, \
-                 settled_value = EXCLUDED.settled_value \
+                 settled_value = EXCLUDED.settled_value, \
+                 resume_at = EXCLUDED.resume_at, \
+                 resume_qty = EXCLUDED.resume_qty, \
+                 resume_value = EXCLUDED.resume_value, \
+                 unapplied_value = EXCLUDED.unapplied_value, \
+                 unapplied_trx_line_id = EXCLUDED.unapplied_trx_line_id \
              RETURNING recost_floor_posted_at IS NOT NULL",
             None,
             &[
@@ -1224,8 +1313,13 @@ fn settle(
                 claim.floor_id.into(),
                 short_qty.into(),
                 short_value.into(),
-                stock.qty.into(),
-                stock_value.into(),
+                average.stock.qty.into(),
+                value_i64(average.stock.value, claim.pool_id).into(),
+                resume_at.into(),
+                resume.qty.into(),
+                value_i64(resume.value, claim.pool_id).into(),
+                unapplied_value.into(),
+                average.unapplied.map(|u| u.trx_line_id).into(),
             ],
         )?;
         Ok(t.next().and_then(|row| row.get::<bool>(1).ok().flatten()).unwrap_or(false))

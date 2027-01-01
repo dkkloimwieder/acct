@@ -51,6 +51,7 @@ use sqlx::PgPool;
 /// Day one (in-period) + day two (next period, past PERIOD_END).
 const TS_GRID: [&str; 8] = [T09, T10, T11, T12, T13, T14, N09, N10];
 const METHODS: [&str; 4] = ["fifo", "lifo", "wac", "std"];
+const AVERAGE_RANGES: [&str; 4] = ["moving", "day", "week", "period"];
 
 #[derive(Clone, Debug)]
 enum Op {
@@ -74,10 +75,11 @@ fn op_strategy(n_pools: usize) -> impl Strategy<Value = Op> {
 }
 
 /// (pools, ops, backdate probes (pool_idx, ts_idx ≤ day one), post-close pool)
-fn case_strategy() -> impl Strategy<Value = (usize, Vec<Op>, Vec<(usize, usize)>, usize)> {
+fn case_strategy() -> impl Strategy<Value = (usize, &'static str, Vec<Op>, Vec<(usize, usize)>, usize)> {
     (1usize..=METHODS.len()).prop_flat_map(|n_pools| {
         (
             Just(n_pools),
+            proptest::sample::select(&AVERAGE_RANGES[..]),
             proptest::collection::vec(op_strategy(n_pools), 4..=14),
             proptest::collection::vec((0..n_pools, 0..6usize), 1..=3),
             0..n_pools,
@@ -149,6 +151,7 @@ async fn assert_oracle_equivalence(pool: &PgPool, pid: i64, method: &str, tag: &
 async fn run_case(
     pool: &PgPool,
     n_pools: usize,
+    range: &str,
     ops: &[Op],
     backdates: &[(usize, usize)],
     post_close_pool: usize,
@@ -157,6 +160,8 @@ async fn run_case(
     let consumer = reset_feed(pool).await;
 
     seed_method_pools(pool, &METHODS[..n_pools]).await;
+    // The third pool is the average cost pool.
+    set_average_range(pool, 3, "-infinity", range).await.unwrap();
     create_period(pool, 1, PERIOD_START, PERIOD_END).await;
 
     // ── drive the random interleaving ────────────────────────────────────
@@ -440,10 +445,10 @@ async fn close_finalizes_exactly_across_random_workloads() {
     let strategy = case_strategy();
 
     for case_no in 0..cases {
-        let (n_pools, ops, backdates, post_close_pool) =
+        let (n_pools, range, ops, backdates, post_close_pool) =
             strategy.new_tree(&mut runner).expect("generate case").current();
-        println!("case {case_no}: pools={n_pools} post_close_pool={post_close_pool} ops={ops:?}");
-        run_case(&pool, n_pools, &ops, &backdates, post_close_pool).await;
+        println!("case {case_no}: pools={n_pools} range={range} post_close_pool={post_close_pool} ops={ops:?}");
+        run_case(&pool, n_pools, range, &ops, &backdates, post_close_pool).await;
     }
 
     drop_feed_slot(&pool).await;

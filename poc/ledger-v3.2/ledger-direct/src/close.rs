@@ -703,7 +703,7 @@ fn gate_pools(end_date: &str) -> Vec<GatePool> {
                LEFT JOIN pool_settlement ps ON ps.pool_id = p.id \
                LEFT JOIN LATERAL ( \
                    SELECT count(*)::bigint AS cnt, \
-                          COALESCE(sum(abs(t.qty) * t.unit_cost), 0)::bigint AS gross \
+                          COALESCE(sum(abs(t.qty) * t.unit_cost + COALESCE(abs(t.value_amount), 0)), 0)::bigint AS gross \
                      FROM trx_line t \
                     WHERE t.pool_id = p.id \
                       AND t.line_type <> 'cost_adjustment_line' \
@@ -838,6 +838,7 @@ fn sweep_pool(
     }
     if claim.method == "wac" {
         require_exact_average(pool_id);
+        reject_unapplied_adjustment(pool_id, period_end);
         return SweepResult { pool_id, residue: 0, posting_line_id: None, drain };
     }
     let residue = apply_residue(pool_id);
@@ -875,13 +876,13 @@ fn lock_aggregate(pool_id: i64) -> bool {
 
 /// An average cost pool has no residue: every posting changes `value_sum` by its
 /// exact amount, so at the head of the stream the aggregate equals the engine's
-/// own stock, less an open shortage. A difference is a defect, and a close must
+/// own stock, less an open shortage, plus an unapplied adjustment. A difference is a defect, and a close must
 /// not freeze it.
 fn require_exact_average(pool_id: i64) {
     let (qty, value) = Spi::connect_mut(|client| -> Result<(i64, i64), pgrx::spi::Error> {
         let mut t = client.update(
             "SELECT agg.qty - (ps.settled_qty - ps.short_qty), \
-                    agg.value_sum - (ps.settled_value - ps.short_value) \
+                    agg.value_sum - (ps.settled_value - ps.short_value + ps.unapplied_value) \
                FROM pool_state agg JOIN pool_settlement ps ON ps.pool_id = agg.pool_id \
               WHERE agg.pool_id = $1 AND agg.layer_id = 0",
             None,
@@ -902,6 +903,41 @@ fn require_exact_average(pool_id: i64) {
             format!(
                 "AverageMismatch: pool {pool_id} differs from its recalculated stock by \
                  quantity {qty} and value {value}"
+            ),
+        );
+    }
+}
+
+/// A period cannot close while a manual adjustment in it has no stock that can
+/// carry its value. Force does not bypass this. The operator posts the missing
+/// receipt, or reverses the adjustment in the same range.
+fn reject_unapplied_adjustment(pool_id: i64, period_end: &str) {
+    let found = Spi::connect_mut(|client| -> Result<Option<(i64, i64)>, pgrx::spi::Error> {
+        let mut t = client.update(
+            "SELECT l.id, ps.unapplied_value \
+               FROM pool_settlement ps JOIN trx_line l ON l.id = ps.unapplied_trx_line_id \
+              WHERE ps.pool_id = $1 \
+                AND l.posted_at < (($2::date + 1)::timestamp AT TIME ZONE 'UTC')",
+            None,
+            &[pool_id.into(), period_end.to_string().into()],
+        )?;
+        Ok(match t.next() {
+            Some(row) => Some((row.get(1)?.expect("NOT NULL"), row.get(2)?.expect("NOT NULL"))),
+            None => None,
+        })
+    })
+    .unwrap_or_else(|e| {
+        bail(
+            PgSqlErrorCode::ERRCODE_INTERNAL_ERROR,
+            format!("ledger_close_period: unapplied adjustment read failed: {e}"),
+        )
+    });
+    if let Some((line, value)) = found {
+        bail(
+            PgSqlErrorCode::ERRCODE_OBJECT_NOT_IN_PREREQUISITE_STATE,
+            format!(
+                "UnappliedAdjustment: pool {pool_id} has the manual cost adjustment {line}, and \
+                 its range has no quantity or not enough value to carry it (open value {value})"
             ),
         );
     }

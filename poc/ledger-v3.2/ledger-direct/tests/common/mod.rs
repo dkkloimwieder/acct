@@ -47,7 +47,7 @@ pub async fn reset_state(pool: &PgPool) {
                        cost_settlement, cost_layer_consumption, pool_settlement, \
                        recalc_queue, recalc_backlog, recalc_backpressure, \
                        ledger_inbox, trx_line, trx, \
-                       pool_state, pool, standard_cost, posting_account_map, \
+                       pool_state, pool, standard_cost, average_cost_range, posting_account_map, \
                        sku, location, account, accounting_period \
                        RESTART IDENTITY CASCADE",
     )
@@ -642,6 +642,17 @@ pub async fn open_shortage(pool: &PgPool, pool_id: i64) -> (i64, i64) {
         .unwrap_or((0, 0))
 }
 
+/// One entry of an average cost pool for [`reference_average`].
+pub struct AverageEntry {
+    pub id: i64,
+    pub qty: i64,
+    pub unit_cost: i64,
+    /// The value of a manual adjustment, else 0.
+    pub value: i64,
+    /// First day of the range that shares one average. None = moving.
+    pub range: Option<i64>,
+}
+
 /// What [`reference_average`] derives from one average cost pool's stream.
 pub struct ReferenceAverage {
     /// (issue id, exact value), in stream order.
@@ -650,57 +661,176 @@ pub struct ReferenceAverage {
     pub stock: (i64, i64),
     /// Issued units that no receipt supplied: (qty, observed-cost value).
     pub short: (i64, i64),
+    /// Adjustments that no stock can carry: (earliest id, value).
+    pub unapplied: Option<(i64, i64)>,
 }
 
-/// Independent moving weighted average (shares only banker_div with the
-/// engine), unit by unit as [`reference_walk`]. Events: (trx_line_id, signed
-/// qty, recorded unit_cost) in (posted_at, id) order.
-pub fn reference_average(events: &[(i64, i64, i64)]) -> ReferenceAverage {
+/// Independent weighted average (shares only banker_div with the engine), unit
+/// by unit as [`reference_walk`]. Entries in (posted_at, id) order.
+pub fn reference_average(entries: &[AverageEntry]) -> ReferenceAverage {
     let mut stock = (0i64, 0i64);
     let mut waiting: VecDeque<usize> = VecDeque::new();
     let mut costings: Vec<(i64, i64)> = Vec::new();
     let mut observed: Vec<i64> = Vec::new();
-    for &(id, qty, cost) in events {
-        if qty > 0 {
-            for _ in 0..qty {
+    let mut unapplied: Option<(i64, i64)> = None;
+    let mut at = 0;
+    while at < entries.len() {
+        let mut end = at + 1;
+        while entries[at].range.is_some()
+            && end < entries.len()
+            && entries[end].range == entries[at].range
+        {
+            end += 1;
+        }
+        let range = &entries[at..end];
+        at = end;
+
+        for e in range {
+            for _ in 0..e.qty.max(0) {
                 match waiting.pop_front() {
-                    Some(i) => costings[i].1 += cost,
-                    None => stock = (stock.0 + 1, stock.1 + cost),
+                    Some(i) => costings[i].1 += e.unit_cost,
+                    None => stock = (stock.0 + 1, stock.1 + e.unit_cost),
                 }
             }
-            continue;
         }
-        let supplied = stock.0.min(-qty);
-        let value = match supplied {
-            0 => 0,
-            n if n == stock.0 => stock.1,
-            n => banker_div(stock.1 as i128 * n as i128, stock.0),
-        };
-        stock = (stock.0 - supplied, stock.1 - value);
-        costings.push((id, value));
-        observed.push(cost);
-        waiting.extend(std::iter::repeat_n(costings.len() - 1, (-qty - supplied) as usize));
+        let value: i64 = range.iter().map(|e| e.value).sum();
+        if value != 0 {
+            if range[0].range.is_some() && stock.0 > 0 && stock.1 + value >= 0 {
+                stock.1 += value;
+            } else {
+                let first = range.iter().find(|e| e.value != 0).unwrap().id;
+                let (id, open) = unapplied.unwrap_or((first, 0));
+                unapplied = Some((id, open + value));
+            }
+        }
+        for e in range.iter().filter(|e| e.qty < 0) {
+            let supplied = stock.0.min(-e.qty);
+            let value = match supplied {
+                0 => 0,
+                n if n == stock.0 => stock.1,
+                n => banker_div(stock.1 as i128 * n as i128, stock.0),
+            };
+            stock = (stock.0 - supplied, stock.1 - value);
+            costings.push((e.id, value));
+            observed.push(e.unit_cost);
+            waiting.extend(std::iter::repeat_n(costings.len() - 1, (-e.qty - supplied) as usize));
+        }
     }
     let short = (waiting.len() as i64, waiting.iter().map(|&i| observed[i]).sum());
     for &i in &waiting {
         costings[i].1 += observed[i];
     }
-    ReferenceAverage { costings, stock, short }
+    ReferenceAverage { costings, stock, short, unapplied }
 }
 
-/// Every settled-state rule of an average cost pool that the engine brought to
-/// the head of its stream.
-pub async fn assert_average_settled(pool: &PgPool, pool_id: i64, tag: &str) {
-    let events: Vec<(i64, i64, i64)> = sqlx::query_as(
-        "SELECT id, qty, unit_cost FROM trx_line \
-          WHERE pool_id = $1 AND line_type <> 'cost_adjustment_line' ORDER BY posted_at, id",
+/// The physical stream of an average cost pool. The ranges come from the
+/// configuration tables, in days since 1970, and not from the SQL function that
+/// the engine uses.
+pub async fn average_entries(pool: &PgPool, pool_id: i64) -> Vec<AverageEntry> {
+    let rules: Vec<(Option<i64>, String)> = sqlx::query_as(
+        "SELECT CASE WHEN isfinite(r.effective_from) \
+                     THEN extract(epoch FROM r.effective_from::timestamp)::bigint / 86400 END, \
+                r.average_range::text \
+           FROM average_cost_range r JOIN pool p ON p.sku_id = r.sku_id \
+          WHERE p.id = $1 ORDER BY r.effective_from",
     )
     .bind(pool_id)
     .fetch_all(pool)
     .await
     .unwrap();
-    let Some(&(head, _, _)) = events.last() else { return };
-    let reference = reference_average(&events);
+    let periods: Vec<(i64, i64)> = sqlx::query_as(
+        "SELECT extract(epoch FROM start_date::timestamp)::bigint / 86400, \
+                extract(epoch FROM end_date::timestamp)::bigint / 86400 \
+           FROM accounting_period",
+    )
+    .fetch_all(pool)
+    .await
+    .unwrap();
+    let range_of = |day: i64| -> Option<i64> {
+        let (from, range) =
+            rules.iter().rfind(|(from, _)| from.is_none_or(|from| from <= day))?;
+        let period = periods.iter().find(|p| p.0 <= day && day <= p.1).map(|p| p.0).or_else(|| {
+            periods.iter().filter(|p| p.1 < day).map(|p| p.1 + 1).max()
+        });
+        let start = from.unwrap_or(i64::MIN).max(period.unwrap_or(i64::MIN));
+        match range.as_str() {
+            "moving" => None,
+            "day" => Some(day),
+            // 1970-01-01 is a Thursday, three days after a Monday.
+            "week" => Some(start.max(day - (day + 3).rem_euclid(7))),
+            "period" => Some(start),
+            other => panic!("unknown range {other}"),
+        }
+    };
+    let rows: Vec<(i64, i64, i64, i64, i64)> = sqlx::query_as(
+        "SELECT id, qty, unit_cost, COALESCE(value_amount, 0), \
+                floor(extract(epoch FROM posted_at) / 86400)::bigint \
+           FROM trx_line WHERE pool_id = $1 AND line_type <> 'cost_adjustment_line' \
+          ORDER BY posted_at, id",
+    )
+    .bind(pool_id)
+    .fetch_all(pool)
+    .await
+    .unwrap();
+    rows.into_iter()
+        .map(|(id, qty, unit_cost, value, day)| AverageEntry {
+            id,
+            qty,
+            unit_cost,
+            value,
+            range: range_of(day),
+        })
+        .collect()
+}
+
+/// Set the range of an item. `from` is a date or '-infinity'.
+pub async fn set_average_range(
+    pool: &PgPool,
+    sku_id: i64,
+    from: &str,
+    range: &str,
+) -> Result<(), sqlx::Error> {
+    sqlx::query(
+        "INSERT INTO average_cost_range (sku_id, effective_from, average_range) \
+         VALUES ($1, $2::date, $3::average_range) \
+         ON CONFLICT (sku_id, effective_from) DO UPDATE SET average_range = EXCLUDED.average_range",
+    )
+    .bind(sku_id)
+    .bind(from)
+    .bind(range)
+    .execute(pool)
+    .await
+    .map(|_| ())
+}
+
+/// The payload of a manual average cost adjustment.
+pub fn adjustment_line(pool_id: i64, value: i64) -> Value {
+    json!({"pool_id": pool_id, "line_type": "manual_adjustment_line",
+           "qty": 0, "unit_cost": 0, "value": value})
+}
+
+/// Submit a manual average cost adjustment.
+pub async fn adjust_at(
+    pool: &PgPool,
+    pool_id: i64,
+    source_id: i64,
+    posted_at: &str,
+    value: i64,
+) -> Result<i64, sqlx::Error> {
+    sqlx::query_scalar("SELECT ledger_submit_trx('manual_adjustment', $1, $2, $3::jsonb)")
+        .bind(source_id)
+        .bind(posted_at)
+        .bind(json!([adjustment_line(pool_id, value)]))
+        .fetch_one(pool)
+        .await
+}
+
+/// Every settled-state rule of an average cost pool that the engine brought to
+/// the head of its stream.
+pub async fn assert_average_settled(pool: &PgPool, pool_id: i64, tag: &str) {
+    let entries = average_entries(pool, pool_id).await;
+    let Some(head) = entries.last().map(|e| e.id) else { return };
+    let reference = reference_average(&entries);
 
     // The recorded value of each issue, and what its journal rows add up to.
     let recorded: Vec<(i64, Option<i64>, i64)> = sqlx::query_as(
@@ -736,16 +866,25 @@ pub async fn assert_average_settled(pool: &PgPool, pool_id: i64, tag: &str) {
         ((r.0, r.1), (r.2, r.3))
     };
     assert_eq!((settled, short), (reference.stock, reference.short), "{tag}: checkpoint {pool_id}");
+    let unapplied: (i64, Option<i64>) = sqlx::query_as(
+        "SELECT unapplied_value, unapplied_trx_line_id FROM pool_settlement WHERE pool_id = $1",
+    )
+    .bind(pool_id)
+    .fetch_one(pool)
+    .await
+    .unwrap();
+    let open = reference.unapplied.map_or(0, |u| u.1);
+    assert_eq!(unapplied, (open, reference.unapplied.map(|u| u.0)), "{tag}: unapplied {pool_id}");
     let (_, frontier, floor) = settlement_of(pool, pool_id).await.unwrap();
     assert_eq!((frontier, floor), (Some(head), false), "{tag}: frontier, pool {pool_id}");
 
     let (qty, unit_cost, value_sum) = aggregate(pool, pool_id).await.unwrap();
     assert_eq!(
         (qty, value_sum),
-        (reference.stock.0 - reference.short.0, reference.stock.1 - reference.short.1),
+        (reference.stock.0 - reference.short.0, reference.stock.1 - reference.short.1 + open),
         "{tag}: aggregate, pool {pool_id}"
     );
-    assert!(qty != 0 || value_sum == 0, "{tag}: an empty pool has no value, pool {pool_id}");
+    assert!(qty != 0 || value_sum == open, "{tag}: an empty pool has no value, pool {pool_id}");
     if qty > 0 {
         assert_eq!(unit_cost, banker_div(value_sum as i128, qty), "{tag}: average {pool_id}");
     }

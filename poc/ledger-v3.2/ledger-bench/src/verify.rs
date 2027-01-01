@@ -30,12 +30,12 @@
 //!                             in (posted_at, id) order (shares only
 //!                             banker_div with the engine) matches every
 //!                             depletion's max-generation authoritative cost.
-//!                             Per wac pool, an independent moving average in
+//!                             Per wac pool, an independent weighted average in
 //!                             the same order matches every authoritative value
 //!   V4  layer materialization persisted layers == the walk's open layers;
 //!                             after a close sweep (`expect_swept`),
 //!                             value_sum == Σ open-layer value exactly.
-//!                             A wac pool's value_sum == the moving average's
+//!                             A wac pool's value_sum == the weighted average's
 //!                             stock, before a sweep too
 //!
 //! Also emits the provisional-vs-authoritative drift distribution per method
@@ -150,36 +150,49 @@ fn reference_walk(newest_first: bool, events: &[(i64, i64, i64)]) -> ReferenceWa
     }
 }
 
-/// Independent moving weighted average (shares only banker_div with the
-/// engine), unit by unit as [`reference_walk`]. Returns the exact value of each
-/// issue in stream order, and the value left less any open shortage.
-fn reference_average(events: &[(i64, i64, i64)]) -> (Vec<(i64, i64)>, i64) {
+/// One entry of a wac pool: (trx_line_id, signed qty, unit cost, value of a manual
+/// adjustment, start of the range that shares one average or None).
+type AverageEntry = (i64, i64, i64, i64, Option<String>);
+
+/// Independent weighted average (shares only banker_div with the engine), unit by
+/// unit as [`reference_walk`]. Returns the exact value of each issue in stream
+/// order, and the pool's book value: the stock, plus the adjustments that no
+/// stock can carry, less any open shortage.
+fn reference_average(entries: &[AverageEntry]) -> (Vec<(i64, i64)>, i64) {
     let mut stock = (0i64, 0i64); // (qty, value)
     let mut waiting: VecDeque<usize> = VecDeque::new(); // issue index per missing unit
     let mut costings: Vec<(i64, i64)> = Vec::new();
     let mut observed: Vec<i64> = Vec::new();
-    for &(id, qty, cost) in events {
-        if qty > 0 {
-            for _ in 0..qty {
+    let mut net = 0;
+    for range in entries.chunk_by(|a, b| a.4.is_some() && a.4 == b.4) {
+        for &(_, qty, cost, _, _) in range {
+            for _ in 0..qty.max(0) {
                 match waiting.pop_front() {
                     Some(i) => costings[i].1 += cost,
                     None => stock = (stock.0 + 1, stock.1 + cost),
                 }
             }
-            continue;
         }
-        let supplied = stock.0.min(-qty);
-        let value = match supplied {
-            0 => 0,
-            n if n == stock.0 => stock.1,
-            n => banker_div(stock.1 as i128 * n as i128, stock.0),
-        };
-        stock = (stock.0 - supplied, stock.1 - value);
-        costings.push((id, value));
-        observed.push(cost);
-        waiting.extend(std::iter::repeat_n(costings.len() - 1, (-qty - supplied) as usize));
+        let adjustment: i64 = range.iter().map(|e| e.3).sum();
+        if range[0].4.is_some() && stock.0 > 0 && stock.1 + adjustment >= 0 {
+            stock.1 += adjustment;
+        } else {
+            net += adjustment;
+        }
+        for &(id, qty, cost, _, _) in range.iter().filter(|e| e.1 < 0) {
+            let supplied = stock.0.min(-qty);
+            let value = match supplied {
+                0 => 0,
+                n if n == stock.0 => stock.1,
+                n => banker_div(stock.1 as i128 * n as i128, stock.0),
+            };
+            stock = (stock.0 - supplied, stock.1 - value);
+            costings.push((id, value));
+            observed.push(cost);
+            waiting.extend(std::iter::repeat_n(costings.len() - 1, (-qty - supplied) as usize));
+        }
     }
-    let mut net = stock.1;
+    net += stock.1;
     for &i in &waiting {
         costings[i].1 += observed[i];
         net -= observed[i];
@@ -259,6 +272,22 @@ pub async fn run_verify(
     {
         report.events += 1;
         events_r1.entry(pid).or_default().push((id, qty, cost));
+    }
+
+    // The same stream of the wac pools, with adjustment values and ranges.
+    let mut average_entries: HashMap<i64, Vec<AverageEntry>> = HashMap::new();
+    for (pid, id, qty, cost, value, range) in
+        sqlx::query_as::<_, (i64, i64, i64, i64, i64, Option<String>)>(
+            "SELECT t.pool_id, t.id, t.qty, t.unit_cost, COALESCE(t.value_amount, 0), \
+                    average_range_start(p.sku_id, t.posted_at)::text \
+               FROM trx_line t JOIN pool p ON p.id = t.pool_id AND p.method = 'wac' \
+              WHERE t.line_type <> 'cost_adjustment_line' \
+              ORDER BY t.pool_id, t.posted_at, t.id",
+        )
+        .fetch_all(pool)
+        .await?
+    {
+        average_entries.entry(pid).or_default().push((id, qty, cost, value, range));
     }
 
     // Max-generation settlement per depletion.
@@ -362,7 +391,7 @@ pub async fn run_verify(
             if !expect_settled || events.is_empty() {
                 continue;
             }
-            let (reference, stock_value) = reference_average(&events);
+            let (reference, stock_value) = reference_average(&average_entries[pid]);
             if agg_value != stock_value {
                 report.fail(format!(
                     "V4 pool {pid} (wac): value_sum {agg_value} != reference {stock_value}"
@@ -599,12 +628,31 @@ mod tests {
     #[test]
     fn reference_average_takes_the_share_of_value() {
         // 4@1 and 6@2 hold 16. Issue 9 takes 14, and the last unit takes 2.
-        let events = [(1, 4, 1), (2, 6, 2), (3, -9, 2), (4, -1, 2)];
+        let entry = |(id, qty, cost): (i64, i64, i64)| (id, qty, cost, 0, None);
+        let events = [(1, 4, 1), (2, 6, 2), (3, -9, 2), (4, -1, 2)].map(entry);
         assert_eq!(reference_average(&events[..3]), (vec![(3, 14)], 2));
         assert_eq!(reference_average(&events), (vec![(3, 14), (4, 2)], 0));
         // 2 supplied at 10 and 3 short at 7, then 1 of them filled at 50.
-        let events = [(1, 2, 10), (2, -5, 7), (3, 1, 50)];
+        let events = [(1, 2, 10), (2, -5, 7), (3, 1, 50)].map(entry);
         assert_eq!(reference_average(&events), (vec![(2, 84)], -14));
+    }
+
+    #[test]
+    fn reference_average_gives_a_range_one_average() {
+        let entry = |(id, qty, cost, value, range): (i64, i64, i64, i64, &str)| {
+            (id, qty, cost, value, Some(range.to_string()))
+        };
+        // Range a: (10 × 10 + 10 × 20 + 100) / 20 = 20. Range b cannot carry -999.
+        let events = [
+            (1, 10, 10, 0, "a"),
+            (2, -5, 0, 0, "a"),
+            (3, 10, 20, 0, "a"),
+            (4, 0, 0, 100, "a"),
+            (5, 0, 0, -999, "b"),
+            (6, -1, 0, 0, "b"),
+        ]
+        .map(entry);
+        assert_eq!(reference_average(&events), (vec![(2, 100), (6, 20)], 280 - 999));
     }
 
     #[test]

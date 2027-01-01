@@ -1,7 +1,7 @@
 # design-v3.2: cost-ledger spec-of-record — the surviving architecture
 
 > **Status: spec-of-record.** This describes the v3.2 costing plane **as built** on `main` through
-> migration `0034` (see §2 for the migration high-water mark) and the `acct-1vur` hardening lane. It is
+> migration `0036` (see §2 for the migration high-water mark) and the `acct-1vur` hardening lane. It is
 > the authoritative description of the costing plane; the code is the implementation of this document,
 > not the other way round. Authoring work item: `acct-476a.1`.
 >
@@ -9,8 +9,8 @@
 > and `acct-1vur.7` (the period-creation frontier check, §7.2) are named at their sites. The owner
 > approved 13 rules for average cost on 2027-01-01. See
 > [`average-cost-design-proposal-2027-01-01.md`](average-cost-design-proposal-2027-01-01.md). The
-> moving weighted average is built (§3.3, §3a, §5.1b). The period weighted average (`acct-zrju.16`) and the
-> correction of transfers (`acct-zrju.15`) are not built. One valuation rule waits for an owner decision:
+> moving weighted average (§3.3, §3a, §5.1b) and the period weighted average (§5.1c) are built. The
+> correction of transfers (`acct-zrju.15`) is not built. One valuation rule waits for an owner decision:
 > `acct-zrju.11` (standard cost change on held stock).
 >
 > Decided inputs are consolidated **by reference** from design-v3.1 §16 (posture) / §17 (feed) / §18
@@ -105,6 +105,8 @@ as new migrations, never as edits.
 | `0032` | Open shortage | `pool_settlement.short_qty` and `short_value`: the shortage still open at the settled frontier. See §5.1a |
 | `0033` | Correction dates | Rejects a cost correction whose journal date is at or before the closed-period frontier. See §3a and §7.2 |
 | `0034` | Average cost recalculation | `recalc_owns(pool_method)`: the one SQL definition of the pools that the engine costs. Adds `authoritative_value` and `prior_value` to `cost_settlement`, and the average cost checkpoint `settled_qty` / `settled_value` to `pool_settlement`. Extends `ledger_feed_reseed()` to WAC pools and reseeds once. See §5.1b |
+| `0035` | Average cost range | `average_cost_range`: the range of each item, with the date from which it is valid. `average_range_start(sku_id, posted_at)`: the one SQL definition of a range. Adds the open-range checkpoint `resume_at` / `resume_qty` / `resume_value` to `pool_settlement`. Triggers cost the pools again when the configuration or the accounting periods change. See §5.1c |
+| `0036` | Average cost adjustment | `trx_line.value_amount`: the value of a manual adjustment. Adds `unapplied_value` and `unapplied_trx_line_id` to `pool_settlement`. See §5.1c |
 
 Two schema properties are load-bearing rather than incidental:
 
@@ -303,6 +305,7 @@ seeded `accounting_period` bounds from a session-dependent `current_date`, now p
 
 Callers send **inventory facts only**: `(pool_id, line_type, qty, unit_cost)` per line, plus the
 transaction's `trx_type`, `source_id`, and `posted_at`. Callers carry no chart-of-accounts knowledge.
+A manual adjustment of a period weighted average also has `value` (§5.1c).
 
 - `ledger_submit_trx(trx_type, source_id, posted_at, lines) → trx_id` — the direct path. `posted_at`
   is RFC3339 text and is bound by §3a.
@@ -467,6 +470,51 @@ Three parts differ from FIFO and LIFO:
 
 WAC pools are also in the scope of backpressure (§5.3), the gauges, the reseed (§6.1) and the close gate
 (§7.1). If entries arrive in date order, every estimate is exact and the pass posts no correction.
+
+### 5.1c Period weighted average
+
+Owner decision of 2027-01-01, `acct-zrju.16`. All issues of one range get one average:
+`(opening value + receipts + adjustments) / (opening quantity + receipts)`. The issues take their shares of the
+value one after another, as in §3.3, so an empty pool keeps no value.
+
+**The range.** `average_cost_range` holds `moving`, `day`, `week` or `period` for an item, with the date from
+which it is valid. It applies to all locations of the item. An item without a row uses the moving weighted
+average. `average_range_start()` gives the start of the range for an entry. Days are UTC days, as in the
+period close.
+
+- A week starts on Monday.
+- A range never crosses a limit of an accounting period, so a week at the end of a month has two averages.
+- Dates that no period covers form one range from the end of the previous period. If the configuration has a
+  later start date, that date is the start of the range.
+
+**Configuration changes.** A change is valid only from the first day of an open accounting period. Otherwise the
+trigger rejects it with `AverageRange:` (SQLSTATE `55000`). The first choice is free while the item has no
+entry, and its date is `-infinity`. A change queues a full replay of each pool that has entries on or after the
+date. A new or deleted accounting period moves the limits of ranges, so it also queues the pools with a week or
+period range. The trigger rejects it if it changes the cost of closed entries.
+
+**The fold.** In each range, `ledger_core::average_fold` applies the receipts first, then the adjustments, and
+then the issues. A receipt fills the oldest shortage of an earlier range first (§5.1a). If a range has too little
+stock for its issues, the rest is a shortage until a receipt of a later range fills it.
+
+**Checkpoint.** A later entry of an open range changes every issue in that range. So the pass stores the start of
+the last range in `resume_at`, and the stock before it in `resume_qty` and `resume_value`. The next pass reads
+the stream from there.
+
+**Manual adjustment.** The caller sends a `manual_adjustment_line` with `qty` 0, `unit_cost` 0 and a signed
+`value`. The hot path posts the value to the adjustment accounts, and it adds the value to `value_sum`. The
+engine then gives every issue of the range, and the closing stock, a share of it. The submit rejects an adjustment
+of a pool that has no period weighted average on that date. An item cannot change to `moving` on dates that
+hold an adjustment. If such a change and an adjustment commit at the same moment, the adjustment stays unapplied.
+To recover, set the range again.
+
+**Unapplied adjustment.** A range cannot carry a value if it has no quantity, or if its total value becomes
+negative. The value then stays in `pool_settlement.unapplied_value`, outside the recalculated stock. The
+period close aborts with `UnappliedAdjustment:` (SQLSTATE `55000`), also with `force`. The operator posts the
+missing receipt, or reverses the adjustment in the same range.
+
+Example: a July range opens with 10 units worth 1,000. Two issues take 2 and 3 units. An adjustment of 500 makes
+the average 150, so the issues cost 300 and 450. The closing stock is 5 units worth 750.
 
 ### 5.2 Idempotency (generation-delta, Model 1)
 
@@ -706,7 +754,8 @@ shortage value` in one statement whose `RETURNING old` yields the residue. The s
 next-period issue that is still short. That residue — banker-rounding remainder and the hot-path
 exact-empty flush — posts as a single zero-qty
 `cost_adjustment_line` + `posting_line` against `variance_acct` (NULL ⇒ `MissingVarianceAccount`, fail
-loud; §4.1), dated in the last instant of the period. A WAC pool has no residue (§5.1b). The sweep drains to head even when the period-scoped gate passed, because the residue is
+loud; §4.1), dated in the last instant of the period. A WAC pool has no residue (§5.1b), but an
+adjustment that no stock can carry aborts the close (§5.1c). The sweep drains to head even when the period-scoped gate passed, because the residue is
 only defined at full settlement.
 
 **4. Fence, re-check, stamp.** Take advisory `(32022, 0)` — the **global sentinel** every physical
@@ -826,15 +875,15 @@ exist so the operator sees that number *before* forcing.
 
 ## 8. Testing estate
 
-Eighteen test binaries, all against `poc_v3_2`. **One test run in flight at a time** — they share the
+Twenty test binaries, all against `poc_v3_2`. **One test run in flight at a time** — they share the
 database.
 
 | Layer | Coverage |
 |---|---|
-| Acceptance — core (`ledger-direct`) | `acceptance_direct_methods`, `acceptance_staging_drain`, `acceptance_recalc_engine` (14 cases), `acceptance_recalc_stale_claim` (two deterministic multi-session interleavings), `acceptance_recalc_backpressure` (7 cases), `acceptance_close_period` (20 cases) |
+| Acceptance — core (`ledger-direct`) | `acceptance_direct_methods`, `acceptance_staging_drain`, `acceptance_recalc_engine` (14 cases), `acceptance_recalc_stale_claim` (two deterministic multi-session interleavings), `acceptance_recalc_backpressure` (7 cases), `acceptance_close_period` (20 cases), `acceptance_average_range` (8 cases) |
 | Acceptance — hardening (`ledger-direct`) | `acceptance_period_admission` (8 cases: overlap/inversion rejected, gaps allowed, both uncovered-date holes closed, the frontier tracking the greatest closed `end_date`, and a two-session interleaving pinning the sentinel interlock), `acceptance_append_only` (6), `acceptance_timezone_independence`, `acceptance_posted_at_contract` (5), `acceptance_slot_recovery` |
 | Acceptance (`ledger-feed`) | `acceptance_feed_ingest` (10 cases) |
-| Property | `property_ledger_submit_trx`, `property_ledger_staging_drain` (100-case drain-vs-direct equivalence), `property_recalc_engine` (**R1–R12**), `property_close_period` (**C1–C10**), `property_backpressure`, `property_feed_ingest` |
+| Property | `property_ledger_submit_trx`, `property_ledger_staging_drain` (100-case drain-vs-direct equivalence), `property_recalc_engine` (**R1–R12**), `property_close_period` (**C1–C10**), `property_average_range` (**A1–A4**), `property_backpressure`, `property_feed_ingest` |
 | At scale | `ledger-bench soak` (whole architecture concurrently, then quiesce → verify → close → immutability probes), `ledger-bench verify` (**V1–V7** conservation + at-quiesce oracle equivalence + the drift distribution), `scripts/soak.sh`, `scripts/slo-sweep.sh` |
 
 **The correctness anchor** is unchanged from the PoC line: the engine's output is validated equal to a

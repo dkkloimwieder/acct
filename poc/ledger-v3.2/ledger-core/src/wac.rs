@@ -29,7 +29,7 @@ use crate::plan::{
     TrxLineRequest,
 };
 use crate::snapshot::Snapshot;
-use crate::strict::{DepletionCosting, StrictEvent};
+use crate::strict::DepletionCosting;
 
 /// The stock of an average cost pool at one position in its stream.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -38,30 +38,88 @@ pub struct AverageStock {
     pub value: i128,
 }
 
-/// Cost a pool's stream at the moving weighted average. `events` MUST arrive in
-/// business order `(posted_at, id)`, as for `strict_fold`.
+/// One entry of an average cost pool, for [`average_fold`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct AverageEvent<'a> {
+    pub trx_line_id: i64,
+    /// Signed: positive = receipt, negative = issue, 0 = value adjustment.
+    pub qty: i64,
+    /// A receipt's actual cost, or an issue's observed cost.
+    pub unit_cost: i64,
+    /// The value that an adjustment adds. 0 on a receipt and on an issue.
+    pub value: i64,
+    /// The start of the range that shares one average. `None` = the moving
+    /// weighted average, where each entry is a range of its own.
+    pub range: Option<&'a str>,
+}
+
+/// Where the next pass can start, if no entry arrives below the frontier.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Resume<'a> {
+    /// After the last entry, with the final stock.
+    Frontier,
+    /// At the start of the last range, with the stock that it opened with. A
+    /// later entry of that range changes every issue in it.
+    Range(&'a str, AverageStock),
+    /// At the start of the stream: the last range opened with a shortage or an
+    /// unapplied adjustment, which a stock cannot express.
+    Opening,
+}
+
+/// Adjustments that the engine cannot give to any stock.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Unapplied {
+    /// The earliest one.
+    pub trx_line_id: i64,
+    pub value: i128,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AverageFold<'a> {
+    pub costings: Vec<DepletionCosting>,
+    pub stock: AverageStock,
+    pub resume: Resume<'a>,
+    pub unapplied: Option<Unapplied>,
+}
+
+/// Cost a pool's stream at a weighted average. `events` MUST arrive in business
+/// order `(posted_at, id)`, as for `strict_fold`.
 ///
-/// An issue takes its share of the stock's value, and the issue that empties
-/// the stock takes all of it. If an issue finds too little stock, the rest is a
-/// shortage at the issue's observed cost. Every later receipt fills open
+/// The stream is a sequence of ranges. In a range, the receipts and the value
+/// adjustments enter the stock first. Each issue then takes its share of the
+/// stock's value, and the issue that empties the stock takes all of it. So all
+/// issues of a range get one average. With the moving weighted average each
+/// entry is its own range, and an issue gets the average at its own time.
+///
+/// If the issues of a range need more than the stock, the rest is a shortage at
+/// the issue's observed cost. Every receipt of a later range fills open
 /// shortages first, oldest issue first, and only the remainder enters the
-/// stock. So the stock and a shortage never exist together, and when no
-/// shortage is open the receipts' value equals the issues' value plus the
-/// stock's value exactly.
+/// stock.
 ///
-/// `opening` cannot express an open shortage. A caller whose pool was short at
-/// the checkpoint must fold the whole stream from an empty opening.
-pub fn average_fold(
-    opening: AverageStock,
-    events: &[StrictEvent],
-) -> (Vec<DepletionCosting>, AverageStock) {
+/// The adjustments of a range are not applied if the range has no quantity, or
+/// if they make its value negative. They stay in `unapplied`.
+///
+/// The value of the receipts and adjustments equals the value of the issues plus
+/// the stock plus the unapplied value, less the open shortages.
+///
+/// `opening` cannot express a shortage or an unapplied adjustment. If a pool has
+/// one at its checkpoint, fold the whole stream from an empty opening.
+pub fn average_fold<'a>(opening: AverageStock, events: &[AverageEvent<'a>]) -> AverageFold<'a> {
     let mut stock = opening;
     let mut costings: Vec<DepletionCosting> = Vec::new();
     // Indexes into `costings` with `uncovered_qty > 0`, oldest first.
     let mut short: VecDeque<usize> = VecDeque::new();
+    let mut unapplied: Option<Unapplied> = None;
+    let mut resume = Resume::Frontier;
 
-    for ev in events {
-        if ev.qty > 0 {
+    for range in events.chunk_by(|a, b| a.range.is_some() && a.range == b.range) {
+        resume = match range[0].range {
+            None => Resume::Frontier,
+            Some(_) if !short.is_empty() || unapplied.is_some() => Resume::Opening,
+            Some(start) => Resume::Range(start, stock),
+        };
+
+        for ev in range.iter().filter(|ev| ev.qty > 0) {
             let mut available = ev.qty;
             while available > 0 {
                 let Some(&idx) = short.front() else { break };
@@ -76,37 +134,51 @@ pub fn average_fold(
             }
             stock.qty += available;
             stock.value += available as i128 * ev.unit_cost as i128;
-            continue;
         }
 
-        let qty = ev.qty.unsigned_abs() as i64;
-        let take = qty.min(stock.qty);
-        let share = if take == 0 {
-            0
-        } else {
-            banker_div(stock.value * take as i128, stock.qty) as i128
-        };
-        stock.qty -= take;
-        stock.value -= share;
-        if take < qty {
-            short.push_back(costings.len());
+        let adjustments = || range.iter().filter(|ev| ev.value != 0);
+        if let Some(first) = adjustments().next() {
+            let value: i128 = adjustments().map(|ev| ev.value as i128).sum();
+            let applies = first.range.is_some() && stock.qty > 0 && stock.value + value >= 0;
+            if applies {
+                stock.value += value;
+            } else if value != 0 {
+                unapplied
+                    .get_or_insert(Unapplied { trx_line_id: first.trx_line_id, value: 0 })
+                    .value += value;
+            }
         }
-        costings.push(DepletionCosting {
-            depletion_trx_line_id: ev.trx_line_id,
-            qty,
-            observed_unit_cost: ev.unit_cost,
-            authoritative_unit_cost: ev.unit_cost,
-            authoritative_value: share,
-            uncovered_qty: qty - take,
-            draws: Vec::new(),
-        });
+
+        for ev in range.iter().filter(|ev| ev.qty < 0) {
+            let qty = ev.qty.unsigned_abs() as i64;
+            let take = qty.min(stock.qty);
+            let share = if take == 0 {
+                0
+            } else {
+                banker_div(stock.value * take as i128, stock.qty) as i128
+            };
+            stock.qty -= take;
+            stock.value -= share;
+            if take < qty {
+                short.push_back(costings.len());
+            }
+            costings.push(DepletionCosting {
+                depletion_trx_line_id: ev.trx_line_id,
+                qty,
+                observed_unit_cost: ev.unit_cost,
+                authoritative_unit_cost: ev.unit_cost,
+                authoritative_value: share,
+                uncovered_qty: qty - take,
+                draws: Vec::new(),
+            });
+        }
     }
 
     for c in &mut costings {
         c.authoritative_value += c.uncovered_qty as i128 * c.observed_unit_cost as i128;
         c.authoritative_unit_cost = banker_div(c.authoritative_value, c.qty);
     }
-    (costings, stock)
+    AverageFold { costings, stock, resume, unapplied }
 }
 
 pub(crate) fn apply_wac(
@@ -283,9 +355,23 @@ fn overflow(detail: String) -> LedgerError {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::strict::open_shortage;
 
-    fn ev(id: i64, qty: i64, unit_cost: i64) -> StrictEvent {
-        StrictEvent { trx_line_id: id, qty, unit_cost }
+    fn ev(id: i64, qty: i64, unit_cost: i64) -> AverageEvent<'static> {
+        AverageEvent { trx_line_id: id, qty, unit_cost, value: 0, range: None }
+    }
+
+    fn adjust(id: i64, value: i64) -> AverageEvent<'static> {
+        AverageEvent { trx_line_id: id, qty: 0, unit_cost: 0, value, range: None }
+    }
+
+    /// The events, all in one range.
+    fn in_range<'a>(start: &'a str, events: &[AverageEvent<'a>]) -> Vec<AverageEvent<'a>> {
+        events.iter().map(|e| AverageEvent { range: Some(start), ..*e }).collect()
+    }
+
+    fn fold<'a>(events: &[AverageEvent<'a>]) -> AverageFold<'a> {
+        average_fold(AverageStock::default(), events)
     }
 
     fn values(costings: &[DepletionCosting]) -> Vec<i128> {
@@ -295,70 +381,169 @@ mod tests {
     /// 10@200 dated before 10@100 and an issue of 5: the issue costs 750.
     #[test]
     fn a_backdated_receipt_changes_the_later_issue() {
-        let (c, stock) =
-            average_fold(AverageStock::default(), &[ev(3, 10, 200), ev(1, 10, 100), ev(2, -5, 100)]);
-        assert_eq!(values(&c), vec![750]);
-        assert_eq!(stock, AverageStock { qty: 15, value: 2250 });
+        let f = fold(&[ev(3, 10, 200), ev(1, 10, 100), ev(2, -5, 100)]);
+        assert_eq!(values(&f.costings), vec![750]);
+        assert_eq!(f.stock, AverageStock { qty: 15, value: 2250 });
     }
 
-    /// An issue never changes because of a receipt that is dated after it.
+    /// Moving: an issue never changes because of a receipt that is dated after
+    /// it. Period: it does, if the two share a range.
     #[test]
-    fn a_later_receipt_does_not_change_an_earlier_issue() {
-        let (c, stock) =
-            average_fold(AverageStock::default(), &[ev(1, 10, 100), ev(2, -5, 0), ev(3, 10, 200)]);
-        assert_eq!(values(&c), vec![500]);
-        assert_eq!(stock, AverageStock { qty: 15, value: 2500 });
+    fn a_later_receipt_changes_an_earlier_issue_only_in_its_range() {
+        let events = [ev(1, 10, 100), ev(2, -5, 0), ev(3, 10, 200)];
+        let f = fold(&events);
+        assert_eq!(values(&f.costings), vec![500]);
+        assert_eq!(f.stock, AverageStock { qty: 15, value: 2500 });
+        assert_eq!(f.resume, Resume::Frontier);
+
+        let f = fold(&in_range("a", &events));
+        assert_eq!(values(&f.costings), vec![750]);
+        assert_eq!(f.stock, AverageStock { qty: 15, value: 2250 });
+        assert_eq!(f.resume, Resume::Range("a", AverageStock::default()));
+    }
+
+    #[test]
+    fn the_opening_stock_is_part_of_the_range_average() {
+        let mut events = in_range("a", &[ev(1, 10, 100)]);
+        events.extend(in_range("b", &[ev(2, -5, 0), ev(3, 10, 400)]));
+        // (1,000 + 4,000) / 20 = 250.
+        let f = fold(&events);
+        assert_eq!(values(&f.costings), vec![1250]);
+        assert_eq!(f.stock, AverageStock { qty: 15, value: 3750 });
+        assert_eq!(f.resume, Resume::Range("b", AverageStock { qty: 10, value: 1000 }));
     }
 
     #[test]
     fn a_receipt_fills_the_oldest_shortage_before_it_enters_the_stock() {
         let events = [ev(1, 2, 10), ev(2, -5, 70), ev(3, -1, 80), ev(4, 2, 100), ev(5, 4, 30)];
         // 2@10 + 2@100 + 1 open at 70, and 1 open at 80.
-        let (c, stock) = average_fold(AverageStock::default(), &events[..4]);
-        assert_eq!(values(&c), vec![290, 80]);
-        assert_eq!(crate::strict::open_shortage(&c), (2, 150));
-        assert_eq!(stock, AverageStock::default());
+        let f = fold(&events[..4]);
+        assert_eq!(values(&f.costings), vec![290, 80]);
+        assert_eq!(open_shortage(&f.costings), (2, 150));
+        assert_eq!(f.stock, AverageStock::default());
         // Two of the four at 30 fill the rest, and two enter the stock.
-        let (c, stock) = average_fold(AverageStock::default(), &events);
-        assert_eq!(values(&c), vec![250, 30]);
-        assert_eq!(crate::strict::open_shortage(&c), (0, 0));
-        assert_eq!(stock, AverageStock { qty: 2, value: 60 });
+        let f = fold(&events);
+        assert_eq!(values(&f.costings), vec![250, 30]);
+        assert_eq!(open_shortage(&f.costings), (0, 0));
+        assert_eq!(f.stock, AverageStock { qty: 2, value: 60 });
     }
 
-    /// Every stream of five small events: no value is lost, an empty stock has
-    /// no value, and a fold that resumes from a checkpoint gives the same result.
+    /// An adjustment revalues every issue of its range and the closing stock.
+    #[test]
+    fn an_adjustment_revalues_the_whole_range() {
+        let events = [ev(1, -4, 0), ev(2, 10, 100), adjust(3, 200), ev(4, -1, 0)];
+        let f = fold(&in_range("a", &events));
+        assert_eq!(values(&f.costings), vec![480, 120]);
+        assert_eq!(f.stock, AverageStock { qty: 5, value: 600 });
+        assert_eq!(f.unapplied, None);
+    }
+
+    #[test]
+    fn an_adjustment_without_a_stock_that_can_carry_it_stays_unapplied() {
+        // No quantity. The next range does not take the value.
+        let mut events = in_range("a", &[adjust(1, 90), adjust(2, 10)]);
+        events.extend(in_range("b", &[ev(3, 1, 7)]));
+        let f = fold(&events);
+        assert_eq!(f.stock, AverageStock { qty: 1, value: 7 });
+        assert_eq!(f.unapplied, Some(Unapplied { trx_line_id: 1, value: 100 }));
+        assert_eq!(f.resume, Resume::Opening);
+        // A reversal in the same range removes it.
+        let f = fold(&in_range("a", &[adjust(1, 90), adjust(2, -90)]));
+        assert_eq!(f.unapplied, None);
+        // More than the value of the range.
+        let f = fold(&in_range("a", &[ev(1, 2, 10), adjust(2, -21)]));
+        assert_eq!(f.stock, AverageStock { qty: 2, value: 20 });
+        assert_eq!(f.unapplied, Some(Unapplied { trx_line_id: 2, value: -21 }));
+        // The moving weighted average has no adjustment.
+        let f = fold(&[ev(1, 2, 10), adjust(2, 5)]);
+        assert_eq!(f.unapplied, Some(Unapplied { trx_line_id: 2, value: 5 }));
+    }
+
+    /// Every stream of five small events, as a moving average, as two ranges and
+    /// as one range: no value is lost, an empty stock has no value, each issue of
+    /// a range is within one unit of the exact average, and a fold that resumes
+    /// gives the same result.
     #[test]
     fn every_small_stream_conserves_value_and_resumes() {
-        const CHOICES: [(i64, i64); 7] =
-            [(1, 1), (2, 3), (3, 4), (-1, 2), (-2, 5), (-3, 2), (-4, 1)];
-        for code in 0..CHOICES.len().pow(5) {
+        let choices = [
+            ev(0, 1, 1),
+            ev(0, 2, 3),
+            ev(0, 3, 4),
+            ev(0, -1, 2),
+            ev(0, -2, 5),
+            ev(0, -4, 1),
+            adjust(0, 5),
+            adjust(0, -4),
+        ];
+        const RANGES: [[Option<&str>; 5]; 4] = [
+            [None; 5],
+            [Some("a"); 5],
+            [Some("a"), Some("a"), Some("b"), Some("b"), Some("b")],
+            [None, Some("a"), Some("a"), Some("a"), None],
+        ];
+        for code in 0..choices.len().pow(5) {
             let mut rest = code;
-            let events: Vec<StrictEvent> = (1..=5)
+            let plain: Vec<AverageEvent> = (1..=5)
                 .map(|id| {
-                    let (qty, cost) = CHOICES[rest % CHOICES.len()];
-                    rest /= CHOICES.len();
-                    ev(id, qty, cost)
+                    let e = choices[rest % choices.len()];
+                    rest /= choices.len();
+                    AverageEvent { trx_line_id: id, ..e }
                 })
                 .collect();
-            let (costings, stock) = average_fold(AverageStock::default(), &events);
-            let (short_qty, short_value) = crate::strict::open_shortage(&costings);
-            let received: i128 =
-                events.iter().filter(|e| e.qty > 0).map(|e| e.qty as i128 * e.unit_cost as i128).sum();
-            let issued: i128 = values(&costings).iter().sum();
-            assert_eq!(received, issued - short_value + stock.value, "{events:?}");
-            assert_eq!(events.iter().map(|e| e.qty).sum::<i64>(), stock.qty - short_qty);
-            assert!(stock.value >= 0 && (stock.qty > 0 || stock.value == 0), "{events:?}");
-            assert!(stock.qty == 0 || short_qty == 0, "{events:?}");
-
-            for cut in 1..events.len() {
-                let (head, mid) = average_fold(AverageStock::default(), &events[..cut]);
-                if crate::strict::open_shortage(&head).0 > 0 {
-                    continue;
-                }
-                let (tail, end) = average_fold(mid, &events[cut..]);
-                assert_eq!(end, stock, "{events:?} cut {cut}");
-                assert_eq!([head, tail].concat(), costings, "{events:?} cut {cut}");
+            for ranges in RANGES {
+                let events: Vec<AverageEvent> = plain
+                    .iter()
+                    .zip(ranges)
+                    .map(|(e, range)| AverageEvent { range, ..*e })
+                    .collect();
+                check(&events);
             }
+        }
+    }
+
+    fn check(events: &[AverageEvent]) {
+        let f = fold(events);
+        let (short_qty, short_value) = open_shortage(&f.costings);
+        let received: i128 = events
+            .iter()
+            .filter(|e| e.qty >= 0)
+            .map(|e| e.qty as i128 * e.unit_cost as i128 + e.value as i128)
+            .sum();
+        let issued: i128 = values(&f.costings).iter().sum();
+        let unapplied = f.unapplied.map_or(0, |u| u.value);
+        assert_eq!(received, issued - short_value + f.stock.value + unapplied, "{events:?}");
+        assert_eq!(events.iter().map(|e| e.qty).sum::<i64>(), f.stock.qty - short_qty);
+        assert!(f.stock.value >= 0 && (f.stock.qty > 0 || f.stock.value == 0), "{events:?}");
+        assert!(f.stock.qty == 0 || short_qty == 0, "{events:?}");
+        assert!(f.costings.iter().all(|c| c.authoritative_value >= 0), "{events:?}");
+
+        // One range from an empty opening: compare with the exact average.
+        if events.iter().all(|e| e.range == Some("a")) && short_qty == 0 && unapplied == 0 {
+            let qty: i128 = events.iter().filter(|e| e.qty > 0).map(|e| e.qty as i128).sum();
+            for c in &f.costings {
+                let exact = received * c.qty as i128;
+                assert!((c.authoritative_value * qty - exact).abs() <= qty, "{events:?}");
+            }
+        }
+
+        for cut in 1..events.len() {
+            let head = fold(&events[..cut]);
+            if open_shortage(&head.costings).0 > 0 || head.unapplied.is_some() {
+                continue;
+            }
+            let (from, opening) = match head.resume {
+                Resume::Frontier => (cut, head.stock),
+                Resume::Range(start, stock) => {
+                    (events.iter().position(|e| e.range == Some(start)).unwrap(), stock)
+                }
+                Resume::Opening => (0, AverageStock::default()),
+            };
+            let tail = average_fold(opening, &events[from..]);
+            assert_eq!(tail.stock, f.stock, "{events:?} cut {cut}");
+            assert_eq!(tail.unapplied, f.unapplied, "{events:?} cut {cut}");
+            let kept = f.costings.len() - tail.costings.len();
+            assert_eq!(tail.costings, f.costings[kept..], "{events:?} cut {cut}");
+            assert_eq!(head.costings[..kept], f.costings[..kept], "{events:?} cut {cut}");
         }
     }
 }

@@ -1,8 +1,7 @@
 # Two average cost methods: approved design
 
-Status: approved by the owner on 2027-01-01. The moving weighted average is built: rules 2, 3, 4, 7, 8, 9
-and 10. The period weighted average (rules 5, 6, 11 and 12) and the correction of transfers (rule 13) are not built
-yet.
+Status: approved by the owner on 2027-01-01. Rules 1 to 12 are built: the moving weighted average
+and the period weighted average. The correction of transfers (rule 13) is not built yet.
 Background: `average-cost-types-and-rounding-2027-01-01.md`.
 
 ## The approved rules
@@ -88,7 +87,12 @@ Sources: [process manufacturing setup](https://docs.oracle.com/cd/E26401_01/doc.
 3. `acct-1vur.16`: recalculation of the moving average. Built. The 13 rules do not say what happens if an issue has
    an earlier date than its receipt. The engine uses the shortage rule of FIFO and LIFO (`acct-1vur.14`): the next
    receipt fills the oldest short issue first, at the receipt cost.
-4. `acct-zrju.16`: the average by period.
+4. `acct-zrju.16`: the average by period. Built. Design-v3.2 §5.1c describes it. The 13 rules do not state these
+   points:
+   - A week starts on Monday.
+   - Dates that no accounting period covers form one range until a period is created.
+   - The first choice for an item is free while the item has no entry.
+   - An adjustment that no stock can carry blocks the close until a receipt arrives or the operator reverses it.
 5. `acct-zrju.15`: transfers, before the document layer uses them.
 
 ## Test results

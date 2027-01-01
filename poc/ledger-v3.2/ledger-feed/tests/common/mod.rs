@@ -50,7 +50,7 @@ pub async fn reset_state(pool: &PgPool) {
         "TRUNCATE TABLE feed_reseed_pending, posting_line_dimension, posting_line, \
                        cost_settlement, cost_layer_consumption, pool_settlement, \
                        recalc_queue, ledger_inbox, trx_line, trx, \
-                       pool_state, pool, standard_cost, posting_account_map, \
+                       pool_state, pool, standard_cost, average_cost_range, posting_account_map, \
                        sku, location, account, accounting_period \
                        RESTART IDENTITY CASCADE",
     )
