@@ -263,9 +263,9 @@ costs. See design-v3.2 §5.1b. Tests: R11 and R12 in `property_recalc_engine`, C
 `property_close_period`, B1 to B6 with a wac pool in `property_backpressure`, and new cases in
 `acceptance_recalc_engine` and `acceptance_close_period`.
 
-**Period weighted average (acct-zrju.16) SHIPPED**: an item can use one average for each day, week or
-accounting period. Migration `0035` adds the configuration `average_cost_range` and the checkpoint of an
-open range. Migration `0036` adds the manual adjustment, which revalues a whole range. See design-v3.2 §5.1c.
+**Period weighted average (acct-zrju.16) SHIPPED**: an item can use one average for each range of N days,
+or for the full accounting period. The days count from the start of the period. Migrations `0035` and `0037` add
+the configuration `average_cost_range`, and `0035` adds the checkpoint of an open range. Migration `0036` adds the manual adjustment, which revalues a whole range. See design-v3.2 §5.1c.
 Tests: `acceptance_average_range`, A1 to A4 in `property_average_range`, and random ranges and adjustments in
 `property_recalc_engine` and `property_close_period`.
 

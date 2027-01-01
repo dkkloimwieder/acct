@@ -13,7 +13,8 @@ Background: `average-cost-types-and-rounding-2027-01-01.md`.
 4. Moving weighted average: the final cost of an issue is the average at its own date and time.
 5. Period weighted average: all issues of the range get one average,
    `(opening value + receipts) / (opening quantity + receipts)`.
-6. The range is a day, a week or the full accounting period. It always stops at the end of the accounting period.
+6. The range is any number of days, or the full accounting period. The first range starts at the start of the
+   accounting period. The last range stops at its end.
 7. A late, backdated entry makes the engine recalculate all the issues that it affects.
 8. Recalculation runs in the background. It always finishes before a period closes.
 9. A correction is the new cost minus the posted cost. Its journal date is the date of the original issue. The
@@ -35,7 +36,7 @@ replaces the estimate. The engine runs in the background, and the close always c
 |---|---|---|
 | Cost of an issue | The average at the date and time of the issue | One average for all issues of the range |
 | Formula | `pool value x quantity / pool quantity` | `(opening value + receipts of the range) x quantity / (opening quantity + receipts of the range)` |
-| Configuration | None | Day, week, or the full accounting period |
+| Configuration | None | A number of days, or the full accounting period |
 | A late entry changes | The later issues, until the period end | All issues of its range and of the later ranges |
 | The cost is exact | When all earlier entries are in the ledger | When the range ends and its entries are in the ledger |
 
@@ -66,8 +67,8 @@ Sources: [process manufacturing setup](https://docs.oracle.com/cd/E26401_01/doc.
 3. Number of corrections. With a monthly range, one late receipt changes every issue of the month. In a
    test of 4,000 random months it changed 100% of them, 83% with a week and 76% with a day. Many late entries
    must therefore share one run. Related: `acct-m0ab.1`.
-4. Range and accounting period. A week can cross a month end. The range must stop at the accounting period
-   end, or a closed month changes later.
+4. Range and accounting period. A range must not cross a period end, or a closed month changes later. So the
+   days count from the start of the period, and the last range stops at its end.
 
 ## Reasons for the decisions
 
@@ -89,8 +90,7 @@ Sources: [process manufacturing setup](https://docs.oracle.com/cd/E26401_01/doc.
    receipt fills the oldest short issue first, at the receipt cost.
 4. `acct-zrju.16`: the average by period. Built. Design-v3.2 §5.1c describes it. The 13 rules do not state these
    points:
-   - A week starts on Monday.
-   - Dates that no accounting period covers form one range until a period is created.
+   - For dates that no accounting period covers, the days count from the end of the previous period.
    - The first choice for an item is free while the item has no entry.
    - An adjustment that no stock can carry blocks the close until a receipt arrives or the operator reverses it.
 5. `acct-zrju.15`: transfers, before the document layer uses them.

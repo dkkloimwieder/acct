@@ -1,9 +1,6 @@
-//! The period weighted average (design-v3.2 §5.1c): one average for each day,
-//! week or accounting period, the configuration of the range, and the manual
-//! cost adjustment.
-//!
-//! June 2026 has 30 days. 2026-06-29 is a Monday and 2026-07-01 a Wednesday, so
-//! that week crosses the end of the June period.
+//! The period weighted average (design-v3.2 §5.1c): one average for each number
+//! of days or each accounting period, the configuration of the range, and the
+//! manual cost adjustment.
 
 mod common;
 
@@ -85,12 +82,11 @@ async fn all_issues_of_a_period_get_one_average() {
     assert_average_settled(&pool, p, "July").await;
 }
 
-/// A week that crosses the end of the month has two averages. A day range has one
-/// for each day.
+/// The last range of June is short, and July starts a new one.
 #[tokio::test]
 #[ignore = "needs running poc_v3_2 with ledger_direct installed"]
 async fn a_range_stops_at_the_end_of_the_accounting_period() {
-    for (range, tuesday, wednesday) in [("week", 200, 380), ("day", 200, 380), ("period", 200, 290)]
+    for (range, tuesday, wednesday) in [("7", 200, 380), ("1", 200, 380), ("period", 200, 290)]
     {
         let (pool, p) = setup(range).await;
         receipt_at(&pool, p, 1, &at("2026-06-29"), 4, 100).await;
@@ -127,23 +123,23 @@ async fn the_range_changes_only_on_the_first_day_of_an_open_period() {
     }
 
     for from in ["-infinity", "2026-07-02", "2026-08-01"] {
-        let err = set_average_range(&pool, 1, from, "week").await.unwrap_err();
+        let err = set_average_range(&pool, 1, from, "10").await.unwrap_err();
         assert_eq!(sqlstate(&err), "55000", "{from}: {err}");
         assert!(err.to_string().contains("AverageRange:"), "{err}");
     }
     assert!(drain_recalc(&pool).await.is_empty(), "a refused change queues nothing");
 
-    // (1,000 + 4,000) / 20 = 250, at both locations.
-    set_average_range(&pool, 1, "2026-07-01", "week").await.unwrap();
+    // July 1 to 10: (1,000 + 4,000) / 20 = 250, at both locations.
+    set_average_range(&pool, 1, "2026-07-01", "10").await.unwrap();
     recost(&pool).await;
     for (pid, &issue) in [p, 2].into_iter().zip(&july) {
-        assert_eq!(value_of(&pool, issue).await, 1250, "week");
-        assert_average_settled(&pool, pid, "week").await;
+        assert_eq!(value_of(&pool, issue).await, 1250, "10 days");
+        assert_average_settled(&pool, pid, "10 days").await;
     }
     // A wrong choice can be changed or deleted while the period is open.
-    set_average_range(&pool, 1, "2026-07-01", "day").await.unwrap();
+    set_average_range(&pool, 1, "2026-07-01", "1").await.unwrap();
     recost(&pool).await;
-    assert_eq!(value_of(&pool, july[0]).await, 500, "day");
+    assert_eq!(value_of(&pool, july[0]).await, 500, "1 day");
     sqlx::query("DELETE FROM average_cost_range WHERE effective_from = '2026-07-01'")
         .execute(&pool)
         .await
@@ -159,14 +155,47 @@ async fn the_range_changes_only_on_the_first_day_of_an_open_period() {
     }
     assert_eq!(value_of(&pool, july[0]).await, 1250, "the close uses the new range");
     for sql in [
-        "INSERT INTO average_cost_range VALUES (1, '2026-06-01', 'day')",
-        "UPDATE average_cost_range SET average_range = 'day' WHERE effective_from = '2026-07-01'",
+        "INSERT INTO average_cost_range VALUES (1, '2026-06-01', 'period')",
+        "UPDATE average_cost_range SET average_range = 'moving' WHERE effective_from = '2026-07-01'",
         "UPDATE average_cost_range SET effective_from = '2026-08-01' \
           WHERE effective_from = '2026-07-01'",
         "DELETE FROM average_cost_range WHERE effective_from = '2026-07-01'",
     ] {
         let err = sqlx::query(sql).execute(&pool).await.unwrap_err();
         assert_eq!(sqlstate(&err), "55000", "{sql}: {err}");
+    }
+}
+
+/// A range has any number of days. The first one starts on the first day of the
+/// period, and the last one stops at the end of the period.
+#[tokio::test]
+#[ignore = "needs running poc_v3_2 with ledger_direct installed"]
+async fn ranges_count_from_the_start_of_the_period() {
+    let (pool, _) = setup("10").await;
+    let start_of = |day: &str| {
+        sqlx::query_scalar::<_, String>(
+            "SELECT (average_range_start(1, $1::timestamptz) AT TIME ZONE 'UTC')::date::text",
+        )
+        .bind(at(day))
+        .fetch_one(&pool)
+    };
+    for (day, start) in [
+        ("2026-05-20", "-infinity"), // no period, and no earlier one
+        ("2026-06-01", "2026-06-01"),
+        ("2026-06-10", "2026-06-01"),
+        ("2026-06-11", "2026-06-11"),
+        ("2026-06-30", "2026-06-21"),
+        ("2026-07-01", "2026-07-01"),
+        ("2026-07-30", "2026-07-21"),
+        ("2026-07-31", "2026-07-31"),
+        ("2026-08-12", "2026-08-11"), // no period: counted from the end of July
+    ] {
+        assert_eq!(start_of(day).await.unwrap(), start, "{day}");
+    }
+    for bad in ["'days', now(), NULL", "'days', now(), 0", "'days', now(), -3", "'period', now(), 7"] {
+        let sql = format!("INSERT INTO average_cost_range VALUES (2, '-infinity', {bad})");
+        let err = sqlx::query(sqlx::AssertSqlSafe(sql)).execute(&pool).await.unwrap_err();
+        assert_eq!(sqlstate(&err), "23514", "{bad}: {err}");
     }
 }
 
@@ -263,7 +292,7 @@ async fn an_adjustment_needs_a_period_average() {
         assert_eq!(sqlstate(&err), "22023");
         assert!(err.to_string().contains("no period weighted average on 2026-07-10"), "{err}");
     }
-    set_average_range(&pool, 1, "2026-07-01", "day").await.unwrap();
+    set_average_range(&pool, 1, "2026-07-01", "1").await.unwrap();
     assert!(adjust_at(&pool, p, 9, &at("2026-06-30"), 50).await.is_err(), "June is moving");
     for bad in [
         json!({"pool_id": p, "line_type": "manual_adjustment_line", "qty": 1, "unit_cost": 0, "value": 5}),
@@ -288,7 +317,7 @@ async fn an_adjustment_needs_a_period_average() {
 #[tokio::test]
 #[ignore = "needs running poc_v3_2 with ledger_direct installed"]
 async fn an_adjustment_without_stock_blocks_the_close() {
-    let (pool, p) = setup("day").await;
+    let (pool, p) = setup("1").await;
     receipt_at(&pool, p, 1, &at("2026-06-10"), 10, 100).await;
     deplete_at(&pool, p, 2, &at("2026-06-11"), 10).await;
     let close = |id: i64| {
@@ -334,12 +363,13 @@ async fn a_range_change_during_a_pass_is_not_lost() {
             }
             mark_dirty(&pool, p).await;
             if pending {
-                set_average_range(&pool, 1, "2026-07-01", "day").await.unwrap();
+                set_average_range(&pool, 1, "2026-07-01", "1").await.unwrap();
             }
 
             let pass = "SELECT ledger_recalc_step()";
             let change = "INSERT INTO average_cost_range VALUES (1, '2026-07-01', 'period') \
-                          ON CONFLICT (sku_id, effective_from) DO UPDATE SET average_range = 'period'";
+                          ON CONFLICT (sku_id, effective_from) DO UPDATE \
+                             SET average_range = 'period', range_days = NULL";
             let (held, blocked) = if pass_first { (pass, change) } else { (change, pass) };
             let mut open = pool.begin().await.unwrap();
             sqlx::query(held).execute(&mut *open).await.unwrap();

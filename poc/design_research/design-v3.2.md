@@ -1,7 +1,7 @@
 # design-v3.2: cost-ledger spec-of-record — the surviving architecture
 
 > **Status: spec-of-record.** This describes the v3.2 costing plane **as built** on `main` through
-> migration `0036` (see §2 for the migration high-water mark) and the `acct-1vur` hardening lane. It is
+> migration `0037` (see §2 for the migration high-water mark) and the `acct-1vur` hardening lane. It is
 > the authoritative description of the costing plane; the code is the implementation of this document,
 > not the other way round. Authoring work item: `acct-476a.1`.
 >
@@ -107,6 +107,7 @@ as new migrations, never as edits.
 | `0034` | Average cost recalculation | `recalc_owns(pool_method)`: the one SQL definition of the pools that the engine costs. Adds `authoritative_value` and `prior_value` to `cost_settlement`, and the average cost checkpoint `settled_qty` / `settled_value` to `pool_settlement`. Extends `ledger_feed_reseed()` to WAC pools and reseeds once. See §5.1b |
 | `0035` | Average cost range | `average_cost_range`: the range of each item, with the date from which it is valid. `average_range_start(sku_id, posted_at)`: the one SQL definition of a range. Adds the open-range checkpoint `resume_at` / `resume_qty` / `resume_value` to `pool_settlement`. Triggers cost the pools again when the configuration or the accounting periods change. See §5.1c |
 | `0036` | Average cost adjustment | `trx_line.value_amount`: the value of a manual adjustment. Adds `unapplied_value` and `unapplied_trx_line_id` to `pool_settlement`. See §5.1c |
+| `0037` | Range in days | `average_cost_range.range_days`: a range is any number of days from the start of the accounting period, or the full period. Replaces the calendar day and week of `0035`. See §5.1c |
 
 Two schema properties are load-bearing rather than incidental:
 
@@ -477,21 +478,24 @@ Owner decision of 2027-01-01, `acct-zrju.16`. All issues of one range get one av
 `(opening value + receipts + adjustments) / (opening quantity + receipts)`. The issues take their shares of the
 value one after another, as in §3.3, so an empty pool keeps no value.
 
-**The range.** `average_cost_range` holds `moving`, `day`, `week` or `period` for an item, with the date from
-which it is valid. It applies to all locations of the item. An item without a row uses the moving weighted
+**The range.** `average_cost_range` holds `moving`, `days` (with the number in `range_days`) or `period` for an
+item, with the date from which it is valid. It applies to all locations of the item. An item without a row uses the moving weighted
 average. `average_range_start()` gives the start of the range for an entry. Days are UTC days, as in the
 period close.
 
-- A week starts on Monday.
-- A range never crosses a limit of an accounting period, so a week at the end of a month has two averages.
-- Dates that no period covers form one range from the end of the previous period. If the configuration has a
-  later start date, that date is the start of the range.
+- The first range starts on the first day of the accounting period. Each later range starts where the previous
+  one stops.
+- The last range stops at the end of the period, so it can be shorter. With 7 days, a month of 31 days has the
+  ranges 1 to 7, 8 to 14, 15 to 21, 22 to 28 and 29 to 31.
+- If the number of days is larger than the period, the full period is one range.
+- For dates that no period covers, the count starts on the day after the previous period. Without a previous
+  period, all those dates form one range.
 
 **Configuration changes.** A change is valid only from the first day of an open accounting period. Otherwise the
 trigger rejects it with `AverageRange:` (SQLSTATE `55000`). The first choice is free while the item has no
 entry, and its date is `-infinity`. A change queues a full replay of each pool that has entries on or after the
-date. A new or deleted accounting period moves the limits of ranges, so it also queues the pools with a week or
-period range. The trigger rejects it if it changes the cost of closed entries.
+date. A new or deleted accounting period moves the limits of ranges, so it also queues the pools that use a
+range. The trigger rejects it if it changes the cost of closed entries.
 
 **The fold.** In each range, `ledger_core::average_fold` applies the receipts first, then the adjustments, and
 then the issues. A receipt fills the oldest shortage of an earlier range first (§5.1a). If a range has too little
@@ -880,7 +884,7 @@ database.
 
 | Layer | Coverage |
 |---|---|
-| Acceptance — core (`ledger-direct`) | `acceptance_direct_methods`, `acceptance_staging_drain`, `acceptance_recalc_engine` (14 cases), `acceptance_recalc_stale_claim` (two deterministic multi-session interleavings), `acceptance_recalc_backpressure` (7 cases), `acceptance_close_period` (20 cases), `acceptance_average_range` (8 cases) |
+| Acceptance — core (`ledger-direct`) | `acceptance_direct_methods`, `acceptance_staging_drain`, `acceptance_recalc_engine` (14 cases), `acceptance_recalc_stale_claim` (two deterministic multi-session interleavings), `acceptance_recalc_backpressure` (7 cases), `acceptance_close_period` (20 cases), `acceptance_average_range` (9 cases) |
 | Acceptance — hardening (`ledger-direct`) | `acceptance_period_admission` (8 cases: overlap/inversion rejected, gaps allowed, both uncovered-date holes closed, the frontier tracking the greatest closed `end_date`, and a two-session interleaving pinning the sentinel interlock), `acceptance_append_only` (6), `acceptance_timezone_independence`, `acceptance_posted_at_contract` (5), `acceptance_slot_recovery` |
 | Acceptance (`ledger-feed`) | `acceptance_feed_ingest` (10 cases) |
 | Property | `property_ledger_submit_trx`, `property_ledger_staging_drain` (100-case drain-vs-direct equivalence), `property_recalc_engine` (**R1–R12**), `property_close_period` (**C1–C10**), `property_average_range` (**A1–A4**), `property_backpressure`, `property_feed_ingest` |

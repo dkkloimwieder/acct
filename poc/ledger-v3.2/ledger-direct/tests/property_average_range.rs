@@ -3,9 +3,8 @@
 //! Each case has one item at two locations, dates from 2026-06-26 to 2026-07-12,
 //! and a June period. In a random order it enters receipts, issues and manual
 //! adjustments, changes the range of the item, creates or deletes the July
-//! period, and runs the feed and the engine. June ends on a Tuesday. The July
-//! period starts on Wednesday 2026-07-08, so it splits a week and the uncovered
-//! days after June.
+//! period, and runs the feed and the engine. The July period starts on
+//! 2026-07-08, so it splits the uncovered days after June.
 //!
 //!   A1  after the engine is at rest, every issue, the checkpoint, the journal and
 //!       the aggregate equal an independent average that reads the configuration
@@ -24,7 +23,7 @@ use proptest::test_runner::TestRunner;
 use serde_json::{json, Value};
 use sqlx::PgPool;
 
-const RANGES: [&str; 4] = ["moving", "day", "week", "period"];
+const RANGES: [&str; 7] = ["moving", "1", "2", "5", "7", "100", "period"];
 const POOLS: [i64; 2] = [1, 2];
 
 #[derive(Clone, Debug)]

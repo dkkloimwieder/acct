@@ -727,10 +727,10 @@ pub fn reference_average(entries: &[AverageEntry]) -> ReferenceAverage {
 /// configuration tables, in days since 1970, and not from the SQL function that
 /// the engine uses.
 pub async fn average_entries(pool: &PgPool, pool_id: i64) -> Vec<AverageEntry> {
-    let rules: Vec<(Option<i64>, String)> = sqlx::query_as(
+    let rules: Vec<(Option<i64>, String, Option<i32>)> = sqlx::query_as(
         "SELECT CASE WHEN isfinite(r.effective_from) \
                      THEN extract(epoch FROM r.effective_from::timestamp)::bigint / 86400 END, \
-                r.average_range::text \
+                r.average_range::text, r.range_days \
            FROM average_cost_range r JOIN pool p ON p.sku_id = r.sku_id \
           WHERE p.id = $1 ORDER BY r.effective_from",
     )
@@ -747,18 +747,19 @@ pub async fn average_entries(pool: &PgPool, pool_id: i64) -> Vec<AverageEntry> {
     .await
     .unwrap();
     let range_of = |day: i64| -> Option<i64> {
-        let (from, range) =
-            rules.iter().rfind(|(from, _)| from.is_none_or(|from| from <= day))?;
+        let (from, range, days) =
+            rules.iter().rfind(|(from, _, _)| from.is_none_or(|from| from <= day))?;
         let period = periods.iter().find(|p| p.0 <= day && day <= p.1).map(|p| p.0).or_else(|| {
             periods.iter().filter(|p| p.1 < day).map(|p| p.1 + 1).max()
         });
-        let start = from.unwrap_or(i64::MIN).max(period.unwrap_or(i64::MIN));
+        let first = (*from).max(period);
         match range.as_str() {
             "moving" => None,
-            "day" => Some(day),
-            // 1970-01-01 is a Thursday, three days after a Monday.
-            "week" => Some(start.max(day - (day + 3).rem_euclid(7))),
-            "period" => Some(start),
+            "period" => Some(first.unwrap_or(i64::MIN)),
+            // Walk from the first day of the period, one range after another.
+            "days" => Some(first.map_or(i64::MIN, |first| {
+                (first..=day).step_by(days.unwrap() as usize).last().unwrap()
+            })),
             other => panic!("unknown range {other}"),
         }
     };
@@ -783,21 +784,25 @@ pub async fn average_entries(pool: &PgPool, pool_id: i64) -> Vec<AverageEntry> {
         .collect()
 }
 
-/// Set the range of an item. `from` is a date or '-infinity'.
+/// Set the range of an item. `from` is a date or '-infinity'. `range` is
+/// `moving`, `period` or a number of days.
 pub async fn set_average_range(
     pool: &PgPool,
     sku_id: i64,
     from: &str,
     range: &str,
 ) -> Result<(), sqlx::Error> {
+    let days: Option<i32> = range.parse().ok();
     sqlx::query(
-        "INSERT INTO average_cost_range (sku_id, effective_from, average_range) \
-         VALUES ($1, $2::date, $3::average_range) \
-         ON CONFLICT (sku_id, effective_from) DO UPDATE SET average_range = EXCLUDED.average_range",
+        "INSERT INTO average_cost_range (sku_id, effective_from, average_range, range_days) \
+         VALUES ($1, $2::date, $3::average_range, $4) \
+         ON CONFLICT (sku_id, effective_from) DO UPDATE \
+            SET average_range = EXCLUDED.average_range, range_days = EXCLUDED.range_days",
     )
     .bind(sku_id)
     .bind(from)
-    .bind(range)
+    .bind(if days.is_some() { "days" } else { range })
+    .bind(days)
     .execute(pool)
     .await
     .map(|_| ())

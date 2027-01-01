@@ -71,7 +71,7 @@ use std::collections::HashMap;
 
 const TS_GRID: [&str; 6] = [T09, T10, T11, T12, T13, T14];
 const METHODS: [&str; 4] = ["fifo", "lifo", "wac", "std"];
-const AVERAGE_RANGES: [&str; 4] = ["moving", "day", "week", "period"];
+const AVERAGE_RANGES: [&str; 5] = ["moving", "1", "3", "7", "period"];
 
 #[derive(Clone, Debug)]
 enum Op {

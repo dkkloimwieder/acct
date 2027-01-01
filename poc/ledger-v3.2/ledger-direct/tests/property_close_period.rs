@@ -51,7 +51,7 @@ use sqlx::PgPool;
 /// Day one (in-period) + day two (next period, past PERIOD_END).
 const TS_GRID: [&str; 8] = [T09, T10, T11, T12, T13, T14, N09, N10];
 const METHODS: [&str; 4] = ["fifo", "lifo", "wac", "std"];
-const AVERAGE_RANGES: [&str; 4] = ["moving", "day", "week", "period"];
+const AVERAGE_RANGES: [&str; 5] = ["moving", "1", "3", "7", "period"];
 
 #[derive(Clone, Debug)]
 enum Op {
