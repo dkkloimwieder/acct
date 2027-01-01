@@ -53,8 +53,14 @@ Sources: [process manufacturing setup](https://docs.oracle.com/cd/E26401_01/doc.
 3. A change of method or range starts only at the first day of an open accounting period. Business Central also
    allows only one average period in a fiscal year. IAS 2 paragraph 25 asks for the same formula for
    inventories of a similar nature and use, so the configuration belongs to the item and not to each pool.
-4. A manual adjustment of average cost is a dated entry with a value and no quantity. It changes the average from
-   its own date, or the average of its range. The system refuses it if the pool is empty. Recommended: yes.
+4. A manual adjustment of average cost works differently in the two methods.
+   - Period average: the adjustment adds a value to one range. It changes the average of that range, so it
+     revalues every issue of the range and the closing stock. Later ranges change through their opening value.
+     Receipts keep their own cost. Stock on hand at the time of entry does not matter. The range must have an
+     opening quantity or a receipt.
+   - Moving average: the adjustment revalues the stock on hand at its own date. Only later issues change. It
+     needs stock on hand at that date. This form is optional, because a wrong receipt cost is better
+     corrected on the receipt itself. Open: include it or not.
 5. Transfers inside one range. Recommended first step: calculate pools in the order of the transfers, and stop
    with a clear error for a circle. Add repeated calculation only if real data needs it.
 
