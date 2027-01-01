@@ -123,6 +123,9 @@ Documentation that supports this pattern:
 
 ## Part 2: standard cost change
 
+`standard-cost-revaluation-2027-01-01.md` replaces the limits at the end of this part. It also adds
+accounting rules, more systems and a wider test.
+
 ### What is wrong
 
 `standard_cost` holds one cost for each SKU and location. An update changes the cost and posts nothing.
