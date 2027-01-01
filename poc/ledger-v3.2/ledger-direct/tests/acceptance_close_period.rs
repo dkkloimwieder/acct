@@ -4,8 +4,9 @@
 //! Cases pin: the period-scoped recalc-drain gate (blocks with per-pool G2a/G2b
 //! detail, passes once drained); forced close draining synchronously (never
 //! skipping); the residue sweep making each pool's aggregate `value_sum`
-//! exactly Σ open-layer value across all three residue sources (banker
-//! rounding, the hot-path exact-empty flush, uncovered-depletion value);
+//! exactly Σ open-layer value across both residue sources (banker rounding and
+//! the hot-path exact-empty flush); the refusal to close with negative
+//! inventory, and a next-period shortage that stays open across the close;
 //! stamp-only finalize + idempotent re-close; closer serialization; the 0017
 //! immutability triggers (PeriodClosed, SQLSTATE 55000, for backdated events and
 //! post-close settlement generations, next-period flow untouched); in-order
@@ -244,42 +245,143 @@ async fn sweep_absorbs_exact_empty_flush_residue() {
     assert_eq!(layer_value(&pool, f.pool_id).await, 0);
 }
 
-/// Uncovered-depletion residue: an over-depletion's uncovered remainder is
-/// costed at its observed cost with no layer backing, leaving a negative
-/// aggregate book value that the sweep hands back from variance.
+/// A period cannot close while a pool is negative at its end, forced or not.
+/// The report names the pool. An in-period receipt fills the shortage, and the
+/// closed issue then carries the receipt's cost with no residue.
 #[tokio::test]
 #[ignore = "needs running poc_v3_2 with ledger_direct installed"]
-async fn sweep_absorbs_uncovered_depletion_residue() {
+async fn negative_inventory_blocks_the_close_until_a_receipt_fills_it() {
     let pool = connect_pool().await;
     reset_state(&pool).await;
-    // Feedless fixture: no slot is ever created here, so waive the
-    // close gate's feed-currency leg explicitly (0020).
     set_feed_required(&pool, false).await;
     let f = seed_fixture(&pool, "fifo", "running_avg").await;
     create_period(&pool, 1, PERIOD_START, PERIOD_END).await;
     receipt_at(&pool, f.pool_id, 1, T09, 5, 100).await;
     let d = deplete_at(&pool, f.pool_id, 2, T10, 8).await;
+    // On hand is positive again, but only from the next period.
+    receipt_at(&pool, f.pool_id, 3, N09, 50, 900).await;
+
+    for force in [false, true] {
+        let report = close_period(&pool, 1, "closer", force).await;
+        assert_eq!(report["closed"], json!(false), "{report}");
+        assert_eq!(report["state"], json!("closing"));
+        assert_eq!(report["forced"], json!(false));
+        assert_eq!(report["gate"]["negative"], json!([{"pool_id": f.pool_id, "qty": -3}]));
+    }
+
+    receipt_at(&pool, f.pool_id, 4, T11, 3, 260).await;
+    let report = close_period(&pool, 1, "closer", true).await;
+    assert_eq!(report["closed"], json!(true), "{report}");
+    assert_eq!(report["sweep"]["residue_abs_total"], json!(0));
+    // (5×100 + 3×260) / 8 = 160.
+    assert_eq!(authoritative_of(&pool, d).await, Some(160));
+    assert_eq!(aggregate(&pool, f.pool_id).await, Some((50, 900, 45_000)));
+}
+
+/// The rule covers the methods that gate quantity at submit time too: a
+/// backdated WAC issue passes that gate on next-period stock and still leaves
+/// the pool negative at the period end.
+#[tokio::test]
+#[ignore = "needs running poc_v3_2 with ledger_direct installed"]
+async fn negative_inventory_of_a_strict_method_blocks_the_close() {
+    let pool = connect_pool().await;
+    reset_state(&pool).await;
+    set_feed_required(&pool, false).await;
+    let f = seed_fixture(&pool, "wac", "running_avg").await;
+    create_period(&pool, 1, PERIOD_START, PERIOD_END).await;
+    receipt_at(&pool, f.pool_id, 1, N09, 10, 100).await;
+    deplete_at(&pool, f.pool_id, 2, T10, 4).await;
 
     let report = close_period(&pool, 1, "closer", true).await;
-    // Covered 5@100 + uncovered 3 @ observed 100 → authoritative 100, zero
-    // delta; the −300 book value is pure uncovered residue.
-    assert_eq!(authoritative_of(&pool, d).await, Some(100));
-    assert_eq!(report["sweep"]["residues"][0]["residue"], json!(-300));
+    assert_eq!(report["closed"], json!(false), "{report}");
+    assert_eq!(report["gate"]["negative"], json!([{"pool_id": f.pool_id, "qty": -4}]));
 
+    receipt_at(&pool, f.pool_id, 3, T09, 4, 100).await;
+    let report = close_period(&pool, 1, "closer", false).await;
+    assert_eq!(report["closed"], json!(true), "{report}");
+}
+
+/// A WAC issue that commits while the close sweeps is caught under the fence:
+/// the gate saw no negative pool, and the event count covers fifo/lifo only.
+#[tokio::test]
+#[ignore = "needs running poc_v3_2 with ledger_direct installed"]
+async fn strict_method_issue_during_the_sweep_aborts_the_close() {
+    let pool = connect_pool().await;
+    reset_state(&pool).await;
+    set_feed_required(&pool, false).await;
+    let fifo = seed_fixture(&pool, "fifo", "running_avg").await;
+    let wac = seed_pool(&pool, 2, 2, 2, "wac", "running_avg").await;
+    create_period(&pool, 1, PERIOD_START, PERIOD_END).await;
+    receipt_at(&pool, fifo.pool_id, 1, T09, 10, 100).await;
+    receipt_at(&pool, wac.pool_id, 2, N09, 10, 100).await;
+
+    // Park the sweep on the fifo aggregate row.
+    let mut parked = pool.begin().await.unwrap();
+    sqlx::query("SELECT 1 FROM pool_state WHERE pool_id = $1 AND layer_id = 0 FOR UPDATE")
+        .bind(fifo.pool_id)
+        .execute(&mut *parked)
+        .await
+        .unwrap();
+    let closer_pool = connect_pool().await;
+    let closer = tokio::spawn(async move {
+        sqlx::query_scalar::<_, Value>("SELECT ledger_close_period(1, 'closer', true)")
+            .fetch_one(&closer_pool)
+            .await
+    });
+    loop {
+        let waiting = count(
+            &pool,
+            "SELECT count(*) FROM pg_stat_activity \
+              WHERE datname = current_database() AND wait_event_type = 'Lock' \
+                AND query LIKE '%ledger_close_period(1%' AND pid <> pg_backend_pid()",
+        )
+        .await;
+        if waiting > 0 {
+            break;
+        }
+        assert!(!closer.is_finished(), "the close must wait on the parked row");
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+    deplete_at(&pool, wac.pool_id, 3, T10, 4).await;
+    parked.rollback().await.unwrap();
+
+    let err = closer.await.unwrap().expect_err("the close must abort");
+    assert_eq!(sqlstate(&err), "55000");
+    assert!(err.to_string().contains("NegativeInventory: pool 2 has quantity -4"), "{err}");
+    assert_eq!(period_state(&pool, 1).await, ("open".to_string(), None));
+}
+
+/// A shortage that a next-period issue opens does not block the close. It is
+/// not swept into variance, and the receipt that fills it later re-costs only
+/// the open-period issue: the pool does not halt and the closed cost stands.
+#[tokio::test]
+#[ignore = "needs running poc_v3_2 with ledger_direct installed"]
+async fn next_period_shortage_survives_the_close_and_fills_later() {
+    let pool = connect_pool().await;
+    reset_state(&pool).await;
+    set_feed_required(&pool, false).await;
+    let f = seed_fixture(&pool, "lifo", "running_avg").await;
+    create_period(&pool, 1, PERIOD_START, PERIOD_END).await;
+    receipt_at(&pool, f.pool_id, 1, T09, 9, 100).await;
+    let closed = deplete_at(&pool, f.pool_id, 2, T10, 4).await;
+    let open = deplete_at(&pool, f.pool_id, 3, N09, 8).await;
+
+    let report = close_period(&pool, 1, "closer", true).await;
+    assert_eq!(report["closed"], json!(true), "{report}");
+    assert_eq!(report["sweep"]["residue_abs_total"], json!(0), "a shortage is not a residue");
+    // 5@100 + 3 short at the observed 100.
+    assert_eq!(open_shortage(&pool, f.pool_id).await, (3, 300));
+    assert_eq!(aggregate(&pool, f.pool_id).await, Some((-3, 100, -300)));
+
+    receipt_at(&pool, f.pool_id, 4, N10, 3, 180).await;
+    let settled = settle_pool(&pool, f.pool_id).await;
+    assert_eq!(settled["settled"], json!(true), "{settled}");
+    // (5×100 + 3×180) / 8 = 130.
+    assert_eq!(authoritative_of(&pool, open).await, Some(130));
+    assert_eq!(authoritative_of(&pool, closed).await, Some(100));
     let (qty, _, value_sum) = aggregate(&pool, f.pool_id).await.unwrap();
-    assert_eq!((qty, value_sum), (-3, 0));
-    assert_eq!(layer_value(&pool, f.pool_id).await, 0);
-
-    // Negative residue reverses: debit inventory, credit variance.
-    let (amount, debit, credit) = sqlx::query_as::<_, (i64, i64, i64)>(
-        "SELECT pl.amount, pl.debit_account, pl.credit_account \
-           FROM posting_line pl WHERE pl.id = $1",
-    )
-    .bind(report["sweep"]["residues"][0]["posting_line_id"].as_i64().unwrap())
-    .fetch_one(&pool)
-    .await
-    .unwrap();
-    assert_eq!((amount, debit, credit), (300, INV_ACCT, VAR_ACCT));
+    assert_eq!((qty, value_sum), (0, 0));
+    assert_eq!(count(&pool, "SELECT count(*) FROM recalc_escalation").await, 0);
 }
 
 /// A passing unforced close still drains an unsettled next-period tail before

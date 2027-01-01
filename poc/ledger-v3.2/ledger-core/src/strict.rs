@@ -16,11 +16,13 @@
 //! Replaying the same stream in commit order instead is exactly the oracle's
 //! §1b falsification case.
 //!
-//! Ill-defined depletions (alt-C allow-negative): when the walk exhausts every
-//! layer, the uncovered remainder is costed at the depletion's own observed
-//! `unit_cost` (its recorded provisional basis) — deterministic and replayable,
-//! so repeated passes over an unchanged stream converge to zero delta. The
-//! close-time sweep (recalc-e §5) reconciles the residue.
+//! Shortages (alt-C allow-negative): when the walk exhausts every layer, the
+//! rest of the depletion stays open as a shortage, costed at the depletion's
+//! own observed `unit_cost`. Every later receipt fills open shortages, oldest
+//! depletion first under both methods, before the remainder opens a layer. The
+//! receipt's cost then replaces the observed cost for the quantity it fills.
+//! So a pool never holds an open shortage and an open layer together, and its
+//! layers hold stock only when the pool is not short.
 
 use std::collections::VecDeque;
 
@@ -36,7 +38,8 @@ pub struct StrictLayer {
 }
 
 /// One physical `trx_line` event in R-1 order. `qty` is signed: positive =
-/// receipt (opens a layer), negative = depletion (consumes layers). `unit_cost`
+/// receipt (fills shortages, then opens a layer), negative = depletion (consumes
+/// layers). `unit_cost`
 /// is the recorded cost — asserted for receipts, the observed provisional for
 /// depletions.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -46,8 +49,9 @@ pub struct StrictEvent {
     pub unit_cost: i64,
 }
 
-/// Quantity drawn from one layer by one depletion — a `cost_layer_consumption`
-/// row in the making.
+/// Quantity one receipt supplied to one depletion — a `cost_layer_consumption`
+/// row in the making. The receipt is earlier than the depletion for a layer
+/// draw, and later for a shortage fill.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct LayerDraw {
     pub layer_trx_line_id: i64,
@@ -65,8 +69,8 @@ pub struct DepletionCosting {
     /// The recorded provisional cost on the depletion line.
     pub observed_unit_cost: i64,
     pub authoritative_unit_cost: i64,
-    /// Quantity no layer covered (the flagged-negative case); costed at
-    /// `observed_unit_cost`.
+    /// Quantity that no receipt in the stream supplied: the shortage that is
+    /// still open at the end of the stream. Costed at `observed_unit_cost`.
     pub uncovered_qty: i64,
     pub draws: Vec<LayerDraw>,
 }
@@ -79,35 +83,66 @@ pub struct StrictFoldOutput {
     pub layers: Vec<StrictLayer>,
 }
 
+impl StrictFoldOutput {
+    /// Quantity and temporary value of the shortages still open at the end of
+    /// the stream. The value is exact, at each depletion's observed cost.
+    pub fn open_shortage(&self) -> (i64, i128) {
+        self.costings.iter().fold((0, 0), |(qty, value), c| {
+            (qty + c.uncovered_qty, value + c.uncovered_qty as i128 * c.observed_unit_cost as i128)
+        })
+    }
+}
+
 /// Run the strict layer-walk. `newest_first = false` is FIFO, `true` is LIFO.
+///
+/// `opening` cannot express an open shortage. A caller whose pool was short at
+/// the checkpoint must fold the whole stream from an empty opening.
 pub fn strict_fold(
     newest_first: bool,
     opening: Vec<StrictLayer>,
     events: &[StrictEvent],
 ) -> StrictFoldOutput {
     let mut layers: VecDeque<StrictLayer> = opening.into();
-    let mut costings = Vec::new();
+    let mut costings: Vec<DepletionCosting> = Vec::new();
+    // Indexes into `costings` with `uncovered_qty > 0`, oldest first.
+    let mut short: VecDeque<usize> = VecDeque::new();
 
     for ev in events {
         if ev.qty > 0 {
-            layers.push_back(StrictLayer {
-                layer_id: ev.trx_line_id,
-                qty: ev.qty,
-                unit_cost: ev.unit_cost,
-            });
+            let mut available = ev.qty;
+            while available > 0 {
+                let Some(&idx) = short.front() else { break };
+                let c = &mut costings[idx];
+                let take = available.min(c.uncovered_qty);
+                c.draws.push(LayerDraw {
+                    layer_trx_line_id: ev.trx_line_id,
+                    qty: take,
+                    unit_cost: ev.unit_cost,
+                });
+                c.uncovered_qty -= take;
+                available -= take;
+                if c.uncovered_qty == 0 {
+                    short.pop_front();
+                }
+            }
+            if available > 0 {
+                layers.push_back(StrictLayer {
+                    layer_id: ev.trx_line_id,
+                    qty: available,
+                    unit_cost: ev.unit_cost,
+                });
+            }
             continue;
         }
 
         let qty = ev.qty.unsigned_abs() as i64;
         let mut remaining = qty;
-        let mut value: i128 = 0;
         let mut draws = Vec::new();
 
         while remaining > 0 {
             let layer = if newest_first { layers.back_mut() } else { layers.front_mut() };
             let Some(layer) = layer else { break };
             let take = remaining.min(layer.qty);
-            value += take as i128 * layer.unit_cost as i128;
             draws.push(LayerDraw {
                 layer_trx_line_id: layer.layer_id,
                 qty: take,
@@ -124,17 +159,24 @@ pub fn strict_fold(
             }
         }
 
-        let uncovered_qty = remaining;
-        value += uncovered_qty as i128 * ev.unit_cost as i128;
-
+        if remaining > 0 {
+            short.push_back(costings.len());
+        }
         costings.push(DepletionCosting {
             depletion_trx_line_id: ev.trx_line_id,
             qty,
             observed_unit_cost: ev.unit_cost,
-            authoritative_unit_cost: banker_div(value, qty),
-            uncovered_qty,
+            // Assigned below: a later receipt can still change it.
+            authoritative_unit_cost: ev.unit_cost,
+            uncovered_qty: remaining,
             draws,
         });
+    }
+
+    for c in &mut costings {
+        let value = c.draws.iter().map(|d| d.qty as i128 * d.unit_cost as i128).sum::<i128>()
+            + c.uncovered_qty as i128 * c.observed_unit_cost as i128;
+        c.authoritative_unit_cost = banker_div(value, c.qty);
     }
 
     StrictFoldOutput { costings, layers: layers.into_iter().collect() }
@@ -253,6 +295,57 @@ mod tests {
         assert_eq!(c.authoritative_unit_cost, 60);
         assert_eq!(c.uncovered_qty, 5);
         assert_eq!(c.draws, vec![LayerDraw { layer_trx_line_id: 1, qty: 10, unit_cost: 50 }]);
+    }
+
+    /// Issue 10 from an empty pool, then receive 10 at 100: nothing is on
+    /// hand, so no layer stays open and the issue takes the receipt's cost.
+    #[test]
+    fn receipt_fills_the_shortage_and_opens_no_layer() {
+        for newest_first in [false, true] {
+            let out = strict_fold(newest_first, vec![], &[deplete(1, 10, 0), receipt(2, 10, 100)]);
+            let c = &out.costings[0];
+            assert_eq!(c.authoritative_unit_cost, 100);
+            assert_eq!(c.uncovered_qty, 0);
+            assert_eq!(c.draws, vec![LayerDraw { layer_trx_line_id: 2, qty: 10, unit_cost: 100 }]);
+            assert!(out.layers.is_empty());
+            assert_eq!(out.open_shortage(), (0, 0));
+        }
+    }
+
+    /// Two receipts fill one shortage in parts. Only the remainder of the
+    /// second receipt opens a layer.
+    #[test]
+    fn partial_fills_accumulate_and_the_remainder_opens_a_layer() {
+        let events = [receipt(1, 4, 50), deplete(2, 10, 80), receipt(3, 2, 100), receipt(4, 9, 200)];
+
+        // 4@50 + 2@100 + 4 open at the observed 80 = 720.
+        let short = strict_fold(false, vec![], &events[..3]);
+        assert_eq!(short.costings[0].authoritative_unit_cost, 72);
+        assert_eq!(short.open_shortage(), (4, 320));
+        assert!(short.layers.is_empty());
+
+        // 4@50 + 2@100 + 4@200 = 1200.
+        let filled = strict_fold(false, vec![], &events);
+        assert_eq!(filled.costings[0].authoritative_unit_cost, 120);
+        assert_eq!(filled.costings[0].draws.len(), 3);
+        assert_eq!(filled.open_shortage(), (0, 0));
+        assert_eq!(filled.layers, vec![StrictLayer { layer_id: 4, qty: 5, unit_cost: 200 }]);
+    }
+
+    #[test]
+    fn oldest_shortage_fills_first_under_both_methods() {
+        for newest_first in [false, true] {
+            let out = strict_fold(
+                newest_first,
+                vec![],
+                &[deplete(1, 5, 10), deplete(2, 5, 20), receipt(3, 5, 100), receipt(4, 3, 300)],
+            );
+            assert_eq!(out.costings[0].authoritative_unit_cost, 100);
+            // 3@300 + 2 open at the observed 20 = 940.
+            assert_eq!(out.costings[1].authoritative_unit_cost, 188);
+            assert_eq!(out.open_shortage(), (2, 40));
+            assert!(out.layers.is_empty());
+        }
     }
 
     #[test]

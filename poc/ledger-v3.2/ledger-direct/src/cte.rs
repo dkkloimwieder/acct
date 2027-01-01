@@ -19,11 +19,12 @@
 //! - FIFO/LIFO receipt / depletion — alt-C appends (design-v3.1 §16): no gate
 //!   (the aggregate goes negative and is flagged, not rejected), no posting_line
 //!   (recalc posts the only cost legs), observed cost recorded on the line
-//!   (running average, or the standard basis passed by the caller). The
-//!   unit_cost derivation preserves the prior average whenever the new qty is
-//!   <= 0 (§3.6: no meaningful average into an unreplenished short position);
-//!   the missing-aggregate case (depletion before any receipt) upserts the row
-//!   at negative qty with observed cost 0.
+//!   (running average, or the basis cost passed by the caller). The unit_cost
+//!   derivation preserves the prior average whenever the new qty is <= 0
+//!   (§3.6: no meaningful average into an unreplenished short position); the
+//!   missing-aggregate case (depletion before any receipt) upserts the row at
+//!   negative qty, with the standard cost as its average, or 0 if there is no
+//!   standard cost.
 //!
 //! All trx_line writes stamp the submission's posted_at (recalc-d D1).
 
@@ -122,12 +123,14 @@ ins_tl AS ( \
 ) \
 SELECT id FROM ins_tl";
 
-/// $1 pool_id, $2 |qty|(>0), $3 standard-basis observed cost (NULL for
-/// running_avg), $4 trx_id, $5 line_type, $6 line source_id, $7 posted_at.
-/// Unconditional: no qty gate — the aggregate goes negative and is flagged
-/// (design-v3.1 §16). A depletion with no aggregate row yet upserts one at
-/// negative qty; its observed cost falls back to 0 (`old` is the NULL row on
-/// the insert arm). No posting_line.
+/// $1 pool_id, $2 |qty|(>0), $3 observed cost by the pool's basis (NULL for
+/// the running average), $4 trx_id, $5 line_type, $6 line source_id, $7
+/// posted_at, $8 standard cost (NULL if none). Unconditional: no qty gate — the
+/// aggregate goes negative and is flagged (design-v3.1 §16). A depletion with
+/// no aggregate row yet upserts one at negative qty. There is no average to
+/// observe then (`old` is the NULL row on the insert arm), so $8 stands in, or
+/// 0. The row keeps that cost as its average until stock arrives. No
+/// posting_line.
 ///
 /// The observed cost clamps at 0 (GREATEST): a short pool replenished with
 /// less value than it shorted can cross back to positive qty with a NEGATIVE
@@ -142,7 +145,8 @@ SELECT id FROM ins_tl";
 const FL_DEPLETE: &str = "\
 WITH mv AS ( \
   INSERT INTO pool_state (pool_id, layer_id, qty, unit_cost, value_sum) \
-  VALUES ($1, 0, 0 - $2, 0, (($2::numeric * GREATEST(COALESCE($3, 0), 0)::numeric) * -1)::bigint) \
+  VALUES ($1, 0, 0 - $2, GREATEST(COALESCE($3, $8, 0), 0), \
+          (($2::numeric * GREATEST(COALESCE($3, $8, 0), 0)::numeric) * -1)::bigint) \
   ON CONFLICT (pool_id, layer_id) DO UPDATE \
      SET qty       = pool_state.qty - $2, \
          value_sum = CASE WHEN pool_state.qty - $2 = 0 THEN 0 \
@@ -153,7 +157,7 @@ WITH mv AS ( \
                                           - $2::numeric * GREATEST(COALESCE($3, pool_state.unit_cost), 0)::numeric, \
                                           pool_state.qty - $2) \
                           ELSE pool_state.unit_cost END \
-  RETURNING GREATEST(COALESCE($3, old.unit_cost, 0), 0) AS applied_uc \
+  RETURNING GREATEST(COALESCE($3, old.unit_cost, $8, 0), 0) AS applied_uc \
 ), \
 ins_tl AS ( \
   INSERT INTO trx_line (trx_id, pool_id, line_type, source_id, qty, unit_cost, source_trx_line_id, posted_at) \
@@ -275,25 +279,27 @@ pub(crate) fn fl_receipt(
 pub(crate) fn fl_deplete(
     pool_id: i64,
     abs_qty: i64,
-    standard_observed: Option<i64>,
+    basis_cost: Option<i64>,
+    standard_cost: Option<i64>,
     trx_id: i64,
     line_type: &str,
     line_source_id: Option<i64>,
     posted_at_rfc3339: &str,
 ) -> Result<Option<i64>, pgrx::spi::Error> {
-    let args: [DatumWithOid<'_>; 7] = [
+    let args: [DatumWithOid<'_>; 8] = [
         pool_id.into(),
         abs_qty.into(),
-        standard_observed.into(),
+        basis_cost.into(),
         trx_id.into(),
         line_type.to_string().into(),
         line_source_id.into(),
         posted_at_rfc3339.to_string().into(),
+        standard_cost.into(),
     ];
     run_cte(
         &PLAN_FL_DEPLETE,
         FL_DEPLETE,
-        &pgrx::oids_of![Int8, Int8, Int8, Int8, Text, Int8, Text],
+        &pgrx::oids_of![Int8, Int8, Int8, Int8, Text, Int8, Text, Int8],
         &args,
     )
 }

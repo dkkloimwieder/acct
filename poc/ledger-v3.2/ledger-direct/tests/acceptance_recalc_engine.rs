@@ -305,9 +305,9 @@ async fn incremental_pass_replays_only_the_tail() {
     );
 }
 
-/// The ill-defined case: a depletion no layer covers is costed at its own
-/// observed (recorded) cost — deterministic, no linkage, no GL — and the
-/// frontier still advances past it.
+/// A depletion that no receipt covers yet is costed at its own observed
+/// (recorded) cost — deterministic, no linkage, no GL — and the frontier still
+/// advances past it.
 #[tokio::test]
 #[ignore = "needs running poc_v3_2 with ledger_direct installed"]
 async fn uncovered_depletion_costs_at_observed() {
@@ -469,6 +469,62 @@ async fn concurrent_workers_never_double_settle() {
 }
 
 
+/// A settled shortage of 10 takes two later receipts. Each pass re-costs the
+/// issue with the receipt's cost for the quantity it filled, and only the
+/// remainder of the second receipt opens a layer.
+#[tokio::test]
+#[ignore = "needs running poc_v3_2 with ledger_direct installed"]
+async fn receipts_fill_a_settled_shortage_before_they_open_a_layer() {
+    for method in ["fifo", "lifo"] {
+        let pool = connect_pool().await;
+        reset_state(&pool).await;
+        let f = seed_fixture(&pool, method, "standard").await;
+        set_standard_cost(&pool, &f, 70).await;
+
+        let d = deplete_at(&pool, f.pool_id, 1, T09, 10).await;
+        mark_dirty(&pool, f.pool_id).await;
+        drain_recalc(&pool).await;
+        assert_eq!(authoritative_of(&pool, d).await, Some(70), "temporary cost");
+        assert_eq!(open_shortage(&pool, f.pool_id).await, (10, 700));
+
+        // Fills 4: (4×100 + 6×70) / 10 = 82.
+        let r1 = receipt_at(&pool, f.pool_id, 2, T10, 4, 100).await;
+        mark_dirty(&pool, f.pool_id).await;
+        drain_recalc(&pool).await;
+        assert_eq!(authoritative_of(&pool, d).await, Some(82));
+        assert_eq!(open_shortage(&pool, f.pool_id).await, (6, 420));
+        assert_eq!(layer_value(&pool, f.pool_id).await, 0, "no layer while short");
+
+        // Fills 6 and leaves 3 in stock: (4×100 + 6×200) / 10 = 160.
+        let r2 = receipt_at(&pool, f.pool_id, 3, T11, 9, 200).await;
+        mark_dirty(&pool, f.pool_id).await;
+        drain_recalc(&pool).await;
+        assert_eq!(authoritative_of(&pool, d).await, Some(160));
+        assert_eq!(open_shortage(&pool, f.pool_id).await, (0, 0));
+        // 4×100 + 9×200 received, 10×160 issued: 600 for 3 on hand.
+        assert_eq!(aggregate(&pool, f.pool_id).await, Some((3, 200, 600)));
+        assert_eq!(layer_value(&pool, f.pool_id).await, 600);
+
+        let draws: Vec<(i64, i64, i64)> = sqlx::query_as(
+            "SELECT layer_trx_line_id, qty, unit_cost FROM cost_layer_consumption \
+              WHERE depletion_trx_line_id = $1 AND recalc_generation = 3 \
+              ORDER BY layer_trx_line_id",
+        )
+        .bind(d)
+        .fetch_all(&pool)
+        .await
+        .unwrap();
+        assert_eq!(draws, vec![(r1, 4, 100), (r2, 6, 200)], "the receipts that filled it");
+
+        // A pool that is no longer short replays incrementally again.
+        receipt_at(&pool, f.pool_id, 4, T12, 1, 200).await;
+        mark_dirty(&pool, f.pool_id).await;
+        let report = recalc_step(&pool).await;
+        assert_eq!(report["full_replay"], json!(false));
+        assert_eq!(report["events"], json!(1));
+    }
+}
+
 /// Flush-wiped correction: the FL exact-empty flush discards engine
 /// corrections folded into the aggregate before it, and the id-order
 /// (apply-order) fold with per-adjustment reconciles reconciles value_sum
@@ -481,9 +537,10 @@ async fn concurrent_workers_never_double_settle() {
 /// 2. a backdated T10 deplete-47 lands the aggregate qty at exactly 0: the
 ///    residue flush zeroes value_sum, discarding that folded correction (its
 ///    own recorded cost is the corrected average 254);
-/// 3. the backdated delivery floors the pool; the full-replay re-cost keeps
-///    auth 72 for the deplete-29 (no gen-2 row) and moves only the T13
-///    deplete-47 (254 → 253, reconcile +47).
+/// 3. the backdated delivery floors the pool; in the full replay the T11
+///    receipts fill the T10 deplete-47 first (254 → 96, reconcile +7426), the
+///    deplete-29 takes the last 29@327 (72 → 327, reconcile −7395), and the
+///    later depletions stay short at their observed 254.
 /// Quiesced value_sum is 6003 short of `commit-order fold − Σ (auth_final −
 /// observed) × qty` — the wiped correction, unrecoverable from the physical
 /// stream alone (verify.rs V2 skips these pools). The id-order fold over ALL
@@ -564,12 +621,11 @@ async fn flush_wiped_correction_reconciles_in_apply_order() {
         }
     }
 
-    // Settled history: the full-replay re-cost confirms 72 (no new row for
-    // d29), the uncovered depletions cost at their observed 254, and only the
-    // T13 deplete-47 moves (12@39 + 35@327 = 11913 → banker_div = 253).
-    assert_eq!(authoritative_of(&pool, d29).await, Some(72));
-    assert_eq!(authoritative_of(&pool, d47_t10).await, Some(254));
-    assert_eq!(authoritative_of(&pool, d47_t13).await, Some(253));
+    // The T10 deplete-47 takes 4@279 + 37@39 + 6@327 = 4521 → banker_div = 96.
+    // The 29@327 that remain go to d29. Nothing is left for the other two.
+    assert_eq!(authoritative_of(&pool, d29).await, Some(327));
+    assert_eq!(authoritative_of(&pool, d47_t10).await, Some(96));
+    assert_eq!(authoritative_of(&pool, d47_t13).await, Some(254));
     assert_eq!(authoritative_of(&pool, d32).await, Some(254));
     assert_eq!(
         count(
@@ -577,12 +633,12 @@ async fn flush_wiped_correction_reconciles_in_apply_order() {
             &format!("SELECT count(*) FROM cost_settlement WHERE depletion_trx_line_id = {d29}")
         )
         .await,
-        1,
-        "re-cost confirms 72 without a new settlement row"
+        2,
+        "the re-cost of d29 writes one new generation"
     );
 
     let (agg_qty, _, value_sum) = aggregate(&pool, pid).await.expect("aggregate");
-    assert_eq!((agg_qty, value_sum), (-79, -20019));
+    assert_eq!((agg_qty, value_sum), (-79, -20035));
 
     // The telescoped identity is short by exactly the wiped correction.
     let events: Vec<(i64, i64, i64)> = sqlx::query_as(

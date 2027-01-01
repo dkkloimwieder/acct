@@ -1,14 +1,14 @@
 # design-v3.2: cost-ledger spec-of-record — the surviving architecture
 
 > **Status: spec-of-record.** This describes the v3.2 costing plane **as built** on `main` through
-> migration `0030` (see §2 for the migration high-water mark) and the `acct-1vur` hardening lane. It is
+> migration `0032` (see §2 for the migration high-water mark) and the `acct-1vur` hardening lane. It is
 > the authoritative description of the costing plane; the code is the implementation of this document,
 > not the other way round. Authoring work item: `acct-476a.1`.
 >
 > **Residual open work on the surfaces described here:** `acct-1vur.9` (the reopen workflow, §7.3)
-> and `acct-1vur.7` (the period-creation frontier check, §7.2) are named at their sites. Three
-> valuation rules wait for an owner decision: `acct-1vur.14` (layers of a pool that went short),
-> `acct-zrju.10` (WAC rounding residue) and `acct-zrju.11` (standard cost change on held stock).
+> and `acct-1vur.7` (the period-creation frontier check, §7.2) are named at their sites. Two
+> valuation rules wait for an owner decision: `acct-zrju.10` (WAC rounding residue) and
+> `acct-zrju.11` (standard cost change on held stock).
 >
 > Decided inputs are consolidated **by reference** from design-v3.1 §16 (posture) / §17 (feed) / §18
 > (gate verdict) / §19 (recalc risk) / §20 (alternatives) / §3.7 (wire contract), and from
@@ -69,7 +69,7 @@ as new migrations, never as edits.
 
 | # | Surface | Substance |
 |---|---|---|
-| `0001` | Enums | `pool_method` (fifo/lifo/wac/std/specific), `pool_provisional_basis` (running_avg/standard), `trx_type` (7), `line_type` (9), `posting_event_type` (7), `account_type` (5), `dimension_type` (5) |
+| `0001` | Enums | `pool_method` (fifo/lifo/wac/std/specific), `pool_provisional_basis` (running_avg/standard, plus last_purchase from `0031`), `trx_type` (7), `line_type` (9), `posting_event_type` (7), `account_type` (5), `dimension_type` (5) |
 | `0002` | Reference | `sku`, `location`, `account`, `accounting_period`. Ids are application-managed `BIGINT`, not auto-allocated. `accounting_period.state ∈ {open, closing, closed}` with `UNIQUE (start_date, end_date)` |
 | `0003` | Ledger core | `pool` (`UNIQUE (sku_id, location_id, identity_key)`; specific pools require a non-zero identity key), `standard_cost`, `pool_state`, `trx`, `trx_line`. **No `pool_lock` table** — writers take PG row locks directly |
 | `0004` | Journal | `posting_line`, `posting_line_dimension`. Writers are the strict-cost hot paths, the recalc engine, and close-time finalize |
@@ -98,6 +98,8 @@ as new migrations, never as edits.
 | `0028` | Reseed + escalation | `ledger_feed_reseed()`, the `recalc_escalation` table + `recalc_escalations` view, and the halt surfaced on both registered gauges. See §6 and §7 |
 | `0029` | Variance-account comment | `COMMENT ON COLUMN posting_account_map.variance_acct` — corrects `0006`'s immutable header claim that only STD pools need it. See §4.1 |
 | `0030` | Isolation, inbox and reseed guards | Rejects `trx_line` and `cost_settlement` inserts above READ COMMITTED, rejects a non-finite `ledger_inbox.posted_at`, and adds the `feed_reseed_pending` flag. See §3a, §6.1 and §7.2 |
+| `0031` | Last-purchase basis | Adds `last_purchase` to `pool_provisional_basis`. See §3.2 |
+| `0032` | Open shortage | `pool_settlement.short_qty` and `short_value`: the shortage still open at the settled frontier. See §5.1a |
 
 Two schema properties are load-bearing rather than incidental:
 
@@ -129,7 +131,7 @@ row *is* the status: durable, observable, cleanly re-claimed after a committer c
 
 | Method | Quantity | Cost | Journal |
 |---|---|---|---|
-| FIFO / LIFO | No gate; aggregate may go negative (the flag surface is pending — §9) | Observed provisional cost recorded on the line (running average, or standard basis) | **None** as built — recalc posts the only cost legs (alt C). A provisional cost leg at observed cost is **decided, pending implementation**: see §5.4 |
+| FIFO / LIFO | No gate; aggregate may go negative (the flag surface is pending — §9) | Observed provisional cost recorded on the line, by the pool's basis (§3.2) | **None** as built — recalc posts the only cost legs (alt C). A provisional cost leg at observed cost is **decided, pending implementation**: see §5.4 |
 | WAC | Strict gate in the depletion's `WHERE (qty − Δ >= 0)` | Final, at the pre-update running average (`RETURNING old`) | Cost leg posts |
 | STD / specific | Strict gate via `ledger_core::plan_apply` under pool-row locks | Final | Cost leg posts |
 
@@ -172,6 +174,20 @@ stay `pending`.
 under alt C: costing chronology is the engine's R-1 re-sort, and the qty aggregate delta is
 commutative. The observed provisional cost a racing depletion records is order-sensitive — and
 already provisional by construction.
+
+### 3.2 The observed cost of a FIFO/LIFO issue
+
+An issue records a temporary cost. Recalc replaces it with the cost of the receipts that supplied the
+quantity. `pool.provisional_basis` selects the temporary cost for each pool:
+
+| Basis | Temporary cost | If that cost does not exist |
+|---|---|---|
+| `running_avg` (default) | The pool's average before the issue. The last average survives an empty pool | The standard cost, else 0 |
+| `last_purchase` | The unit cost of the latest `po_receipt_line` receipt in business order | The `running_avg` rule |
+| `standard` | `standard_cost` for the SKU and location | The issue is rejected (`MissingStandardCost`) |
+
+A temporary cost of 0 cannot reach a closed period. The quantity that still carries a temporary cost
+is a shortage, and a period with a shortage at its end does not close (§7.1).
 
 ### 3a. The `posted_at` write contract
 
@@ -294,7 +310,7 @@ A FIFO or LIFO pool configured without one succeeds on every hot-path write and 
 then fails loud at the **first close that produces a nonzero residue** — correct, but late and
 load-dependent. The sweep posts the residue GL only when truing the aggregate actually moves it (and
 skips pools with no aggregate row at all), so a pool can sweep clean through several closes before the
-first rounding or uncovered-depletion residue exposes the missing account. Do not rely on an early
+first rounding residue exposes the missing account. Do not rely on an early
 close to surface the misconfiguration: populate `variance_acct` for every pool at configuration time.
 
 > Migration `0006`'s header comment states the opposite ("pools that are never STD never need it"), as
@@ -319,7 +335,8 @@ authoritative cost is needed — not merely when a correction lands.
 2. **Replay** the pool's physical events in R-1 `(posted_at, id)` order through
    `ledger_core::{fifo,lifo}::strict_fold`. A clean pool replays **incrementally** from the persisted
    layer state at `settled_through` (the live checkpoint — **D11** — O(new events), the steady state);
-   a pool with a recost floor set, or with no frontier yet, replays **from opening** (the
+   a pool with a recost floor set, with an open shortage, or with no frontier yet, replays **from
+   opening** (the
    oracle-equivalent correctness baseline). `cost_adjustment_line` rows are engine output and are
    never replay input.
    > **D11 — one live checkpoint, no historical retention.** The persisted layers at `settled_through`
@@ -356,6 +373,26 @@ lock lands, on a fresh snapshot. Reading through a join inside the locking state
 EvalPlanQual-mixed rows — a new queue tuple with a snapshot-stale generation — under concurrent
 requeue. The settle additionally clamps the generation write monotonic, and a blocking claim that
 finds its queue row deleted re-ensures and retries.
+
+### 5.1a Shortages: a receipt fills before it opens a layer
+
+An issue can exceed the stock on hand. The quantity that no layer supplied is a **shortage**, and it
+carries the issue's observed cost. Owner decision, `acct-1vur.14`:
+
+- Every inbound line fills open shortages before it opens a layer. This applies to purchase receipts,
+  work order output, transfers and adjustments alike. Only the quantity that remains opens a layer.
+- The oldest short issue fills first, under FIFO and under LIFO.
+- The receipt's cost replaces the observed cost for the quantity it fills. The pass posts the
+  difference as an ordinary generation delta (§5.2), and `cost_layer_consumption` links the issue to
+  the receipt.
+
+So a pool never holds an open shortage and an open layer together, and layer quantity less shortage is
+always the on-hand quantity. If a fill leaves the issue's unit cost unchanged, the pass writes no new
+generation, so that fill has no consumption row.
+
+The checkpoint layers cannot express a shortage. `pool_settlement.short_qty` records that the pool was
+short at the frontier, and the next pass then replays from opening. The pool returns to incremental
+replay after the shortage is filled.
 
 ### 5.2 Idempotency (generation-delta, Model 1)
 
@@ -552,7 +589,7 @@ a closed period returns an `already_closed` no-op report — close is idempotent
 backdate into that earlier period re-cost this one's depletions and wedge the engine against the
 settlement guard.
 
-**2. The gate.** Three arms, all reported:
+**2. The gate.** Four arms, all reported:
 
 - **Drain (G2a, period-scoped).** Over FIFO/LIFO pools with physical activity at or before the period
   end: no unsettled physical event ≤ end-of-period, and no recost floor ≤ end-of-period.
@@ -568,7 +605,16 @@ settlement guard.
 - **Halt.** Any pool carrying an unresolved escalation (§7.3) fails the gate by name. **Force does not
   bypass this arm either**; the fold force promises to pay is exactly the one that is blocked.
 
-So **two of the three arms are force-proof**, and only the drain arm yields. `0020`'s header calls the
+- **Negative inventory (owner decision, `acct-1vur.14`).** A period cannot close while any pool, of any
+  method, has a negative quantity at the period end. The quantity is the sum of the physical lines up
+  to the period end, not the aggregate, because a next-period receipt can hide the shortage. The
+  report names each pool and its quantity in `gate.negative`. The operator posts the missing receipt
+  or corrects the issue. **Force does not bypass this arm.** The close reads it again under the fence
+  and aborts with `NegativeInventory:` (SQLSTATE `55000`) if an issue landed during the sweep. This
+  arm is what makes §5.1a safe: every issue in a closed period has its final cost, so a later receipt
+  never changes one.
+
+So **three of the four arms are force-proof**, and only the drain arm yields. `0020`'s header calls the
 feed leg "the only non-bypassable arm" — true when written, before the halt arm existed; that
 migration is applied and therefore immutable, so this section is the authority, as §4.1 is for `0006`.
 
@@ -581,9 +627,10 @@ there is no provisional cost leg to fall back on. It waives only the drain arm's
 feed-currency and halt arms stand regardless. Each gate-scoped pool is
 claimed by its queue row (waiting out workers), its aggregate row locked — every hot-path FIFO/LIFO
 statement touches the aggregate first, so no physical event can commit on a swept pool until this
-transaction resolves — drained to stream head, then trued: `value_sum := Σ open-layer value` in one
-statement whose `RETURNING old` yields the residue. That residue — banker-rounding remainder, the
-hot-path exact-empty flush, uncovered-depletion value — posts as a single zero-qty
+transaction resolves — drained to stream head, then trued: `value_sum := Σ open-layer value − open
+shortage value` in one statement whose `RETURNING old` yields the residue. The shortage term covers a
+next-period issue that is still short. That residue — banker-rounding remainder and the hot-path
+exact-empty flush — posts as a single zero-qty
 `cost_adjustment_line` + `posting_line` against `variance_acct` (NULL ⇒ `MissingVarianceAccount`, fail
 loud; §4.1). The sweep drains to head even when the period-scoped gate passed, because the residue is
 only defined at full settlement.
@@ -707,10 +754,10 @@ database.
 
 | Layer | Coverage |
 |---|---|
-| Acceptance — core (`ledger-direct`) | `acceptance_direct_methods`, `acceptance_staging_drain`, `acceptance_recalc_engine` (11 cases), `acceptance_recalc_stale_claim` (two deterministic multi-session interleavings), `acceptance_recalc_backpressure` (7 cases), `acceptance_close_period` (14 cases) |
+| Acceptance — core (`ledger-direct`) | `acceptance_direct_methods`, `acceptance_staging_drain`, `acceptance_recalc_engine` (12 cases), `acceptance_recalc_stale_claim` (two deterministic multi-session interleavings), `acceptance_recalc_backpressure` (7 cases), `acceptance_close_period` (17 cases) |
 | Acceptance — hardening (`ledger-direct`) | `acceptance_period_admission` (8 cases: overlap/inversion rejected, gaps allowed, both uncovered-date holes closed, the frontier tracking the greatest closed `end_date`, and a two-session interleaving pinning the sentinel interlock), `acceptance_append_only` (6), `acceptance_timezone_independence`, `acceptance_posted_at_contract` (5), `acceptance_slot_recovery` |
 | Acceptance (`ledger-feed`) | `acceptance_feed_ingest` (10 cases) |
-| Property | `property_ledger_submit_trx`, `property_ledger_staging_drain` (100-case drain-vs-direct equivalence), `property_recalc_engine` (**R1–R9**), `property_close_period` (**C1–C7**), `property_backpressure`, `property_feed_ingest` |
+| Property | `property_ledger_submit_trx`, `property_ledger_staging_drain` (100-case drain-vs-direct equivalence), `property_recalc_engine` (**R1–R9**), `property_close_period` (**C1–C8**), `property_backpressure`, `property_feed_ingest` |
 | At scale | `ledger-bench soak` (whole architecture concurrently, then quiesce → verify → close → immutability probes), `ledger-bench verify` (**V1–V7** conservation + at-quiesce oracle equivalence + the drift distribution), `scripts/soak.sh`, `scripts/slo-sweep.sh` |
 
 **The correctness anchor** is unchanged from the PoC line: the engine's output is validated equal to a
@@ -746,7 +793,8 @@ baseline, not chosen up front. No TPS target exists or is wanted.
 
 **Q3b — quantity is flagged, never gated.** The ledger does not reject on quantity; a negative
 on-hand is recorded and surfaced rather than refused. Gating is a document/seam concern, not a ledger
-concern.
+concern. The period close is the one place that refuses a negative quantity (§7.1). It refuses the
+close, never the physical event.
 
 > **Two named gaps, stated plainly — the posture is ratified, its implementation is partial.**
 >

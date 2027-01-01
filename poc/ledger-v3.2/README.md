@@ -107,8 +107,8 @@ boundaries / crash-redelivery interleaving).
 **Phase 4 (recalc engine, acct-qm7o.4) SHIPPED**: the hard core. `ledger_core::{fifo,lifo}::strict_fold`
 (module `strict`) replaces the MethodMismatch-only stubs — the oracle-equivalent strict layer-walk
 (recalc-a §2/§7): per-depletion authoritative cost = banker-rounded weighted average of consumed layers,
-per-consumed-layer draws, final open-layer state; the uncovered (ill-defined) remainder of an
-over-depletion is costed at the depletion's own observed cost (close sweeps the residue, phase 5). The
+per-consumed-layer draws, final open-layer state; the short remainder of an
+over-depletion is costed at the depletion's own observed cost until later receipts fill it (design-v3.2 §5.1a). The
 `plan_apply` FIFO/LIFO guards still raise MethodMismatch — the hot path never runs strict math.
 `ledger_recalc_step()` (ledger_direct) is one claim-driven worker tick (recalc-b D9): claims ONE dirty
 pool from `recalc_queue` FOR UPDATE SKIP LOCKED (per-pool exclusivity = the claim lock), replays the
@@ -159,8 +159,8 @@ the G2b gross value so no forced close is silent), **drain + sweep** (force = dr
 skip — there is no provisional cost leg to fall back on; every gate-scoped pool is claimed via its queue
 row, its aggregate row locked — every hot-path FL statement touches the aggregate first, so no event can
 commit on a swept pool mid-sweep — drained to stream head, then trued: `value_sum := Σ open-layer value`
-in one `RETURNING old` statement whose difference — banker residue, the exact-empty flush, uncovered
-depletion value — posts as a zero-qty `cost_adjustment_line` against `posting_account_map.variance_acct`),
+in one `RETURNING old` statement whose difference — banker residue and the exact-empty flush
+— posts as a zero-qty `cost_adjustment_line` against `posting_account_map.variance_acct`),
 then **fence + re-check + stamp**: advisory `(32022, period)` exclusive waits out in-flight inserts into
 the period and blocks new ones, the gate re-runs on a fresh snapshot (stragglers can only be on unswept
 pools; one more round converges), and `closed_at`/`closed_by`/`state = 'closed'` stamps. Finalize is

@@ -28,9 +28,9 @@
 //!    lock its aggregate row (every hot-path FL statement updates the
 //!    aggregate first, so no physical event can commit on a swept pool until
 //!    this transaction resolves), drain to stream head, then true the
-//!    aggregate: `value_sum := Σ open-layer value` in one statement whose
-//!    `RETURNING old` yields the residue — banker-rounding residue,
-//!    the hot-path exact-empty flush, and uncovered-depletion value — posted
+//!    aggregate: `value_sum := Σ open-layer value − open shortage value` in
+//!    one statement whose `RETURNING old` yields the residue —
+//!    banker-rounding residue and the hot-path exact-empty flush — posted
 //!    as a single zero-qty `cost_adjustment_line` + `posting_line` against
 //!    `posting_account_map.variance_acct` (NULL ⇒ `MissingVarianceAccount`,
 //!    fail loud). The residue is only defined at full settlement, which is
@@ -82,9 +82,11 @@
 //! `(32022)` fence catches anything that lands in the period mid-close.
 //! `feed_lag_bytes` (G1) stays in the report as the diagnostic.
 //!
-//! Force does NOT bypass this leg. Two of the three gate arms are force-proof —
-//! this feed-currency leg and the halt arm (an unresolved `recalc_escalation` on
-//! a gate-scoped pool); only the drain arm yields to force, and yielding there
+//! Force does NOT bypass this leg. Three of the four gate arms are force-proof —
+//! this feed-currency leg, the halt arm (an unresolved `recalc_escalation` on
+//! a gate-scoped pool), and the negative-inventory arm (a pool of any method
+//! below zero at the period end, checked at the gate and again under the
+//! fence); only the drain arm yields to force, and yielding there
 //! means paying the fold synchronously rather than skipping it. Force means
 //! "pay the remaining fold synchronously"; that is coherent only when the fold
 //! has all its inputs, and on a lagging slot a forced close does not close
@@ -152,6 +154,12 @@ impl GatePool {
     fn lagging(&self) -> bool {
         self.unsettled_events > 0 || self.floor_pending
     }
+}
+
+/// A pool of any method whose quantity is negative at the period end.
+struct NegativePool {
+    pool_id: i64,
+    qty: i64,
 }
 
 struct SweepResult {
@@ -225,14 +233,22 @@ fn ledger_close_period(period_id: i64, actor: &str, force: bool) -> pgrx::JsonB 
         .collect();
 
     let feed_state = feed_currency(&gate_lsn);
-    let gate_passed = lagging.is_empty() && feed_state.is_none() && halted.is_empty();
 
-    if !halted.is_empty() {
+    // A period cannot close while a pool of any method is negative at the
+    // period end. A short issue carries a temporary cost until a receipt fills
+    // it, and freezing the period would freeze that cost.
+    let negative = negative_pools(&period.end);
+
+    // Only the drain arm yields to force, which pays the remaining fold below.
+    let blocked = !halted.is_empty() || feed_state.is_some() || !negative.is_empty();
+    if blocked || (!lagging.is_empty() && !force) {
         mark_closing(period_id);
         return pgrx::JsonB(json!({
             "period_id": period_id,
             "closed": false,
             "state": "closing",
+            // Nothing was forced, because the close did not happen.
+            // `force_requested` records what the caller asked for.
             "forced": false,
             "force_requested": force,
             "feed_lag_bytes": feed_lag,
@@ -243,48 +259,7 @@ fn ledger_close_period(period_id: i64, actor: &str, force: bool) -> pgrx::JsonB 
                 "unsettled_gross_total": g2b_total,
                 "feed": {"current": feed_state.is_none(), "reason": feed_state},
                 "halted": halted,
-            },
-        }));
-    }
-
-    if let Some(reason) = &feed_state {
-        mark_closing(period_id);
-        return pgrx::JsonB(json!({
-            "period_id": period_id,
-            "closed": false,
-            "state": "closing",
-            // Nothing was forced — the close did not happen. `force_requested`
-            // records what the caller asked for, so a forced attempt that the
-            // non-bypassable currency leg refused is legible in the report.
-            "forced": false,
-            "force_requested": force,
-            "feed_lag_bytes": feed_lag,
-            "gate": {
-                "passed": false,
-                "pools_in_scope": gate.len(),
-                "lagging": lagging,
-                "unsettled_gross_total": g2b_total,
-                "feed": {"current": false, "reason": reason},
-                "halted": [],
-            },
-        }));
-    }
-
-    if !gate_passed && !force {
-        mark_closing(period_id);
-        return pgrx::JsonB(json!({
-            "period_id": period_id,
-            "closed": false,
-            "state": "closing",
-            "forced": false,
-            "feed_lag_bytes": feed_lag,
-            "gate": {
-                "passed": false,
-                "pools_in_scope": gate.len(),
-                "lagging": lagging,
-                "unsettled_gross_total": g2b_total,
-                "feed": {"current": true, "reason": Value::Null},
-                "halted": [],
+                "negative": negative.iter().map(negative_json).collect::<Vec<_>>(),
             },
         }));
     }
@@ -355,6 +330,20 @@ fn ledger_close_period(period_id: i64, actor: &str, force: bool) -> pgrx::JsonB 
         );
     }
 
+    // The event count above covers fifo/lifo only. A strict-method issue that
+    // committed during the sweep can still leave its pool negative at the
+    // period end. Under the fence this read is final.
+    if let Some(n) = negative_pools(&period.end).first() {
+        bail(
+            PgSqlErrorCode::ERRCODE_OBJECT_NOT_IN_PREREQUISITE_STATE,
+            format!(
+                "NegativeInventory: pool {} has quantity {} at the end of period {period_id}; \
+                 post the missing receipt or correct the issue, then close again",
+                n.pool_id, n.qty
+            ),
+        );
+    }
+
     let closed_at = stamp_closed(period_id, actor);
 
     let residues: Vec<Value> = swept
@@ -373,17 +362,18 @@ fn ledger_close_period(period_id: i64, actor: &str, force: bool) -> pgrx::JsonB 
         "period_id": period_id,
         "closed": true,
         "state": "closed",
-        "forced": force && !gate_passed,
+        "forced": !lagging.is_empty(),
         "closed_at": closed_at,
         "closed_by": actor,
         "feed_lag_bytes": feed_lag,
         "gate": {
-            "passed": gate_passed,
+            "passed": lagging.is_empty(),
             "pools_in_scope": gate.len(),
             "lagging": lagging,
             "unsettled_gross_total": g2b_total,
             "feed": {"current": true, "reason": Value::Null},
             "halted": [],
+            "negative": [],
         },
         "drained": {
             "pools": swept.len(),
@@ -584,6 +574,41 @@ fn in_period_event_count(end_date: &str) -> i64 {
     })
 }
 
+/// Every pool, of any method, whose physical lines up to the period end sum to
+/// a negative quantity. Reads the lines and not the aggregate, because a
+/// next-period receipt can hide a shortage that is open at the period end.
+fn negative_pools(end_date: &str) -> Vec<NegativePool> {
+    Spi::connect_mut(|client| -> Result<Vec<NegativePool>, pgrx::spi::Error> {
+        let mut t = client.update(
+            "SELECT t.pool_id, sum(t.qty)::bigint FROM trx_line t \
+              WHERE t.line_type <> 'cost_adjustment_line' \
+                AND t.posted_at < (($1::date + 1)::timestamp AT TIME ZONE 'UTC') \
+              GROUP BY t.pool_id HAVING sum(t.qty) < 0 \
+              ORDER BY t.pool_id",
+            None,
+            &[end_date.to_string().into()],
+        )?;
+        let mut out = Vec::new();
+        while let Some(row) = t.next() {
+            out.push(NegativePool {
+                pool_id: row.get::<i64>(1)?.expect("trx_line.pool_id NOT NULL"),
+                qty: row.get::<i64>(2)?.expect("sum over a group is NOT NULL"),
+            });
+        }
+        Ok(out)
+    })
+    .unwrap_or_else(|e| {
+        bail(
+            PgSqlErrorCode::ERRCODE_INTERNAL_ERROR,
+            format!("ledger_close_period: negative inventory query failed: {e}"),
+        )
+    })
+}
+
+fn negative_json(n: &NegativePool) -> Value {
+    json!({"pool_id": n.pool_id, "qty": n.qty})
+}
+
 fn advisory_key(period_id: i64) -> i32 {
     i32::try_from(period_id).unwrap_or_else(|_| {
         bail(
@@ -758,7 +783,7 @@ fn stamp_closed(period_id: i64, actor: &str) -> String {
     })
 }
 
-/// Drain one pool to head and true its aggregate to the authoritative layer
+/// Drain one pool to head and true its aggregate to the authoritative
 /// value, posting the residue to the variance account. Lock order matches the
 /// engine workers (queue row, then aggregate row): the queue-row claim is the
 /// per-pool fold exclusivity, and the aggregate lock freezes hot-path commits
@@ -840,7 +865,9 @@ fn lock_aggregate(pool_id: i64) -> bool {
     })
 }
 
-/// True the aggregate to the authoritative open-layer value in one statement;
+/// True the aggregate to the authoritative value in one statement: Σ open-layer
+/// value, less the temporary value of a shortage that a next-period issue
+/// opened (`pool_settlement.short_value`);
 /// `RETURNING old` yields the residue being absorbed (0 when already exact —
 /// the guarded WHERE skips the write entirely). Runs after the drain, under
 /// the aggregate row lock taken before it.
@@ -852,8 +879,10 @@ fn apply_residue(pool_id: i64) -> i64 {
                     unit_cost = CASE WHEN agg.qty > 0 \
                                      THEN banker_div(lay.v::numeric, agg.qty) \
                                      ELSE agg.unit_cost END \
-               FROM (SELECT COALESCE(sum(value_sum), 0)::bigint AS v \
-                       FROM pool_state WHERE pool_id = $1 AND layer_id > 0) lay \
+               FROM (SELECT (COALESCE((SELECT sum(value_sum) FROM pool_state \
+                                        WHERE pool_id = $1 AND layer_id > 0), 0) \
+                             - COALESCE((SELECT short_value FROM pool_settlement \
+                                          WHERE pool_id = $1), 0))::bigint AS v) lay \
               WHERE agg.pool_id = $1 AND agg.layer_id = 0 \
                 AND agg.value_sum IS DISTINCT FROM lay.v \
               RETURNING old.value_sum - lay.v",

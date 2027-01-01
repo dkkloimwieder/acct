@@ -32,6 +32,8 @@ pub enum ProvisionalBasis {
     RunningAvg,
     /// Use `standard_cost.unit_cost` for the pool's (sku_id, location_id).
     Standard,
+    /// Use the unit cost of the pool's latest purchase receipt.
+    LastPurchase,
 }
 
 /// Strict dispatcher. WAC/STD/specific run real logic; FIFO/LIFO fail loud

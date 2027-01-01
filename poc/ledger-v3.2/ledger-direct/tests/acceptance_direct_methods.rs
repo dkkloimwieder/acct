@@ -167,7 +167,7 @@ async fn direct_methods() {
 
     // Standard-basis depletion as a pool's FIRST event (missing-row upsert):
     // the recorded cost and the value_sum decrement are the same standard —
-    // the aggregate initializes at (-qty, 0, -qty × standard).
+    // the aggregate initializes at (-qty, standard, -qty × standard).
     let f4 = seed_pool(&pool, 4, 4, 4, "fifo", "standard").await;
     set_standard_cost(&pool, &f4, 80).await;
     let trx_first =
@@ -176,8 +176,8 @@ async fn direct_methods() {
             .expect("standard-basis first-event depletion");
     assert_eq!(
         aggregate(&pool, f4.pool_id).await,
-        Some((-3, 0, -240)),
-        "missing-row arm decrements at the standard"
+        Some((-3, 80, -240)),
+        "missing-row arm decrements at the standard and keeps it as the average"
     );
     let observed: i64 = sqlx::query_scalar("SELECT unit_cost FROM trx_line WHERE trx_id = $1")
         .bind(trx_first)
@@ -185,6 +185,46 @@ async fn direct_methods() {
         .await
         .unwrap();
     assert_eq!(observed, 80, "recorded cost equals the decrement basis");
+
+    // Running-average basis, no stock ever: there is no average, so the
+    // standard cost stands in, also for the next issue while still short.
+    let f5 = seed_pool(&pool, 5, 5, 5, "fifo", "running_avg").await;
+    set_standard_cost(&pool, &f5, 60).await;
+    for (source_id, qty) in [(24, -2), (25, -1)] {
+        let trx =
+            submit(&pool, "inv_adjustment", source_id, json!([line(5, "inv_adjustment_line", qty, 0)]))
+                .await
+                .expect("running-average issue with no stock history");
+        assert_eq!(observed_cost(&pool, trx).await, 60, "standard stands in for the average");
+    }
+    assert_eq!(aggregate(&pool, f5.pool_id).await, Some((-3, 60, -180)));
+
+    // ── Last-purchase basis ────────────────────────────────────────────
+    let f6 = seed_pool(&pool, 6, 6, 6, "fifo", "last_purchase").await;
+    // No purchase yet: the running average, here from a work order output.
+    submit(&pool, "wo_completion", 26, json!([line(6, "wo_output", 10, 40)])).await.expect("output");
+    let trx = submit(&pool, "inv_adjustment", 27, json!([line(6, "inv_adjustment_line", -1, 0)]))
+        .await
+        .expect("issue before any purchase");
+    assert_eq!(observed_cost(&pool, trx).await, 40, "no purchase: running average");
+    // The latest purchase by business date wins, not the latest one entered,
+    // and a later non-purchase receipt does not count.
+    receipt_at(&pool, f6.pool_id, 28, T13, 5, 90).await;
+    receipt_at(&pool, f6.pool_id, 29, T10, 5, 20).await;
+    submit_at(&pool, "wo_completion", 30, T14, json!([line(6, "wo_output", 5, 500)])).await;
+    let trx = submit(&pool, "inv_adjustment", 31, json!([line(6, "inv_adjustment_line", -50, 0)]))
+        .await
+        .expect("issue past on-hand at last purchase");
+    assert_eq!(observed_cost(&pool, trx).await, 90, "latest purchase cost");
+    // A purchase in the same submission counts.
+    let trx = submit(
+        &pool,
+        "manual_adjustment",
+        32,
+        json!([line(6, "po_receipt_line", 1, 95), line(6, "inv_adjustment_line", -1, 0)]),
+    )
+    .await;
+    assert!(trx.is_ok(), "mixed submission: {trx:?}");
 
     // Negative standard costs are unrepresentable (0019 CHECK), so the
     // depletion CTE's cost clamp can never diverge from the recorded line.
@@ -411,6 +451,15 @@ async fn direct_methods() {
     );
 
     println!("acceptance_direct_methods: all assertions passed");
+}
+
+/// The cost recorded on a one-line submission's trx_line.
+async fn observed_cost(pool: &sqlx::PgPool, trx_id: i64) -> i64 {
+    sqlx::query_scalar("SELECT unit_cost FROM trx_line WHERE trx_id = $1")
+        .bind(trx_id)
+        .fetch_one(pool)
+        .await
+        .unwrap()
 }
 
 /// Several lines on one core-dispatched pool in one submission.

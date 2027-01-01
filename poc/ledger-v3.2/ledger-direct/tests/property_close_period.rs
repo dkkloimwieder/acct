@@ -18,24 +18,26 @@
 //!       walk (only banker_div shared) matches every settled depletion's
 //!       max-generation authoritative cost on swept pools
 //!   C3  sweep exactness — per swept pool, aggregate value_sum == Σ open-layer
-//!       value EXACTLY, and equals the hot path's commit-order fold minus the
-//!       telescoped generation deltas minus the swept residue (the three
-//!       residue sources — banker rounding, exact-empty flush, uncovered
-//!       depletions — all land in the residue GL)
+//!       value less the open next-period shortage EXACTLY, and equals the hot
+//!       path's commit-order fold minus the telescoped generation deltas minus
+//!       the swept residue (both residue sources — banker rounding and the
+//!       exact-empty flush — land in the residue GL)
 //!   C4  immutability — random backdate attempts into the closed period all
 //!       reject with PeriodClosed (SQLSTATE 55000), for every pool method
 //!   C5  re-close is a no-op — no new GL, no new settlement generations
 //!   C6  the pool keeps living — next-period activity flows, settles on
 //!       demand via ledger_settle_pool, and its authoritative costs still
 //!       match the reference walk over the full stream (prefix stability
-//!       across the closed boundary)
+//!       across the closed boundary, also when a receipt fills a shortage)
 //!   C7  method isolation — wac pools gain no settlement state and are never
 //!       swept
+//!   C8  no negative close — while any pool of any method is below zero at
+//!       the period end, even a forced close refuses and names exactly those
+//!       pools. In-period receipts for the missing quantity let it close.
 
 mod common;
 
 use common::*;
-use ledger_core::banker_div;
 use proptest::prelude::*;
 use proptest::strategy::ValueTree;
 use proptest::test_runner::TestRunner;
@@ -79,37 +81,6 @@ fn case_strategy() -> impl Strategy<Value = (usize, Vec<Op>, Vec<(usize, usize)>
     })
 }
 
-/// Independent strict layer walk (shares only banker_div with the engine).
-fn reference_walk(
-    newest_first: bool,
-    events: &[(i64, i64, i64)],
-) -> (Vec<(i64, i64)>, Vec<(i64, i64, i64)>) {
-    let mut layers: Vec<(i64, i64, i64)> = Vec::new();
-    let mut costings = Vec::new();
-    for &(id, qty, cost) in events {
-        if qty > 0 {
-            layers.push((id, qty, cost));
-            continue;
-        }
-        let want = -qty;
-        let mut remaining = want;
-        let mut value: i128 = 0;
-        while remaining > 0 && !layers.is_empty() {
-            let idx = if newest_first { layers.len() - 1 } else { 0 };
-            let take = remaining.min(layers[idx].1);
-            value += take as i128 * layers[idx].2 as i128;
-            layers[idx].1 -= take;
-            remaining -= take;
-            if layers[idx].1 == 0 {
-                layers.remove(idx);
-            }
-        }
-        value += remaining as i128 * cost as i128;
-        costings.push((id, banker_div(value, want)));
-    }
-    (costings, layers)
-}
-
 /// The pool's physical stream in R-1 order.
 async fn physical_events(pool: &PgPool, pid: i64) -> Vec<(i64, i64, i64)> {
     sqlx::query_as(
@@ -143,7 +114,8 @@ async fn swept_residue(pool: &PgPool, pid: i64) -> i128 {
 /// Oracle-equivalence + derivable-settlement check over a pool's full stream.
 async fn assert_oracle_equivalence(pool: &PgPool, pid: i64, method: &str, tag: &str) {
     let events = physical_events(pool, pid).await;
-    let (ref_costings, ref_layers) = reference_walk(method == "lifo", &events);
+    let reference = reference_walk(method == "lifo", &events);
+    let (ref_costings, ref_layers) = (reference.costings, reference.layers);
     for &(dep_id, ref_auth) in &ref_costings {
         assert_eq!(
             authoritative_of(pool, dep_id).await,
@@ -163,6 +135,11 @@ async fn assert_oracle_equivalence(pool: &PgPool, pid: i64, method: &str, tag: &
     layers.sort();
     expected.sort();
     assert_eq!(layers, expected, "{tag}: layer materialization pool {pid}");
+    assert_eq!(
+        open_shortage(pool, pid).await,
+        (reference.short_qty, reference.short_value),
+        "{tag}: open shortage pool {pid}"
+    );
 }
 
 async fn run_case(
@@ -238,20 +215,43 @@ async fn run_case(
     let unforced = close_period(pool, 1, "prop", false).await;
     if unforced["closed"] == json!(false) {
         assert_eq!(unforced["state"], json!("closing"), "gate-fail persists closing");
-        // A blocked gate always names its cause: either per-pool drain lag, or
-        // the feed-currency leg (0020) reporting why the slot is not current.
-        let drain_lag =
-            unforced["gate"]["lagging"].as_array().is_some_and(|l| !l.is_empty());
+        // A blocked gate always names its cause: per-pool drain lag, negative
+        // pools, or the feed-currency leg (0020) reporting why the slot is not
+        // current.
+        let names = |arm: &str| unforced["gate"][arm].as_array().is_some_and(|l| !l.is_empty());
         let feed_stale = unforced["gate"]["feed"]["current"] == json!(false);
         assert!(
-            drain_lag || feed_stale,
-            "a blocked gate names its laggards or its feed: {unforced}"
+            names("lagging") || names("negative") || feed_stale,
+            "a blocked gate names its cause: {unforced}"
         );
         assert!(
             !feed_stale || unforced["gate"]["feed"]["reason"].is_string(),
             "a stale-feed gate states a reason: {unforced}"
         );
     }
+    // C8 — negative at the period end: force refuses, in-period receipts fix it.
+    let negative: Vec<(i64, i64)> = sqlx::query_as(
+        "SELECT pool_id, sum(qty)::bigint FROM trx_line \
+          WHERE line_type <> 'cost_adjustment_line' AND posted_at < $1::timestamptz \
+          GROUP BY pool_id HAVING sum(qty) < 0 ORDER BY pool_id",
+    )
+    .bind("2026-07-12T00:00:00+00:00")
+    .fetch_all(pool)
+    .await
+    .unwrap();
+    if !negative.is_empty() {
+        assert_eq!(unforced["closed"], json!(false), "C8 unforced close refuses: {unforced}");
+        ingest_until_current(pool, &consumer).await;
+        let refused = close_period(pool, 1, "prop", true).await;
+        assert_eq!(refused["closed"], json!(false), "C8 forced close refuses: {refused}");
+        let named: Vec<Value> =
+            negative.iter().map(|(pid, qty)| json!({"pool_id": pid, "qty": qty})).collect();
+        assert_eq!(refused["gate"]["negative"], json!(named), "C8 names the negative pools");
+        for &(pid, qty) in &negative {
+            receipt_at(pool, pid, 8000 + pid, T14, -qty, 77).await;
+        }
+    }
+
     // The unforced attempt may itself have written WAL (the `closing` stamp),
     // which leaves the slot behind the next gate's captured LSN — the feed
     // must be current for every close, not just the first (0020).
@@ -301,16 +301,17 @@ async fn run_case(
         // C2 — the reference walk still matches after the close's drain.
         assert_oracle_equivalence(pool, pid, method, "C2").await;
 
-        // C3 — sweep exactness: value_sum == Σ layer value, and the full
+        // C3 — sweep exactness: value_sum == Σ layer value less the value of a
+        // shortage that a next-period issue opened, and the full
         // conservation identity including the swept residue holds.
         let (_, _, value_sum) = aggregate(pool, pid).await.expect("aggregate exists");
         assert_eq!(
             value_sum,
-            layer_value(pool, pid).await,
-            "C3 value_sum exact at layer value: pool {pid}"
+            layer_value(pool, pid).await - open_shortage(pool, pid).await.1,
+            "C3 value_sum exact at layer value less shortage: pool {pid}"
         );
 
-        let (ref_costings, _) = reference_walk(method == "lifo", &events);
+        let ref_costings = reference_walk(method == "lifo", &events).costings;
         let mut by_commit = events.clone();
         by_commit.sort_by_key(|(id, _, _)| *id);
         let mut hot_qty: i64 = 0;

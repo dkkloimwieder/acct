@@ -22,11 +22,10 @@ use common::*;
 use serde_json::json;
 use sqlx::PgPool;
 
-/// Independent strict-FIFO walk over the pool's physical stream in R-1 order,
-/// sharing no code with the engine: returns the authoritative unit cost per
-/// depletion, banker-rounded like `banker_div`.
+/// Authoritative unit cost per depletion from the independent FIFO walk over
+/// the pool's physical stream in R-1 order.
 async fn oracle_costs(pool: &PgPool, pool_id: i64) -> Vec<(i64, i64)> {
-    let rows = sqlx::query_as::<_, (i64, i64, i64)>(
+    let events = sqlx::query_as::<_, (i64, i64, i64)>(
         "SELECT id, qty, unit_cost FROM trx_line \
           WHERE pool_id = $1 AND line_type <> 'cost_adjustment_line' \
           ORDER BY posted_at, id",
@@ -35,59 +34,7 @@ async fn oracle_costs(pool: &PgPool, pool_id: i64) -> Vec<(i64, i64)> {
     .fetch_all(pool)
     .await
     .expect("read physical stream");
-
-    // Open layers as (qty, unit_cost), consumed front-first.
-    let mut layers: Vec<(i64, i64)> = Vec::new();
-    let mut out = Vec::new();
-    for (id, qty, unit_cost) in rows {
-        if qty > 0 {
-            layers.push((qty, unit_cost));
-            continue;
-        }
-        let mut want = -qty;
-        let mut value: i128 = 0;
-        let mut drawn: i64 = 0;
-        while want > 0 && !layers.is_empty() {
-            let (lq, lc) = layers[0];
-            let take = want.min(lq);
-            value += take as i128 * lc as i128;
-            drawn += take;
-            want -= take;
-            if take == lq {
-                layers.remove(0);
-            } else {
-                layers[0].0 -= take;
-            }
-        }
-        // The uncovered remainder is costed at the depletion's own observed
-        // cost (recalc-a); with a covered fixture this branch stays unused.
-        if want > 0 {
-            value += want as i128 * unit_cost as i128;
-            drawn += want;
-        }
-        out.push((id, banker_div(value, drawn as i128)));
-    }
-    out
-}
-
-/// Banker's rounding, mirroring the SQL `banker_div` the engine uses.
-fn banker_div(value: i128, qty: i128) -> i64 {
-    if qty == 0 {
-        return 0;
-    }
-    let (q, r) = (value / qty, value % qty);
-    let twice = r.abs() * 2;
-    let round_away = twice > qty.abs() || (twice == qty.abs() && q % 2 != 0);
-    let adj = if round_away {
-        if (value < 0) != (qty < 0) {
-            -1
-        } else {
-            1
-        }
-    } else {
-        0
-    };
-    (q + adj) as i64
+    reference_walk(false, &events).costings
 }
 
 async fn engine_costs(pool: &PgPool, pool_id: i64) -> Vec<(i64, i64)> {

@@ -10,13 +10,14 @@
 //! simulation). After quiescing (ingest+drain until nothing moves — bounded,
 //! so a floor/requeue livelock fails the test), it checks:
 //!
-//!   R1  oracle equivalence — per fifo/lifo pool, an INDEPENDENT in-test
-//!       layer walk over the pool's physical events in (posted_at, id) order
-//!       (only `banker_div` is shared) matches every depletion's
+//!   R1  oracle equivalence — per fifo/lifo pool, an INDEPENDENT
+//!       unit-by-unit walk over the pool's physical events in (posted_at, id)
+//!       order (only `banker_div` is shared) matches every depletion's
 //!       max-generation authoritative cost, regardless of how the engine
 //!       split the work across incremental/full/re-cost passes
 //!   R2  layer materialization — persisted `pool_state.layer_id > 0` rows
-//!       equal the reference walk's final open layers
+//!       equal the reference walk's final open layers, the recorded shortage
+//!       equals the walk's, and layer quantity less shortage == on-hand
 //!   R3  value reconciliation — aggregate value_sum == an id-order (apply-
 //!       order) replay of ALL the pool's lines: physical lines via the FL
 //!       hot-path aggregate formulas (including the exact-empty residue
@@ -87,39 +88,6 @@ fn case_strategy() -> impl Strategy<Value = (usize, Vec<Op>)> {
     (1usize..=3).prop_flat_map(|n_pools| {
         (Just(n_pools), proptest::collection::vec(op_strategy(n_pools), 4..=14))
     })
-}
-
-/// Independent strict layer walk (shares only banker_div with the engine).
-/// Events: (trx_line_id, signed qty, recorded unit_cost) in (posted_at, id)
-/// order. Returns per-depletion authoritative costs and the final open layers.
-fn reference_walk(
-    newest_first: bool,
-    events: &[(i64, i64, i64)],
-) -> (Vec<(i64, i64)>, Vec<(i64, i64, i64)>) {
-    let mut layers: Vec<(i64, i64, i64)> = Vec::new(); // (layer_id, qty, cost), oldest first
-    let mut costings = Vec::new();
-    for &(id, qty, cost) in events {
-        if qty > 0 {
-            layers.push((id, qty, cost));
-            continue;
-        }
-        let want = -qty;
-        let mut remaining = want;
-        let mut value: i128 = 0;
-        while remaining > 0 && !layers.is_empty() {
-            let idx = if newest_first { layers.len() - 1 } else { 0 };
-            let take = remaining.min(layers[idx].1);
-            value += take as i128 * layers[idx].2 as i128;
-            layers[idx].1 -= take;
-            remaining -= take;
-            if layers[idx].1 == 0 {
-                layers.remove(idx);
-            }
-        }
-        value += remaining as i128 * cost as i128; // uncovered at observed
-        costings.push((id, banker_div(value, want)));
-    }
-    (costings, layers)
 }
 
 /// R8 — sample every pool's committed generation against its running max.
@@ -258,7 +226,8 @@ async fn run_case(pool: &PgPool, n_pools: usize, ops: &[Op]) {
         .fetch_all(pool)
         .await
         .unwrap();
-        let (ref_costings, ref_layers) = reference_walk(method == "lifo", &events);
+        let reference = reference_walk(method == "lifo", &events);
+        let (ref_costings, ref_layers) = (reference.costings, reference.layers);
 
         // R1 — every depletion's max-generation authoritative == reference.
         for &(dep_id, ref_auth) in &ref_costings {
@@ -284,6 +253,21 @@ async fn run_case(pool: &PgPool, n_pools: usize, ops: &[Op]) {
             layers.sort();
             expected.sort();
             assert_eq!(layers, expected, "R2 layer materialization: pool {pid}");
+            assert_eq!(
+                open_shortage(pool, pid).await,
+                (reference.short_qty, reference.short_value),
+                "R2 open shortage: pool {pid}"
+            );
+            assert!(
+                reference.short_qty == 0 || expected.is_empty(),
+                "R2 a short pool has no open layer: pool {pid}"
+            );
+            let on_hand = aggregate(pool, pid).await.expect("aggregate exists").0;
+            assert_eq!(
+                expected.iter().map(|l| l.1).sum::<i64>() - reference.short_qty,
+                on_hand,
+                "R2 layer quantity less shortage is the on-hand quantity: pool {pid}"
+            );
         }
 
         // R3 — value_sum == an id-order replay of ALL the pool's lines. Ids

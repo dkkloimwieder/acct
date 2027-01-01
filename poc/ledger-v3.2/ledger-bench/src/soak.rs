@@ -413,6 +413,31 @@ pub async fn run_soak(cfg: SoakCfg) -> Result<SoakReport, String> {
         .await
         .map_err(|e| format!("verify: {e}"))?;
 
+    // A period cannot close with negative inventory, and the random workload
+    // leaves some pools short. Receive the missing quantity, as an operator
+    // would, and settle those pools after the feed catch-up below.
+    let negative: Vec<(i64, i64)> = sqlx::query_as(
+        "SELECT pool_id, sum(qty)::bigint FROM trx_line \
+          WHERE line_type <> 'cost_adjustment_line' \
+          GROUP BY pool_id HAVING sum(qty) < 0 ORDER BY pool_id",
+    )
+    .fetch_all(&pool)
+    .await
+    .map_err(|e| format!("negative pools: {e}"))?;
+    let fill_base = driver::source_id_base(&pool).await;
+    for (i, (pool_id, qty)) in negative.iter().enumerate() {
+        let source_id = fill_base + i as i64;
+        sqlx::query("SELECT ledger_submit_trx('po_receipt', $1, $2, $3::jsonb)")
+            .bind(source_id)
+            .bind(chrono::Utc::now().to_rfc3339())
+            .bind(json!([{"pool_id": pool_id, "line_type": "po_receipt_line",
+                          "source_id": source_id, "qty": -qty, "unit_cost": 100}]))
+            .execute(&pool)
+            .await
+            .map_err(|e| format!("fill negative pool {pool_id}: {e}"))?;
+    }
+    let acked = AckCounts { direct_acked: acked.direct_acked + negative.len() as u64, ..acked };
+
     // The close gate requires a current feed (0020) and the consumer task is
     // stopped by now, so nothing else can advance the cursor: drain the slot
     // to its anchor here, or the gate can never pass. Quiesce already proved
@@ -428,6 +453,14 @@ pub async fn run_soak(cfg: SoakCfg) -> Result<SoakReport, String> {
         if report.messages == 0 {
             break;
         }
+    }
+
+    for (pool_id, _) in &negative {
+        sqlx::query("SELECT ledger_settle_pool($1)")
+            .bind(pool_id)
+            .execute(&pool)
+            .await
+            .map_err(|e| format!("settle filled pool {pool_id}: {e}"))?;
     }
 
     // ── the real close (unforced — the gate must pass at quiesce) ────────

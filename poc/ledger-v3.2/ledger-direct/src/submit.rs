@@ -37,7 +37,7 @@
 use std::collections::{BTreeSet, HashMap};
 
 use chrono::{DateTime, Utc};
-use ledger_core::{plan_apply, PoolMethod, PostingAccounts, TrxLineRequest};
+use ledger_core::{plan_apply, PoolMethod, PostingAccounts, ProvisionalBasis, TrxLineRequest};
 use pgrx::prelude::*;
 use serde::Deserialize;
 
@@ -61,7 +61,7 @@ pub(crate) struct LineJson {
 /// Per-pool config resolved by the unlocked reference-data read.
 struct PoolCfg {
     method: PoolMethod,
-    standard_basis: bool,
+    basis: ProvisionalBasis,
     sku_id: i64,
     location_id: i64,
     accounts: Option<PostingAccounts>,
@@ -299,11 +299,13 @@ fn dispatch_cte_line(line: &TrxLineRequest, cfg: &PoolCfg, trx_id: i64, posted_a
             expect_row(res, "fifo/lifo receipt", line.pool_id);
         }
         (PoolMethod::Fifo | PoolMethod::Lifo, false) => {
-            // Observed-cost basis (pool.provisional_basis): 'standard' records
-            // the resolved standard cost; 'running_avg' records the pre-update
-            // aggregate average (NULL => RETURNING old inside the statement).
-            let standard_observed: Option<i64> = if cfg.standard_basis {
-                match cfg.standard_cost {
+            // Observed-cost basis (pool.provisional_basis). None means the
+            // pre-update aggregate average, which the statement reads itself:
+            // the running_avg basis, and a pool with no purchase yet.
+            let basis_cost: Option<i64> = match cfg.basis {
+                ProvisionalBasis::RunningAvg => None,
+                ProvisionalBasis::LastPurchase => last_purchase_cost(line.pool_id),
+                ProvisionalBasis::Standard => match cfg.standard_cost {
                     Some(c) => Some(c),
                     None => {
                         ledger_error_map::raise_ledger_error(
@@ -314,14 +316,13 @@ fn dispatch_cte_line(line: &TrxLineRequest, cfg: &PoolCfg, trx_id: i64, posted_a
                         );
                         unreachable!()
                     }
-                }
-            } else {
-                None
+                },
             };
             let res = cte::fl_deplete(
                 line.pool_id,
                 abs_qty(line),
-                standard_observed,
+                basis_cost,
+                cfg.standard_cost,
                 trx_id,
                 lt,
                 line.source_id,
@@ -331,6 +332,30 @@ fn dispatch_cte_line(line: &TrxLineRequest, cfg: &PoolCfg, trx_id: i64, posted_a
         }
         (PoolMethod::Std | PoolMethod::Specific, _) => unreachable!("core methods filtered out"),
     }
+}
+
+/// Unit cost of the pool's latest purchase receipt in business order. Runs
+/// after this submission's earlier lines, so it sees their receipts.
+fn last_purchase_cost(pool_id: i64) -> Option<i64> {
+    Spi::connect_mut(|client| -> Result<Option<i64>, pgrx::spi::Error> {
+        let mut t = client.update(
+            "SELECT unit_cost FROM trx_line \
+              WHERE pool_id = $1 AND line_type = 'po_receipt_line' AND qty > 0 \
+              ORDER BY posted_at DESC, id DESC LIMIT 1",
+            None,
+            &[pool_id.into()],
+        )?;
+        match t.next() {
+            Some(row) => row.get::<i64>(1),
+            None => Ok(None),
+        }
+    })
+    .unwrap_or_else(|e| {
+        bail(
+            PgSqlErrorCode::ERRCODE_INTERNAL_ERROR,
+            format!("ledger_submit_trx: last purchase read failed on pool {pool_id}: {e}"),
+        )
+    })
 }
 
 fn abs_qty(line: &TrxLineRequest) -> i64 {
@@ -444,7 +469,15 @@ fn resolve_cfgs(pool_ids: &[i64]) -> HashMap<i64, PoolCfg> {
                 "specific" => PoolMethod::Specific,
                 _ => continue, // unknown enum value — surfaces as UnknownPool
             };
-            let standard_basis = row.get::<String>(3)?.unwrap_or_default() == "standard";
+            let basis = match row.get::<String>(3)?.unwrap_or_default().as_str() {
+                "running_avg" => ProvisionalBasis::RunningAvg,
+                "standard" => ProvisionalBasis::Standard,
+                "last_purchase" => ProvisionalBasis::LastPurchase,
+                other => bail(
+                    PgSqlErrorCode::ERRCODE_INTERNAL_ERROR,
+                    format!("ledger_submit_trx: pool {pid} has unknown basis '{other}'"),
+                ),
+            };
             let sku_id: i64 = row.get::<i64>(4)?.unwrap_or(0);
             let location_id: i64 = row.get::<i64>(5)?.unwrap_or(0);
             // receipt_debit is NOT NULL in the table, so a NULL here means the
@@ -467,7 +500,7 @@ fn resolve_cfgs(pool_ids: &[i64]) -> HashMap<i64, PoolCfg> {
             let standard_cost: Option<i64> = row.get::<i64>(19)?;
             out.insert(
                 pid,
-                PoolCfg { method, standard_basis, sku_id, location_id, accounts, standard_cost },
+                PoolCfg { method, basis, sku_id, location_id, accounts, standard_cost },
             );
         }
         Ok(out)

@@ -15,8 +15,8 @@
 //!    through `ledger_core::{fifo,lifo}::strict_fold`. A clean pool replays
 //!    incrementally from the persisted layer state at `settled_through` (the
 //!    live checkpoint — recalc-b D2/D4, O(new events)); a pool with a recost
-//!    floor set (a backdated event, R-2) or no frontier yet replays from
-//!    opening (the oracle-equivalent correctness baseline; no historical
+//!    floor set (a backdated event, R-2), an open shortage (the layers cannot
+//!    express it) or no frontier yet replays from opening (the oracle-equivalent correctness baseline; no historical
 //!    checkpoints in v3.2 — recalc-c D11). `cost_adjustment_line` rows are the
 //!    engine's own output and are never replay input.
 //! 3. **Write generation N** (recalc-d §5, Model 1) in this same transaction:
@@ -72,6 +72,8 @@ pub(crate) struct Claim {
     settled_id: Option<i64>,
     floor_at: Option<String>,
     floor_id: Option<i64>,
+    /// The pool was short at `settled_through`.
+    short: bool,
 }
 
 /// What one claimed pass did — the JSON-report fields of `ledger_recalc_step`,
@@ -185,8 +187,10 @@ fn ledger_recalc_step() -> pgrx::JsonB {
 /// exclusivity) for the rest of its transaction.
 pub(crate) fn run_claimed_pass(claim: &Claim) -> PassOutcome {
     // R-2: any floor forces full-opening replay (the one live checkpoint sits
-    // at settled_through, which is always ABOVE the floor — recalc-b D4).
-    let full_replay = claim.floor_at.is_some() || claim.settled_at.is_none();
+    // at settled_through, which is always ABOVE the floor — recalc-b D4). A
+    // pool that was short at the checkpoint also replays from opening, because
+    // the next receipt re-costs depletions below the frontier.
+    let full_replay = claim.floor_at.is_some() || claim.settled_at.is_none() || claim.short;
 
     let opening = if full_replay { Vec::new() } else { hydrate_layers(claim.pool_id) };
     let scanned = scan_events(
@@ -202,6 +206,8 @@ pub(crate) fn run_claimed_pass(claim: &Claim) -> PassOutcome {
         "fifo" => ledger_core::fifo::strict_fold(opening, &events),
         _ => ledger_core::lifo::strict_fold(opening, &events),
     };
+
+    let open_shortage = fold.open_shortage();
 
     // Generation-delta write set: a depletion writes gen-N rows iff it has no
     // authoritative record yet (prior = its observed cost) or its
@@ -285,7 +291,7 @@ pub(crate) fn run_claimed_pass(claim: &Claim) -> PassOutcome {
         .or_else(|| claim.settled_at.clone().map(|at| (at, claim.settled_id.unwrap_or(0))));
 
     let floor_pending = match &frontier {
-        Some((at, id)) => settle(&claim, generation, at, *id),
+        Some((at, id)) => settle(claim, generation, at, *id, open_shortage),
         None => false, // nothing ever scanned and no frontier: pure no-op
     };
 
@@ -655,7 +661,8 @@ fn read_claim(
         "SELECT p.method::text, \
                 COALESCE(ps.recalc_generation, 0), \
                 ps.settled_through_posted_at::text, ps.settled_through_id, \
-                ps.recost_floor_posted_at::text, ps.recost_floor_id \
+                ps.recost_floor_posted_at::text, ps.recost_floor_id, \
+                COALESCE(ps.short_qty, 0) > 0 \
            FROM pool p \
            LEFT JOIN pool_settlement ps ON ps.pool_id = p.id \
           WHERE p.id = $1",
@@ -676,6 +683,7 @@ fn read_claim(
         settled_id: row.get::<i64>(4)?,
         floor_at: row.get::<String>(5)?,
         floor_id: row.get::<i64>(6)?,
+        short: row.get::<bool>(7)?.unwrap_or(false),
     })
 }
 
@@ -1102,15 +1110,29 @@ fn reconcile_aggregate_value(pool_id: i64, net_delta: i128) {
 /// generation write is clamped monotonic (`GREATEST`): committed generations
 /// are load-bearing for `cost_layer_consumption`'s primary key, so no pass may
 /// ever lower one; a no-op pass writes its claimed generation back unchanged
-/// (`GREATEST(g, g) = g` — D6 preserved). Returns whether a floor is still
+/// (`GREATEST(g, g) = g` — D6 preserved). `open_shortage` is the fold's
+/// (quantity, temporary value) still short at the frontier. Returns whether a floor is still
 /// pending after this settle.
-fn settle(claim: &Claim, generation: i64, frontier_at: &str, frontier_id: i64) -> bool {
+fn settle(
+    claim: &Claim,
+    generation: i64,
+    frontier_at: &str,
+    frontier_id: i64,
+    open_shortage: (i64, i128),
+) -> bool {
+    let (short_qty, short_value) = open_shortage;
+    let short_value = i64::try_from(short_value).unwrap_or_else(|_| {
+        bail(
+            PgSqlErrorCode::ERRCODE_NUMERIC_VALUE_OUT_OF_RANGE,
+            format!("ledger_recalc_step: shortage value overflows bigint (pool {})", claim.pool_id),
+        )
+    });
     Spi::connect_mut(|client| -> Result<bool, pgrx::spi::Error> {
         let mut t = client.update(
             "INSERT INTO pool_settlement \
                     (pool_id, recalc_generation, settled_through_posted_at, settled_through_id, \
-                     last_recalc_at) \
-             VALUES ($1, $2, $3::timestamptz, $4, now()) \
+                     last_recalc_at, short_qty, short_value) \
+             VALUES ($1, $2, $3::timestamptz, $4, now(), $7, $8) \
              ON CONFLICT (pool_id) DO UPDATE SET \
                  recalc_generation = GREATEST(pool_settlement.recalc_generation, \
                                               EXCLUDED.recalc_generation), \
@@ -1124,7 +1146,9 @@ fn settle(claim: &Claim, generation: i64, frontier_at: &str, frontier_id: i64) -
                      WHEN pool_settlement.recost_floor_posted_at IS NOT DISTINCT FROM $5::timestamptz \
                       AND pool_settlement.recost_floor_id IS NOT DISTINCT FROM $6 \
                      THEN NULL ELSE pool_settlement.recost_floor_id END, \
-                 last_recalc_at = now() \
+                 last_recalc_at = now(), \
+                 short_qty = EXCLUDED.short_qty, \
+                 short_value = EXCLUDED.short_value \
              RETURNING recost_floor_posted_at IS NOT NULL",
             None,
             &[
@@ -1134,6 +1158,8 @@ fn settle(claim: &Claim, generation: i64, frontier_at: &str, frontier_id: i64) -
                 frontier_id.into(),
                 claim.floor_at.clone().into(),
                 claim.floor_id.into(),
+                short_qty.into(),
+                short_value.into(),
             ],
         )?;
         Ok(t.next().and_then(|row| row.get::<bool>(1).ok().flatten()).unwrap_or(false))

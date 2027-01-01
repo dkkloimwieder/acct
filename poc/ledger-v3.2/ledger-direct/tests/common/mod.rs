@@ -11,9 +11,11 @@
 
 #![allow(dead_code)]
 
+use ledger_core::banker_div;
 use serde_json::{json, Value};
 use sqlx::postgres::PgPoolOptions;
 use sqlx::PgPool;
+use std::collections::VecDeque;
 use std::time::Duration;
 
 pub const POC_DSN: &str = "postgres://acct:acct_dev@localhost:5111/poc_v3_2";
@@ -539,4 +541,74 @@ pub async fn throttled(pool: &PgPool, pool_id: i64) -> Option<i64> {
     .fetch_optional(pool)
     .await
     .expect("read recalc_backpressure")
+}
+
+// ── Reference walk (oracle) ──────────────────────────────────────────────────
+
+/// What [`reference_walk`] derives from one pool's stream.
+pub struct ReferenceWalk {
+    /// (depletion id, authoritative unit cost), in stream order.
+    pub costings: Vec<(i64, i64)>,
+    /// Open layers as (receipt id, qty, unit cost), oldest first.
+    pub layers: Vec<(i64, i64, i64)>,
+    /// Issued units that no receipt supplied, and their observed-cost value.
+    pub short_qty: i64,
+    pub short_value: i64,
+}
+
+/// Independent strict walk (shares only banker_div with the engine). It tracks
+/// every unit on its own and does no quantity arithmetic: a receipt unit goes
+/// to the oldest issue that still waits for one, else into stock, and an issue
+/// unit takes one from stock, else waits. Events: (trx_line_id, signed qty,
+/// recorded unit_cost) in (posted_at, id) order.
+pub fn reference_walk(newest_first: bool, events: &[(i64, i64, i64)]) -> ReferenceWalk {
+    let mut stock: VecDeque<(i64, i64)> = VecDeque::new(); // (receipt id, cost) per unit
+    let mut waiting: VecDeque<usize> = VecDeque::new(); // issue index per missing unit
+    let mut issues: Vec<(i64, i64, i64, i128)> = Vec::new(); // (id, qty, observed, supplied value)
+    for &(id, qty, cost) in events {
+        for _ in 0..qty.abs() {
+            if qty > 0 {
+                match waiting.pop_front() {
+                    Some(i) => issues[i].3 += cost as i128,
+                    None => stock.push_back((id, cost)),
+                }
+                continue;
+            }
+            if issues.last().map(|i| i.0) != Some(id) {
+                issues.push((id, -qty, cost, 0));
+            }
+            let unit = if newest_first { stock.pop_back() } else { stock.pop_front() };
+            match unit {
+                Some((_, c)) => issues.last_mut().unwrap().3 += c as i128,
+                None => waiting.push_back(issues.len() - 1),
+            }
+        }
+    }
+    let short_value: i64 = waiting.iter().map(|&i| issues[i].2).sum();
+    for &i in &waiting {
+        issues[i].3 += issues[i].2 as i128;
+    }
+    let mut layers: Vec<(i64, i64, i64)> = Vec::new();
+    for (id, cost) in stock {
+        match layers.last_mut() {
+            Some(l) if l.0 == id => l.1 += 1,
+            _ => layers.push((id, 1, cost)),
+        }
+    }
+    ReferenceWalk {
+        costings: issues.iter().map(|&(id, qty, _, v)| (id, banker_div(v, qty))).collect(),
+        layers,
+        short_qty: waiting.len() as i64,
+        short_value,
+    }
+}
+
+/// The engine's recorded open shortage for a pool: (quantity, value).
+pub async fn open_shortage(pool: &PgPool, pool_id: i64) -> (i64, i64) {
+    sqlx::query_as("SELECT short_qty, short_value FROM pool_settlement WHERE pool_id = $1")
+        .bind(pool_id)
+        .fetch_optional(pool)
+        .await
+        .expect("read open shortage")
+        .unwrap_or((0, 0))
 }
