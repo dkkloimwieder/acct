@@ -12,6 +12,8 @@
 //! (`PgTryBuilder`). A failing submission — strict-method qty gate, duplicate
 //! (trx_type, source_id), bad payload — rolls back only its own writes and
 //! marks its row 'failed' with the error text; the rest of the batch proceeds.
+//! Transient errors (deadlock, lock timeout, cancel, exhausted resources) are
+//! raised instead, so the batch rolls back and its rows stay pending.
 //! The status updates commit atomically with the batch's ledger writes, so a
 //! mid-drain crash commits nothing and the rows are re-claimed cleanly (WAL is
 //! the recovery protocol).
@@ -69,6 +71,23 @@ fn subtx_rollback(saved: SubTx) {
         pgrx::pg_sys::MemoryContextSwitchTo(saved.memcx);
         pgrx::pg_sys::CurrentResourceOwner = saved.owner;
     }
+}
+
+/// Errors that say nothing about the submission itself. They abort the whole
+/// drain, which leaves every claimed row pending for the next call; a 'failed'
+/// mark is final and would lose a valid envelope.
+fn is_transient(code: PgSqlErrorCode) -> bool {
+    use PgSqlErrorCode::*;
+    matches!(
+        code,
+        ERRCODE_T_R_SERIALIZATION_FAILURE
+            | ERRCODE_T_R_DEADLOCK_DETECTED
+            | ERRCODE_LOCK_NOT_AVAILABLE
+            | ERRCODE_QUERY_CANCELED
+            | ERRCODE_INSUFFICIENT_RESOURCES
+            | ERRCODE_DISK_FULL
+            | ERRCODE_OUT_OF_MEMORY
+    )
 }
 
 /// One claimed inbox row, decoded and ready to apply.
@@ -157,15 +176,10 @@ fn ledger_staging_drain(p_limit: i32) -> i64 {
     //    undoes the writes.
     for c in ready {
         let sub = subtx_begin();
-        let outcome: Result<i64, String> = PgTryBuilder::new(|| {
+        let outcome: Result<i64, CaughtError> = PgTryBuilder::new(|| {
             Ok(apply_submission(&c.trx_type, c.source_id, c.posted_at, &c.lines, false))
         })
-        .catch_others(|cause| match &cause {
-            CaughtError::PostgresError(report) | CaughtError::ErrorReport(report) => {
-                Err(report.message().to_string())
-            }
-            CaughtError::RustPanic { ereport, .. } => Err(ereport.message().to_string()),
-        })
+        .catch_others(Err)
         .execute();
 
         match outcome {
@@ -173,10 +187,19 @@ fn ledger_staging_drain(p_limit: i32) -> i64 {
                 subtx_release(sub);
                 done_ids.push(c.id);
             }
-            Err(msg) => {
+            Err(cause) => {
+                // Before any re-raise: a caller's own exception block rolls
+                // back exactly one level, which must be its own.
                 subtx_rollback(sub);
+                let report = match &cause {
+                    CaughtError::PostgresError(report) | CaughtError::ErrorReport(report) => report,
+                    CaughtError::RustPanic { ereport, .. } => ereport,
+                };
+                if is_transient(report.sql_error_code()) {
+                    cause.rethrow();
+                }
                 failed_ids.push(c.id);
-                failed_errors.push(msg);
+                failed_errors.push(report.message().to_string());
             }
         }
     }

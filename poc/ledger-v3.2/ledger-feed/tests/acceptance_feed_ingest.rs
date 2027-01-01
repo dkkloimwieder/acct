@@ -198,7 +198,15 @@ async fn pool_without_settlement_row_gets_no_floor() {
     let report = consumer.ingest_once(10_000).await.expect("ingest");
     assert_eq!(report.floors_lowered, 0);
     assert_eq!(queue_pools(&pool).await, vec![1]);
-    assert_eq!(count(&pool, "SELECT count(*) FROM pool_settlement").await, 0);
+    assert_eq!(floor_of(&pool, f.pool_id).await, None);
+    let (generation, frontier): (i64, Option<i64>) = sqlx::query_as(
+        "SELECT recalc_generation, settled_through_id FROM pool_settlement WHERE pool_id = $1",
+    )
+    .bind(f.pool_id)
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!((generation, frontier), (0, None), "the row is only a lock target");
     drop_feed_slot(&pool).await;
 }
 

@@ -23,7 +23,7 @@ pub const PERIOD_ID: i64 = 1;
 /// BEFORE load starts, guaranteeing no event escapes delivery).
 pub async fn reset(pool: &PgPool) -> Result<(), sqlx::Error> {
     sqlx::query(
-        "TRUNCATE TABLE posting_line_dimension, posting_line, \
+        "TRUNCATE TABLE feed_reseed_pending, posting_line_dimension, posting_line, \
                         cost_settlement, cost_layer_consumption, pool_settlement, \
                         recalc_queue, ledger_inbox, trx_line, trx, \
                         pool_state, pool, standard_cost, posting_account_map, \

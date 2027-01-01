@@ -1,4 +1,4 @@
-//! ledger-direct: pgrx 0.18 extension for the ledger-v3.2 hot path.
+//! ledger-direct: pgrx extension for the ledger-v3.2 hot path.
 //!
 //! Authoritative spec: `poc/design_research/design-v3.2.md` §3 (hot-path
 //! semantics) / §4 (SPI surface).
@@ -10,7 +10,7 @@
 //!   unit_cost`); the ledger resolves GL accounts from `posting_account_map`
 //!   (§3.7). Dispatch is per pool method:
 //!     - WAC — SPIKE-B single-statement commutative CTEs (qty gate in the
-//!       UPDATE's WHERE, running average via PG 18 `RETURNING old`, cost leg
+//!       UPDATE's WHERE, running average via `RETURNING old`, cost leg
 //!       posted). No `pool_lock`, no Rust round-trip.
 //!     - FIFO / LIFO — alt-C appends (design-v3.1 §16): record the physical
 //!       event with an observed cost, fire the commutative aggregate delta

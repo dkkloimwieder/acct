@@ -412,3 +412,45 @@ async fn direct_methods() {
 
     println!("acceptance_direct_methods: all assertions passed");
 }
+
+/// Several lines on one core-dispatched pool in one submission.
+#[tokio::test]
+#[ignore = "needs running poc_v3_2 with ledger_direct installed"]
+async fn repeated_pool_lines_in_one_submission() {
+    let pool = connect_pool().await;
+    reset_state(&pool).await;
+    let f = seed_fixture(&pool, "std", "running_avg").await;
+    set_standard_cost(&pool, &f, 100).await;
+    submit(
+        &pool,
+        "inv_adjustment",
+        1,
+        json!([
+            line(f.pool_id, "inv_adjustment_line", 5, 100),
+            line(f.pool_id, "inv_adjustment_line", -3, 0)
+        ]),
+    )
+    .await
+    .expect("two lines on one STD pool");
+    assert_eq!(aggregate(&pool, f.pool_id).await, Some((2, 100, 200)));
+    assert_eq!(count(&pool, "SELECT count(*) FROM trx_line").await, 2);
+
+    // Specific: swap the stocked unit for another one.
+    reset_state(&pool).await;
+    let f = seed_fixture(&pool, "specific", "running_avg").await;
+    submit(&pool, "po_receipt", 1, json!([line(f.pool_id, "po_receipt_line", 1, 777)]))
+        .await
+        .expect("receipt");
+    submit(
+        &pool,
+        "inv_adjustment",
+        2,
+        json!([
+            line(f.pool_id, "inv_adjustment_line", -1, 0),
+            line(f.pool_id, "inv_adjustment_line", 1, 800)
+        ]),
+    )
+    .await
+    .expect("deplete then receive on one specific pool");
+    assert_eq!(aggregate(&pool, f.pool_id).await, Some((1, 800, 800)));
+}

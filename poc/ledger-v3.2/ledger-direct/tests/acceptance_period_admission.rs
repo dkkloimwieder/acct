@@ -367,3 +367,39 @@ async fn uncovered_backdate_interlocks_with_a_concurrent_close() {
         "nothing landed below the frontier"
     );
 }
+
+/// The guards need a snapshot taken after the sentinel lock. REPEATABLE READ
+/// and SERIALIZABLE keep the one from transaction start, which can predate a
+/// close, so those levels are refused.
+#[tokio::test]
+#[ignore = "needs running poc_v3_2 with ledger_direct installed"]
+async fn stale_snapshot_isolation_levels_are_refused() {
+    let pool = connect_pool().await;
+    reset_state(&pool).await;
+    set_feed_required(&pool, false).await;
+    let f = seed_fixture(&pool, "fifo", "running_avg").await;
+    create_period(&pool, 1, "2026-07-01", "2026-07-31").await;
+
+    let (mut writer, _) = session().await;
+    sqlx::query("BEGIN ISOLATION LEVEL REPEATABLE READ").execute(&mut writer).await.unwrap();
+    sqlx::query("SELECT count(*) FROM accounting_period").execute(&mut writer).await.unwrap();
+    close_period(&pool, 1, "tester", false).await;
+    assert_eq!(period_state(&pool, 1).await.0, "closed");
+
+    let err = sqlx::query("SELECT ledger_submit_trx('po_receipt', 1, $1, $2::jsonb)")
+        .bind(T12)
+        .bind(json!([line(f.pool_id, "po_receipt_line", 1, 10)]))
+        .execute(&mut writer)
+        .await
+        .expect_err("a stale snapshot must not admit into a closed period");
+    assert_eq!(sqlstate(&err), "0A000", "{err}");
+
+    create_period(&pool, 2, "2026-08-01", "2026-08-31").await;
+    sqlx::query("ROLLBACK").execute(&mut writer).await.unwrap();
+    sqlx::query("BEGIN ISOLATION LEVEL SERIALIZABLE").execute(&mut writer).await.unwrap();
+    let err = sqlx::query("SELECT ledger_close_period(2, 'tester', false)")
+        .execute(&mut writer)
+        .await
+        .expect_err("close must refuse a stale snapshot");
+    assert_eq!(sqlstate(&err), "0A000", "{err}");
+}

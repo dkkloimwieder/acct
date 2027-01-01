@@ -149,6 +149,14 @@ fn deplete(
         }
     };
 
+    if layer.qty != qty_to_deplete {
+        return Err(LedgerError::SpecificPartialDepletion {
+            pool_id: line.pool_id,
+            requested: qty_to_deplete,
+            layer_qty: layer.qty,
+        });
+    }
+
     let trx_line_idx = result.trx_lines.len();
     result.trx_lines.push(TrxLineOutput {
         pool_id: line.pool_id,

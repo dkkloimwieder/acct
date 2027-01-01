@@ -73,6 +73,28 @@ async fn wait_until_lock_blocked(pool: &PgPool, pid: i32) {
     panic!("backend {pid} never parked on a lock");
 }
 
+/// As `wait_until_lock_blocked`, for a pooled session whose pid is unknown.
+async fn wait_until_any_lock_blocked(pool: &PgPool) {
+    let pid: i32 = {
+        let mut found = None;
+        for _ in 0..400 {
+            found = sqlx::query_scalar(
+                "SELECT pid FROM pg_stat_activity \
+                  WHERE datname = current_database() AND wait_event_type = 'Lock' LIMIT 1",
+            )
+            .fetch_optional(pool)
+            .await
+            .expect("pg_stat_activity");
+            if found.is_some() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+        found.expect("no session parked on a lock")
+    };
+    wait_until_lock_blocked(pool, pid).await;
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[ignore = "needs running poc_v3_2 with ledger_direct installed"]
 async fn blocked_claim_reads_fresh_settlement_after_sibling_requeue() {
@@ -139,9 +161,9 @@ async fn blocked_claim_reads_fresh_settlement_after_sibling_requeue() {
     // A fresh head receipt commits while both sessions are parked: s1's
     // queue decision sees it past the new frontier (tail) and re-stamps the
     // claimed row instead of deleting it — the tuple update s2's parked lock
-    // will be granted against.
+    // will be granted against. The pass reads trx_line itself; the feed would
+    // wait for the settlement row that s3 holds, so it delivers later.
     let e = receipt_at(&pool, f.pool_id, 106, T14, 5, 120).await;
-    ingest_all(&consumer).await;
 
     // Release s3; s1's pass completes (g0+1, floor cleared, requeued) and
     // commits; s2's claim is then granted and runs its own pass.
@@ -282,4 +304,59 @@ async fn blocked_claim_retries_when_queue_row_deleted() {
     let (g_now, settled_now, floor_now) = settlement_of(&pool, f.pool_id).await.expect("row");
     assert_eq!((g_now, settled_now, floor_now), (g0, Some(d1), false));
     assert_eq!(count(&pool, "SELECT count(*) FROM recalc_queue").await, 0);
+}
+
+/// An event that commits after a pass took its missed-event snapshot, dated
+/// below the frontier that pass is about to publish, must still be costed.
+/// The feed delivers it while the pass is uncommitted, so its floor write has
+/// to wait for the pass and compare against the new frontier. Covered for an
+/// incremental pass and for a pool's first pass, whose settlement row does not
+/// exist yet for anyone else.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "needs running poc_v3_2 with ledger_direct installed"]
+async fn event_delivered_while_a_pass_commits_is_not_skipped() {
+    for first_pass in [false, true] {
+        let pool = connect_pool().await;
+        reset_state(&pool).await;
+        let consumer = reset_feed(&pool).await;
+        let f = seed_fixture(&pool, "fifo", "running_avg").await;
+
+        receipt_at(&pool, f.pool_id, 201, T10, 10, 100).await;
+        ingest_all(&consumer).await;
+        if !first_pass {
+            drain_recalc(&pool).await;
+        }
+        receipt_at(&pool, f.pool_id, 202, T14, 10, 100).await;
+        ingest_all(&consumer).await;
+
+        // The pass runs to completion but stays uncommitted.
+        let (mut c1, _) = session().await;
+        sqlx::query("BEGIN").execute(&mut c1).await.unwrap();
+        let report: Value = sqlx::query_scalar("SELECT ledger_recalc_step()")
+            .fetch_one(&mut c1)
+            .await
+            .expect("ledger_recalc_step");
+        assert_eq!(report["requeued"], json!(false), "the pass saw no later work");
+
+        let late = receipt_at(&pool, f.pool_id, 203, T12, 10, 50).await;
+        let feed = tokio::spawn(async move { ingest_all(&consumer).await });
+        wait_until_any_lock_blocked(&pool).await;
+        sqlx::query("COMMIT").execute(&mut c1).await.unwrap();
+        tokio::time::timeout(Duration::from_secs(30), feed)
+            .await
+            .expect("feed finished")
+            .expect("feed join");
+
+        drain_recalc(&pool).await;
+        let layer_qty: Option<i64> = sqlx::query_scalar(
+            "SELECT qty FROM pool_state WHERE pool_id = $1 AND layer_id = $2",
+        )
+        .bind(f.pool_id)
+        .bind(late)
+        .fetch_optional(&pool)
+        .await
+        .unwrap();
+        assert_eq!(layer_qty, Some(10), "late event skipped (first_pass={first_pass})");
+        drop_feed_slot(&pool).await;
+    }
 }

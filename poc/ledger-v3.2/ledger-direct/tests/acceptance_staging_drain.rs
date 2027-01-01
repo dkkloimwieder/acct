@@ -133,3 +133,83 @@ async fn staging_drain() {
 
     println!("acceptance_staging_drain: all assertions passed");
 }
+
+/// A transient error says nothing about the envelope, so the drain must raise
+/// it and leave the batch pending instead of failing the rows for good.
+#[tokio::test]
+#[ignore = "needs running poc_v3_2 with ledger_direct installed"]
+async fn transient_errors_leave_envelopes_pending() {
+    let pool = connect_pool().await;
+    reset_state(&pool).await;
+    let f = seed_fixture(&pool, "wac", "running_avg").await;
+    submit(&pool, "po_receipt", 1, json!([line(f.pool_id, "po_receipt_line", 10, 100)]))
+        .await
+        .expect("seed receipt");
+    enqueue(&pool, "inv_adjustment", 2, json!([line(f.pool_id, "inv_adjustment_line", -4, 0)]))
+        .await;
+
+    let mut holder = pool.begin().await.unwrap();
+    sqlx::query("SELECT 1 FROM pool_state WHERE pool_id = $1 FOR UPDATE")
+        .bind(f.pool_id)
+        .execute(&mut *holder)
+        .await
+        .unwrap();
+
+    let mut drainer = pool.begin().await.unwrap();
+    sqlx::query("SET LOCAL lock_timeout = '100ms'").execute(&mut *drainer).await.unwrap();
+    let err = sqlx::query("SELECT ledger_staging_drain(10)")
+        .execute(&mut *drainer)
+        .await
+        .expect_err("the lock timeout must surface");
+    assert_eq!(sqlstate(&err), "55P03", "{err}");
+    drainer.rollback().await.unwrap();
+
+    // A caller can catch the error and carry on: its handler's write commits.
+    sqlx::raw_sql(
+        "DO $$ BEGIN \
+           PERFORM set_config('lock_timeout', '100ms', true); \
+           BEGIN \
+             PERFORM ledger_staging_drain(10); \
+           EXCEPTION WHEN lock_not_available THEN \
+             INSERT INTO ledger_inbox (trx_type, source_id, posted_at, lines, status) \
+             VALUES ('po_receipt', 99, now(), '[]'::jsonb, 'done'); \
+           END; \
+         END $$",
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+    assert_eq!(
+        count(&pool, "SELECT count(*) FROM ledger_inbox WHERE source_id = 99").await,
+        1,
+        "the handler's write is committed"
+    );
+    holder.rollback().await.unwrap();
+
+    assert_eq!(
+        count(&pool, "SELECT count(*) FROM ledger_inbox WHERE status = 'pending'").await,
+        1,
+        "the envelope is still claimable"
+    );
+    assert_eq!(drain(&pool, 10).await, 1);
+    assert_eq!(aggregate(&pool, f.pool_id).await, Some((6, 100, 600)));
+}
+
+/// One non-finite business time would fail the claim query for every batch.
+#[tokio::test]
+#[ignore = "needs running poc_v3_2 with ledger_direct installed"]
+async fn infinite_posted_at_is_rejected_at_enqueue() {
+    let pool = connect_pool().await;
+    reset_state(&pool).await;
+    for at in ["infinity", "-infinity"] {
+        let err = sqlx::query(
+            "INSERT INTO ledger_inbox (trx_type, source_id, posted_at, lines) \
+             VALUES ('po_receipt', 1, $1::timestamptz, '[]'::jsonb)",
+        )
+        .bind(at)
+        .execute(&pool)
+        .await
+        .expect_err("non-finite posted_at must be rejected");
+        assert_eq!(sqlstate(&err), "22008", "{err}");
+    }
+}

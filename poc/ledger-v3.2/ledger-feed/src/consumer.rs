@@ -153,23 +153,40 @@ impl FeedConsumer {
     /// divergence; the exit is the reopen workflow (acct-1vur.9). Recovery
     /// surfaces damage — it does not promise to repair it.
     ///
+    /// A reseed that failed, or that the process did not live to run, stays
+    /// recorded in `feed_reseed_pending` and runs on the next start.
+    ///
     /// Returns `(created, pools_reseeded)`.
     pub async fn ensure_slot_with_recovery(&self) -> Result<(bool, Option<i64>), FeedError> {
+        // Record the debt before the slot exists: once it does, a failed
+        // reseed would otherwise look like a healthy start.
+        sqlx::query(
+            "INSERT INTO feed_reseed_pending (owed) \
+             SELECT TRUE WHERE NOT EXISTS (SELECT 1 FROM pg_replication_slots WHERE slot_name = $1) \
+             ON CONFLICT DO NOTHING",
+        )
+        .bind(&self.slot)
+        .execute(&self.pool)
+        .await?;
         let created = self.ensure_slot().await?;
-        if !created {
-            return Ok((false, None));
+
+        let mut tx = self.pool.begin().await?;
+        let owed = sqlx::query("DELETE FROM feed_reseed_pending").execute(&mut *tx).await?;
+        if owed.rows_affected() == 0 {
+            return Ok((created, None));
         }
         let has_history: bool = sqlx::query_scalar(
             "SELECT EXISTS (SELECT 1 FROM trx_line WHERE line_type <> 'cost_adjustment_line')",
         )
-        .fetch_one(&self.pool)
+        .fetch_one(&mut *tx)
         .await?;
-        if !has_history {
-            return Ok((true, None));
-        }
-        let pools: i64 =
-            sqlx::query_scalar("SELECT ledger_feed_reseed()").fetch_one(&self.pool).await?;
-        Ok((true, Some(pools)))
+        let pools: Option<i64> = if has_history {
+            Some(sqlx::query_scalar("SELECT ledger_feed_reseed()").fetch_one(&mut *tx).await?)
+        } else {
+            None
+        };
+        tx.commit().await?;
+        Ok((created, pools))
     }
 
     /// Fail loud when the slot is absent or the cluster has invalidated it.
@@ -212,8 +229,9 @@ impl FeedConsumer {
         // covered by the peek below, so on an empty batch the cursor can move
         // here without skipping anything. Keeps G1 honest (and WAL released)
         // when the WAL that advanced holds nothing published — other tables,
-        // other databases on the cluster.
-        let pre_lsn: String = sqlx::query_scalar("SELECT pg_current_wal_lsn()::text")
+        // other databases on the cluster. The flush position, not the write
+        // position: the peek reads only flushed WAL.
+        let pre_lsn: String = sqlx::query_scalar("SELECT pg_current_wal_flush_lsn()::text")
             .fetch_one(&self.pool)
             .await?;
 
@@ -291,8 +309,8 @@ impl FeedConsumer {
     /// is what guarantees a future engine pass, so it must be evaluated after
     /// every statement whose effects need that pass to reconcile:
     ///
-    /// - Floors before marks: the floor UPDATE can block on a recalc worker's
-    ///   in-flight settle (both write the `pool_settlement` row), while the
+    /// - Floors before marks: the settlement-row lock can block on a recalc
+    ///   worker's in-flight settle, while the
     ///   mark's `ON CONFLICT DO NOTHING` never blocks — it silently skips
     ///   when the queue row exists, even one a worker holds claimed and is
     ///   about to delete. Evaluating the mark after the floor means any such
@@ -319,6 +337,24 @@ impl FeedConsumer {
         let line_types: Vec<String> = events.iter().map(|e| e.line_type.clone()).collect();
 
         let mut tx = self.pool.begin().await?;
+
+        // Wait for any pass that is about to publish a new frontier for these
+        // pools. The floor UPDATE below filters on the frontier its snapshot
+        // sees, so without this lock it would skip a pool whose uncommitted
+        // pass is moving the frontier past one of these events, and no later
+        // pass would read that event. The insert arm covers a pool's first
+        // pass, whose row nobody else can see yet; `WHERE false` takes the row
+        // lock without writing. Ascending pool order, as the close sweep.
+        sqlx::query(
+            "INSERT INTO pool_settlement (pool_id) \
+             SELECT p.id FROM pool p \
+              WHERE p.id = ANY($1::bigint[]) AND p.method IN ('fifo', 'lifo') \
+              ORDER BY p.id \
+             ON CONFLICT (pool_id) DO UPDATE SET pool_id = EXCLUDED.pool_id WHERE false",
+        )
+        .bind(&pool_ids)
+        .execute(&mut *tx)
+        .await?;
 
         // The floor only moves for events strictly behind the settlement
         // frontier, and only downward. Both guards live in the UPDATE itself

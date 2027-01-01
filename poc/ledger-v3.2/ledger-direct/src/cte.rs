@@ -14,7 +14,7 @@
 //! Four statements:
 //! - WAC receipt / depletion — strict: the qty gate rides in the depletion's
 //!   WHERE (`qty - Δ >= 0`), the applied cost is the pre-update running average
-//!   (PG 18 `RETURNING old.unit_cost`), and the cost leg posts. Formula-equal to
+//!   (`RETURNING old.unit_cost`), and the cost leg posts. Formula-equal to
 //!   `ledger_core::wac` (the SPIKE-B differential verification).
 //! - FIFO/LIFO receipt / depletion — alt-C appends (design-v3.1 §16): no gate
 //!   (the aggregate goes negative and is flagged, not rejected), no posting_line

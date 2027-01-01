@@ -47,7 +47,7 @@ pub async fn connect_pool() -> PgPool {
 /// recalc_queue rides on the pool CASCADE but is listed explicitly.
 pub async fn reset_state(pool: &PgPool) {
     sqlx::query(
-        "TRUNCATE TABLE posting_line_dimension, posting_line, \
+        "TRUNCATE TABLE feed_reseed_pending, posting_line_dimension, posting_line, \
                        cost_settlement, cost_layer_consumption, pool_settlement, \
                        recalc_queue, ledger_inbox, trx_line, trx, \
                        pool_state, pool, standard_cost, posting_account_map, \

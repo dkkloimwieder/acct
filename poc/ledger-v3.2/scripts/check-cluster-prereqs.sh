@@ -1,10 +1,9 @@
 #!/usr/bin/env bash
 # Verify (and optionally apply) the cluster settings ledger-v3.2 depends on.
 #
-# These were applied by hand during phase 3 and a container rebuild silently
-# drops them (acct-1vur.2d) — which is the worst failure mode available, since
-# every one of them fails OPEN: the system keeps running and quietly stops
-# being correct.
+# db/postgresql.conf sets them. This script makes sure that the running cluster
+# has them, because every one of them fails OPEN: the system keeps running and
+# quietly stops being correct (acct-1vur.2d).
 #
 #   wal_level = logical         the feed cannot decode without it. Requires a
 #                               RESTART; this script cannot apply it live.

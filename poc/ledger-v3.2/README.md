@@ -75,7 +75,7 @@ per-note and operational.
 **Phase 2 (hot path, acct-qm7o.2) SHIPPED**: the `ledger_direct` pgrx extension (crates
 `ledger-spi-common` + `ledger-direct`) with `ledger_submit_trx` — inventory-facts-only wire contract
 (§3.7/§4), per-method dispatch: WAC via the SPIKE-B commutative CTEs (strict qty gate, running average
-via PG 18 `RETURNING old`, cost leg posted), FIFO/LIFO via alt-C appends (no gate, flagged negative
+via `RETURNING old`, cost leg posted), FIFO/LIFO via alt-C appends (no gate, flagged negative
 aggregates, observed cost on the line, NO cost leg), STD/specific via ledger-core (`plan_apply` under
 pool-row locks — the `pool` row is the per-pool mutex; no `pool_lock` table). Mixed-method multi-line
 submissions use a two-tier lock order (core pool-row locks before commutative tuple locks, each tier

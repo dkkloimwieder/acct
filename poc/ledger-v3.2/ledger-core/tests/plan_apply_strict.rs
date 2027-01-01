@@ -260,6 +260,19 @@ fn specific_second_depletion_raises_insufficient() {
     );
 }
 
+#[test]
+fn specific_partial_depletion_is_rejected() {
+    let mut s = Snapshot::default();
+    pool(&mut s, 1, PoolMethod::Specific);
+    seed_aggregate(&mut s, 1, 5, 500);
+    s.pools.get_mut(&1).unwrap().push(PoolStateRow { layer_id: 42, qty: 5, unit_cost: 500, value_sum: 2500 });
+    let err = plan_apply(&mut s, &[deplete(1, 2)], ts()).unwrap_err();
+    assert_eq!(
+        err,
+        LedgerError::SpecificPartialDepletion { pool_id: 1, requested: 2, layer_qty: 5 }
+    );
+}
+
 // ---- FIFO/LIFO strict stubs ----
 
 #[test]

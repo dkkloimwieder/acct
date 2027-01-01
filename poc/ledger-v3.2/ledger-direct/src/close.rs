@@ -114,7 +114,7 @@ use crate::ledger_error_map;
 use crate::recalc::{
     claim_pool, drain_pool_to_head, escalated_pools, resolve_accounts, DrainOutcome, DrainStats,
 };
-use crate::submit::bail;
+use crate::submit::{bail, require_read_committed};
 
 /// Advisory keyspace (database-local, int4 pair for pg_locks legibility):
 /// closer-vs-closer mutex and the stamp fence of 0017. Period ids must fit
@@ -165,6 +165,7 @@ struct SweepResult {
 /// close report; never silently forces or silently skips.
 #[pg_extern]
 fn ledger_close_period(period_id: i64, actor: &str, force: bool) -> pgrx::JsonB {
+    require_read_committed("ledger_close_period");
     let key = advisory_key(period_id);
     advisory_lock(MUTEX_CLASS, key);
 
@@ -403,6 +404,7 @@ fn ledger_close_period(period_id: i64, actor: &str, force: bool) -> pgrx::JsonB 
 /// SAP on-demand shape). Pure drain — the residue sweep is close-time only.
 #[pg_extern]
 fn ledger_settle_pool(pool_id: i64) -> pgrx::JsonB {
+    require_read_committed("ledger_settle_pool");
     match drain_pool_to_head(pool_id) {
         DrainOutcome::NonStrict { method } => pgrx::JsonB(json!({
             "pool_id": pool_id,

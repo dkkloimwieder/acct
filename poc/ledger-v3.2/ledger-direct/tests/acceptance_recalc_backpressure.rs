@@ -16,7 +16,7 @@
 //!    again.
 //! 4. `mid_pass_arrivals_hold_throttle_above_low_water` — the hysteresis
 //!    band, with a real interleaving (lock-wait polling on `pg_stat_activity`
-//!    as the rendezvous): an engine pass is parked inside `settle()` while
+//!    as the rendezvous): an engine pass is parked after its scan while
 //!    fresh events land and the FEED engages the pool mid-pass; when the pass
 //!    resumes, its exact-count reset wipes the feed's skewed counter down to
 //!    the true tail — which sits INSIDE the hysteresis band (low_water <
@@ -38,9 +38,9 @@
 //!    re-engage).
 //! 7. `late_delivery_of_settled_events_heals_via_trailing_mark` — the
 //!    swallowed-mark interleaving, deterministically: a pass settles events
-//!    whose feed delivery is still in flight; the delivery's counter bump is
-//!    parked behind the pass's reset and lands on top of it (stale residue ≥
-//!    bound ⇒ spurious engage), while its dirty mark — evaluated AFTER the
+//!    whose feed delivery is still in flight; the delivery waits for the
+//!    pass's settlement row, and its counter bump lands on top of the reset
+//!    (stale residue ≥ bound ⇒ spurious engage), while its dirty mark — evaluated AFTER the
 //!    bump — sees the queue row the pass deleted and re-inserts it. The
 //!    healing pass the mark guarantees resets the counter to the true tail
 //!    (0) and releases. Marks running before bumps would leave the pool
@@ -271,7 +271,7 @@ async fn mid_pass_arrivals_hold_throttle_above_low_water() {
         .expect("pre-stage second-leg envelope");
     }
 
-    // Pre-settle once so the pool_settlement row exists to park on.
+    // Pre-settle once so a layer row and a settlement row exist to park on.
     receipt_at(&pool, f.pool_id, 401, T10, 10, 100).await;
     ingest_all(&consumer).await;
     drain_recalc(&pool).await;
@@ -285,17 +285,19 @@ async fn mid_pass_arrivals_hold_throttle_above_low_water() {
     assert_eq!(backlog_of(&pool, f.pool_id).await, Some(5));
     assert_eq!(throttled(&pool, f.pool_id).await, None);
 
-    // s3 parks the settlement row so the engine pass blocks inside settle().
+    // s3 parks the pool's layer rows: the pass rewrites them after its scan
+    // and before settle(), so it blocks without holding the settlement row
+    // that the feed needs.
     let (mut c3, _) = session().await;
     sqlx::query("BEGIN").execute(&mut c3).await.unwrap();
-    sqlx::query("SELECT pool_id FROM pool_settlement WHERE pool_id = $1 FOR UPDATE")
+    sqlx::query("SELECT 1 FROM pool_state WHERE pool_id = $1 AND layer_id > 0 FOR UPDATE")
         .bind(f.pool_id)
         .execute(&mut c3)
         .await
         .unwrap();
 
     // s1: one engine pass — claims the queue row, scans the 5 events, parks
-    // at settle() on s3's row lock.
+    // at the layer rewrite on s3's row lock.
     let (mut c1, pid1) = session().await;
     let t1 = tokio::spawn(async move {
         let report: Value = sqlx::query_scalar("SELECT ledger_recalc_step()")
@@ -308,11 +310,8 @@ async fn mid_pass_arrivals_hold_throttle_above_low_water() {
 
     // Mid-park: three fresh events land and their delivery pushes the FEED's
     // counter to 8 — the feed engages while the pass is still in flight. The
-    // feed's counter upsert doesn't block: the pass hasn't reached its own
-    // backlog write yet. The events MUST be forward-dated (above the parked
-    // pass's frontier): a backdated mid-park event would make the feed's
-    // floor UPDATE block on s3's pool_settlement lock while this thread is
-    // what unparks s3 — a harness-level deadlock PG cannot detect.
+    // feed doesn't block: the pass hasn't reached its settlement or backlog
+    // writes yet.
     for i in 0..3 {
         receipt_at(&pool, f.pool_id, 407 + i, T13, 10, 100).await;
     }
@@ -498,13 +497,13 @@ async fn engine_engages_when_reset_lands_at_bound() {
     drop_feed_slot(&pool).await;
 }
 
-/// Poll until some backend is parked on the feed's counter-bump statement.
-async fn wait_until_feed_bump_blocked(pool: &PgPool) {
+/// Poll until the feed is parked on a pool's settlement row.
+async fn wait_until_feed_blocked(pool: &PgPool) {
     for _ in 0..400 {
         let blocked: bool = sqlx::query_scalar(
             "SELECT EXISTS (SELECT 1 FROM pg_stat_activity \
               WHERE wait_event_type = 'Lock' \
-                AND query LIKE '%INSERT INTO recalc_backlog%')",
+                AND query LIKE '%INSERT INTO pool_settlement%')",
         )
         .fetch_one(pool)
         .await
@@ -514,7 +513,7 @@ async fn wait_until_feed_bump_blocked(pool: &PgPool) {
         }
         tokio::time::sleep(Duration::from_millis(25)).await;
     }
-    panic!("feed bump never parked on the counter lock");
+    panic!("feed never parked on the settlement row");
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -540,8 +539,8 @@ async fn late_delivery_of_settled_events_heals_via_trailing_mark() {
     mark_dirty(&pool, f.pool_id).await;
 
     // s3 parks the COUNTER row: the pass scans and settles the three events,
-    // then parks at its backlog reset; the feed's delivery then parks its
-    // bump BEHIND the pass in the same lock queue.
+    // then parks at its backlog reset, holding the settlement row; the feed's
+    // delivery parks on that row, so its bump follows the pass's commit.
     let (mut c3, _) = session().await;
     sqlx::query("BEGIN").execute(&mut c3).await.unwrap();
     sqlx::query("SELECT pool_id FROM recalc_backlog WHERE pool_id = $1 FOR UPDATE")
@@ -562,9 +561,9 @@ async fn late_delivery_of_settled_events_heals_via_trailing_mark() {
         ingest_all(&consumer).await;
         consumer
     });
-    wait_until_feed_bump_blocked(&pool).await;
+    wait_until_feed_blocked(&pool).await;
 
-    // Unpark. FIFO lock grant: the pass resets to the true tail (0) and
+    // Unpark: the pass resets to the true tail (0) and
     // consumes the queue row; the feed's bump then lands ON TOP of the reset
     // (stale 3 ≥ bound ⇒ spurious engage), and its trailing mark re-creates
     // the queue row the pass deleted — the healing guarantee. Marks running

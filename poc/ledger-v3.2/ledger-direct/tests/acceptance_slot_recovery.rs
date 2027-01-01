@@ -442,3 +442,33 @@ async fn a_close_that_discovers_the_divergence_itself_aborts_by_name() {
 
     drop_feed_slot(&pool).await;
 }
+
+/// A reseed that fails after the slot exists must run again on the next
+/// start, because the slot alone then looks healthy.
+#[tokio::test]
+#[ignore = "needs running poc_v3_2 with ledger_direct installed"]
+async fn a_failed_reseed_is_retried_on_the_next_start() {
+    let pool = connect_pool().await;
+    reset_state(&pool).await;
+    drop_feed_slot(&pool).await;
+    let f = seed_fixture(&pool, "fifo", "running_avg").await;
+    receipt_at(&pool, f.pool_id, 1, T09, 100, 10).await;
+
+    let consumer = ledger_feed::FeedConsumer::new(pool.clone(), SLOT, PUBLICATION);
+    sqlx::query("ALTER FUNCTION ledger_feed_reseed() RENAME TO ledger_feed_reseed_off")
+        .execute(&pool)
+        .await
+        .unwrap();
+    let broken = consumer.ensure_slot_with_recovery().await;
+    sqlx::query("ALTER FUNCTION ledger_feed_reseed_off() RENAME TO ledger_feed_reseed")
+        .execute(&pool)
+        .await
+        .unwrap();
+    broken.expect_err("the reseed is unavailable");
+
+    let retried = consumer.ensure_slot_with_recovery().await.expect("second start");
+    assert_eq!(retried, (false, Some(1)), "slot exists, reseed still owed");
+    let settled = consumer.ensure_slot_with_recovery().await.expect("third start");
+    assert_eq!(settled, (false, None), "nothing owed after a successful reseed");
+    drop_feed_slot(&pool).await;
+}

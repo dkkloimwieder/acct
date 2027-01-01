@@ -58,7 +58,7 @@ bd close <id>         # Complete work
 
 ## Session Completion
 
-**This repo has no git remote.** Work is local-only. `bd dolt push` and `git push` are not part of the workflow until a remote is configured.
+The git remote is `origin` on GitHub. `bd dolt push` publishes the tracker to the same remote.
 
 When ending a work session:
 

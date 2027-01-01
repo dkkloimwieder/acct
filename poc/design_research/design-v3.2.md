@@ -1,13 +1,14 @@
 # design-v3.2: cost-ledger spec-of-record — the surviving architecture
 
 > **Status: spec-of-record.** This describes the v3.2 costing plane **as built** on `main` through
-> migration `0029` (see §2 for the migration high-water mark) and the `acct-1vur` hardening lane. It is
+> migration `0030` (see §2 for the migration high-water mark) and the `acct-1vur` hardening lane. It is
 > the authoritative description of the costing plane; the code is the implementation of this document,
 > not the other way round. Authoring work item: `acct-476a.1`.
 >
-> **Residual open work on the surfaces described here:** the `acct-1vur` lane is 7/9 closed —
-> `acct-1vur.9` (the reopen workflow, §7.3) and `acct-1vur.7` (the period-creation frontier check,
-> §7.2) remain open. Both are named at their sites.
+> **Residual open work on the surfaces described here:** `acct-1vur.9` (the reopen workflow, §7.3)
+> and `acct-1vur.7` (the period-creation frontier check, §7.2) are named at their sites. Three
+> valuation rules wait for an owner decision: `acct-1vur.14` (layers of a pool that went short),
+> `acct-zrju.10` (WAC rounding residue) and `acct-zrju.11` (standard cost change on held stock).
 >
 > Decided inputs are consolidated **by reference** from design-v3.1 §16 (posture) / §17 (feed) / §18
 > (gate verdict) / §19 (recalc risk) / §20 (alternatives) / §3.7 (wire contract), and from
@@ -59,7 +60,7 @@ dominated at the gate — by SPIKE-A, SPIKE-B, and the §16 alt-C endpoint respe
 
 ## 2. Schema
 
-Twenty-eight migrations under `poc/ledger-v3.2/db/migrations/`, all applied to database `poc_v3_2`.
+Twenty-nine migrations under `poc/ledger-v3.2/db/migrations/`, all applied to database `poc_v3_2`.
 The sequence skips `0025`: it was reserved for the documentation-only migration that eventually landed
 as `0029`, and because `sqlx` refuses a version below the highest applied one the gap is permanent and
 harmless.
@@ -96,6 +97,7 @@ as new migrations, never as edits.
 | `0027` | `posted_at` contract | Pins the columns against a future `DEFAULT now()`, validates the staging path, and states the contract in `COMMENT ON`. See §3a |
 | `0028` | Reseed + escalation | `ledger_feed_reseed()`, the `recalc_escalation` table + `recalc_escalations` view, and the halt surfaced on both registered gauges. See §6 and §7 |
 | `0029` | Variance-account comment | `COMMENT ON COLUMN posting_account_map.variance_acct` — corrects `0006`'s immutable header claim that only STD pools need it. See §4.1 |
+| `0030` | Isolation, inbox and reseed guards | Rejects `trx_line` and `cost_settlement` inserts above READ COMMITTED, rejects a non-finite `ledger_inbox.posted_at`, and adds the `feed_reseed_pending` flag. See §3a, §6.1 and §7.2 |
 
 Two schema properties are load-bearing rather than incidental:
 
@@ -128,7 +130,7 @@ row *is* the status: durable, observable, cleanly re-claimed after a committer c
 | Method | Quantity | Cost | Journal |
 |---|---|---|---|
 | FIFO / LIFO | No gate; aggregate may go negative (the flag surface is pending — §9) | Observed provisional cost recorded on the line (running average, or standard basis) | **None** as built — recalc posts the only cost legs (alt C). A provisional cost leg at observed cost is **decided, pending implementation**: see §5.4 |
-| WAC | Strict gate in the depletion's `WHERE (qty − Δ >= 0)` | Final, at the pre-update running average (PG 18 `RETURNING old`) | Cost leg posts |
+| WAC | Strict gate in the depletion's `WHERE (qty − Δ >= 0)` | Final, at the pre-update running average (`RETURNING old`) | Cost leg posts |
 | STD / specific | Strict gate via `ledger_core::plan_apply` under pool-row locks | Final | Cost leg posts |
 
 **Lock order** is a fixed two-tier global order — `ledger-core` pool-row locks (ascending) strictly
@@ -145,6 +147,8 @@ be used, because pgrx re-reports any SQLSTATE outside its enum as `XX000`.
 |---|---|---|
 | `InsufficientInventory` | `23000` | A strict-method depletion exceeds on-hand. The commutative WAC gate raises the same code |
 | `SpecificPoolOccupied` | `23000` | A second receipt to an occupied specific pool (K = 1) |
+| `SpecificPartialDepletion` | `23000` | A depletion for less than a specific pool's whole layer |
+| `IsolationLevel` | `0A000` | A write, recalc or close call above READ COMMITTED (§7.2) |
 | `UnknownPool` | `42704` | A line references a `pool_id` with no `pool` row — the most caller-facing of the set |
 | `MethodMismatch` | `22000` | A FIFO/LIFO pool reached `plan_apply` — a dispatch bug; their costing is the engine's |
 | `MissingStandardCost` | `22000` | STD pool (or standard-basis FIFO/LIFO depletion) with no `standard_cost` row |
@@ -160,7 +164,9 @@ every already-applied line roll back together.
 **Staging path:** each submission applies inside a subtransaction. A failure rolls back only its own
 writes and marks its row `failed` with the error text; the rest of the batch proceeds. Status updates
 commit atomically with the batch's ledger writes, so a mid-drain crash commits nothing and the rows
-re-claim cleanly.
+re-claim cleanly. Transient errors (deadlock, serialization failure, lock timeout, cancel, exhausted
+resources) say nothing about the submission. The drain raises them, the batch rolls back, and its rows
+stay `pending`.
 
 **Cross-committer same-pool apply order is not guaranteed** (per-committer FIFO only). This is benign
 under alt C: costing chronology is the engine's R-1 re-sort, and the qty aggregate delta is
@@ -457,8 +463,10 @@ sqlx-native. The streaming protocol is a latency refinement, deferred until meas
 publication filters to `trx_line` inserts only.
 
 **Delivery contract: at-least-once, idempotent ingestion.** The sequence is peek (non-consuming) →
-apply the batch in one transaction (recost floors + backpressure counters + dirty marks) → advance the
-cursor. A crash between apply and advance re-delivers the batch harmlessly: re-marking a pool dirty
+apply the batch in one transaction (settlement-row locks, then recost floors + backpressure counters +
+dirty marks) → advance the cursor. The locks make the apply wait for a pass that is about to publish a
+new frontier. Without them the floor comparison reads the old frontier, and an event that commits while
+the pass settles is never costed. A crash between apply and advance re-delivers the batch harmlessly: re-marking a pool dirty
 and re-taking a guarded floor minimum are both no-ops. The one non-idempotent effect is the
 backpressure counter bump, which over-counts in the conservative direction (an early engage, never a
 missed one) and is wiped by the engine's exact-count reset at the next settle.
@@ -466,7 +474,7 @@ missed one) and is wiped by the engine's exact-count reset at the next settle.
 **The cursor is the delivery cursor (D8-B, advance-on-ingestion).** `confirmed_flush_lsn` means
 *delivered and durably applied to the dirty-set*, not merely decoded. The **dirty-set is the
 crash-recovery boundary** — a crash re-drains the dirty-set, not the slot. Empty batches still advance
-to a pre-peek anchor, so unpublished WAL from other tables or databases never inflates G1.
+to a pre-peek anchor (the WAL flush position, which is the limit of what a peek reads), so unpublished WAL from other tables or databases never inflates G1.
 
 **Two gauges, deliberately separate.** G1 (`feed_lag`) is cursor/ingestion lag and the WAL-retention
 signal; G2 (`recalc_pool_lag`, `recalc_queue_depth`) is valuation staleness, per pool. They are coupled
@@ -504,7 +512,9 @@ the alarm only fires if the event is eventually delivered.
   lost slot is exactly the situation in which we cannot know what went missing. Pools whose history is
   not contradicted simply re-derive the same numbers and write nothing. Ordering matches the feed's
   own apply — **floors before marks**, as separate statements — because the mark is what guarantees a
-  future pass.
+  future pass. The consumer records the debt in `feed_reseed_pending` before it creates the slot and
+  clears it in the reseed transaction, so a failed reseed runs again on the next start. The flag holds
+  no stream position.
 - **A floor marks "must re-fold"; it does not bound the replay.** Say this plainly, because the
   obvious reading is wrong: the engine reads `recost_floor_posted_at` as a **boolean**
   (`full_replay = floor_at.is_some()`), then replays the pool's whole stream from opening. The floor's
@@ -517,8 +527,8 @@ is recoverable but not free — the consumer detects a slot created over a datab
 events and reseeds every FIFO/LIFO pool for a full opening re-fold (Recovery, above). `run-feed.sh`
 documents both. The cluster settings the design depends
 on — `wal_level = logical`, `max_slot_wal_keep_size`, and a UTC cluster timezone — each fail *open*
-(the system keeps running and quietly stops being correct) and a container rebuild silently drops them,
-so `scripts/check-cluster-prereqs.sh` verifies them, with an apply mode.
+(the system keeps running and quietly stops being correct) and a container rebuild drops values set with `ALTER SYSTEM`,
+so `db/postgresql.conf` sets them and `scripts/check-cluster-prereqs.sh` verifies them.
 
 **The residual gap is accepted, not closed.** A slot dropped and re-created past an undelivered gap
 reads perfectly current: a fresh cursor satisfies the §7 feed-currency leg, so the close gate cannot
@@ -591,9 +601,9 @@ in-period depletion. Nothing is rewritten at close.
 
 ### 7.2 Admission: what closed actually forbids
 
-Closed-period immutability is a **schema invariant, not API discipline** (**D13**) — four mechanisms:
-three declarative `BEFORE` trigger sets (`0017`/`0022` on INSERT, `0023` on UPDATE/DELETE) plus two
-table constraints (`0021`), rather than checks in the entry points:
+Closed-period immutability is a **schema invariant, not API discipline** (**D13**) — five mechanisms:
+four declarative `BEFORE` trigger sets (`0017`/`0022`/`0030` on INSERT, `0023` on UPDATE/DELETE) plus
+two table constraints (`0021`), rather than checks in the entry points:
 
 - **Coverage (`0017`).** No physical `trx_line`, and no `cost_settlement` for a depletion, may land
   inside a closed period. `cost_adjustment_line` rows are exempt: they are the engine's own output,
@@ -611,6 +621,9 @@ table constraints (`0021`), rather than checks in the entry points:
   *creation* against the closed frontier, so a period created wholly below it wedges every later close
   via the `start_date`-order rule — an availability wedge, recoverable by deleting the offending open
   period (`0023` permits open-period deletes). Tracked as `acct-1vur.7`.
+- **Isolation (`0030`).** The guards take the sentinel lock and then read `accounting_period`, which
+  needs a snapshot taken after the lock. Inserts, recalc passes and closes above READ COMMITTED are
+  rejected, because their snapshot can predate a close.
 - **Append-only (`0023`).** `UPDATE`/`DELETE` are rejected on `trx_line`, `posting_line`,
   `cost_settlement`, `cost_layer_consumption` (`AppendOnly:`, SQLSTATE `55006`), and
   `accounting_period` transitions are confined to exactly `open → closing`, `open → closed`,

@@ -41,7 +41,7 @@ pub async fn connect_pool() -> PgPool {
 /// the bounds to build cheap fixtures).
 pub async fn reset_state(pool: &PgPool) {
     sqlx::query(
-        "TRUNCATE TABLE posting_line_dimension, posting_line, \
+        "TRUNCATE TABLE feed_reseed_pending, posting_line_dimension, posting_line, \
                        cost_settlement, cost_layer_consumption, pool_settlement, \
                        recalc_queue, recalc_backlog, recalc_backpressure, \
                        ledger_inbox, trx_line, trx, \

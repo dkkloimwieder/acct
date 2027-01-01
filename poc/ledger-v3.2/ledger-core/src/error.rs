@@ -57,6 +57,12 @@ pub enum LedgerError {
     #[error("specific pool {pool_id} already holds a unit (qty={existing_qty}); K=1 forbids a second receipt")]
     SpecificPoolOccupied { pool_id: i64, existing_qty: i64 },
 
+    /// A depletion asked for part of a specific pool's layer. The layer is one
+    /// unit and leaves the pool whole (§3.4); removing it for a smaller qty
+    /// would strand the remainder.
+    #[error("partial depletion of specific pool {pool_id}: requested={requested} layer_qty={layer_qty}")]
+    SpecificPartialDepletion { pool_id: i64, requested: i64, layer_qty: i64 },
+
     #[error("arithmetic overflow: {detail}")]
     Overflow { detail: String },
 }

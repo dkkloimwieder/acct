@@ -34,15 +34,15 @@ async fn main() {
 
     let consumer = FeedConsumer::new(pool, SLOT_NAME, PUBLICATION_NAME);
     match consumer.ensure_slot_with_recovery().await.expect("ensure replication slot") {
-        (true, Some(pools)) => eprintln!(
-            "feed: WARNING — created slot {} over a database that already holds events. \
-             Events committed before now were never delivered; reseeded {pools} pool(s) for a \
+        (_, Some(pools)) => eprintln!(
+            "feed: WARNING — slot {} was created over a database that already held events. \
+             Events committed before that were never delivered; reseeded {pools} pool(s) for a \
              full re-fold. Any pool whose re-fold contradicts a CLOSED period halts — check \
              SELECT * FROM recalc_escalations.",
             consumer.slot()
         ),
         (true, None) => println!("feed: created slot {}", consumer.slot()),
-        (false, _) => {}
+        (false, None) => {}
     }
 
     println!("feed: consuming slot {} (batch {batch}, idle poll {poll_ms}ms)", consumer.slot());

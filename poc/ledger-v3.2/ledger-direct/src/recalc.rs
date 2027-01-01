@@ -51,12 +51,14 @@
 //! the queue row, the floor, and generation N-1 untouched; the retry recomputes
 //! the same deterministic pass (recalc-d §5).
 
+use std::collections::HashMap;
+
 use ledger_core::{DepletionCosting, StrictEvent, StrictLayer};
 use pgrx::prelude::*;
 use serde_json::json;
 
 use crate::ledger_error_map;
-use crate::submit::bail;
+use crate::submit::{bail, require_read_committed};
 use ledger_spi_common::line_type::decode_line_type;
 
 /// The claimed pool + its settlement state. Timestamps travel as Postgres text
@@ -127,6 +129,9 @@ struct Pending {
     costing: DepletionCosting,
     line_type: String,
     prior_unit_cost: i64,
+    /// False when no authoritative cost exists yet; the prior is then the
+    /// observed cost.
+    had_settlement: bool,
     /// (authoritative − prior) × qty, i128 against overflow.
     delta: i128,
 }
@@ -137,6 +142,7 @@ struct Pending {
 /// (continuous cadence, recalc-c §3).
 #[pg_extern]
 fn ledger_recalc_step() -> pgrx::JsonB {
+    require_read_committed("ledger_recalc_step");
     let Some(claim) = claim_next() else {
         return pgrx::JsonB(json!({"claimed": false}));
     };
@@ -201,18 +207,17 @@ pub(crate) fn run_claimed_pass(claim: &Claim) -> PassOutcome {
     // authoritative record yet (prior = its observed cost) or its
     // authoritative cost moved (prior = the gen-N-1 authoritative).
     let priors = load_priors(&fold.costings);
+    let line_types: HashMap<i64, &str> =
+        scanned.iter().map(|s| (s.id, s.line_type.as_str())).collect();
     let mut pending: Vec<Pending> = Vec::new();
     for c in fold.costings {
-        let (prior, is_new) = match priors.iter().find(|(id, _)| *id == c.depletion_trx_line_id) {
-            Some((_, p)) => (*p, false),
-            None => (c.observed_unit_cost, true),
-        };
-        if is_new || c.authoritative_unit_cost != prior {
+        let settled = priors.get(&c.depletion_trx_line_id).copied();
+        let prior = settled.unwrap_or(c.observed_unit_cost);
+        if settled.is_none() || c.authoritative_unit_cost != prior {
             let delta = (c.authoritative_unit_cost - prior) as i128 * c.qty as i128;
-            let line_type = scanned
-                .iter()
-                .find(|s| s.id == c.depletion_trx_line_id)
-                .map(|s| s.line_type.clone())
+            let line_type = line_types
+                .get(&c.depletion_trx_line_id)
+                .map(|t| t.to_string())
                 .unwrap_or_else(|| {
                     // Full replay re-costs depletions below the incremental
                     // window only when full_replay scanned them all.
@@ -224,7 +229,13 @@ pub(crate) fn run_claimed_pass(claim: &Claim) -> PassOutcome {
                         ),
                     )
                 });
-            pending.push(Pending { costing: c, line_type, prior_unit_cost: prior, delta });
+            pending.push(Pending {
+                costing: c,
+                line_type,
+                prior_unit_cost: prior,
+                had_settlement: settled.is_some(),
+                delta,
+            });
         }
     }
 
@@ -283,8 +294,9 @@ pub(crate) fn run_claimed_pass(claim: &Claim) -> PassOutcome {
     // that committed mid-pass — the feed compared it against the OLD frontier,
     // found it non-backdated, and its dirty mark hit our claim-locked row's
     // DO NOTHING) lowers the recost floor ourselves. Events committing after
-    // this snapshot are the feed's: its floor UPDATE blocks on our settle-row
-    // lock and re-evaluates against the committed new frontier. Together with
+    // this snapshot are the feed's: it locks the settlement row before it
+    // computes floors, so it waits for this pass and compares against the
+    // committed new frontier. Together with
     // the feed's floors-before-marks apply order this closes every
     // stranded-pool interleaving.
     let scan_from = if full_replay { None } else { claim.settled_at.clone().map(|at| (at, claim.settled_id.unwrap_or(0))) };
@@ -397,7 +409,7 @@ fn detect_closed_period_divergence(pool_id: i64, pending: &[Pending]) -> Option<
         pool_id,
         closed_period_id: period,
         depletion_trx_line_id: p.costing.depletion_trx_line_id,
-        had_settlement: p.delta != 0 || p.prior_unit_cost != p.costing.observed_unit_cost,
+        had_settlement: p.had_settlement,
         frozen_unit_cost: p.prior_unit_cost,
         recomputed_unit_cost: p.costing.authoritative_unit_cost,
         qty: p.costing.qty,
@@ -751,12 +763,12 @@ fn scan_events(pool_id: i64, after: Option<(Option<String>, Option<i64>)>) -> Ve
 
 /// Current authoritative cost per depletion = its max-generation
 /// `cost_settlement` row.
-fn load_priors(costings: &[DepletionCosting]) -> Vec<(i64, i64)> {
+fn load_priors(costings: &[DepletionCosting]) -> HashMap<i64, i64> {
     if costings.is_empty() {
-        return Vec::new();
+        return HashMap::new();
     }
     let ids: Vec<i64> = costings.iter().map(|c| c.depletion_trx_line_id).collect();
-    Spi::connect(|client| -> Result<Vec<(i64, i64)>, pgrx::spi::Error> {
+    Spi::connect(|client| -> Result<HashMap<i64, i64>, pgrx::spi::Error> {
         let mut t = client.select(
             "SELECT DISTINCT ON (depletion_trx_line_id) \
                     depletion_trx_line_id, authoritative_unit_cost \
@@ -766,12 +778,12 @@ fn load_priors(costings: &[DepletionCosting]) -> Vec<(i64, i64)> {
             None,
             &[ids.into()],
         )?;
-        let mut out = Vec::new();
+        let mut out = HashMap::new();
         while let Some(row) = t.next() {
-            out.push((
+            out.insert(
                 row.get::<i64>(1)?.expect("cost_settlement key NOT NULL"),
                 row.get::<i64>(2)?.expect("authoritative_unit_cost NOT NULL"),
-            ));
+            );
         }
         Ok(out)
     })

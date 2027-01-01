@@ -26,14 +26,13 @@ In lineage order. "Verdict" is the tracker-recorded end state as of 2026-08-07.
 | `queue-extension/` | `acct-4d4n` | closed **CONDITIONAL PASS** 2026-05-16; condition never consumed (annotated 2026-08-07) | Queue + per-shard committer primitive (v2); design-v2 construction never started. |
 | `queue-extension-v21/` | `acct-gx1z` | closed **unverdicted** 2026-08-07 | Two-queue + affinity-router pattern with two-domain lexicographical locking (SKU + WIP) — v2.1's differentiator from v2's per-item shards. Validation spec `design_research/poc-v2.1.md` (in-tree); reference architecture archived at `../ARCHIVE/design-v2.1.md`; benchmark evidence through M8 in `bench/`. |
 | `ledger-v3/` | `acct-dipt` (Phase 6) | characterization **complete**; stream paused (`acct-ytd9`) | Paths A (direct, strict) vs B (routed) measured across s1–s6; produced the crossover map and the Path A hot-pool-collapse evidence that motivated Path C. |
-| `ledger-v3.1/` | `acct-2ttr` (closed), `acct-0at4` (**still open**: residual follow-up `acct-0at4.14`; stream unpaused — its PAUSE gate `acct-1wyk` closed 2026-05-25) | **gate verdict** `acct-0at4.11.5`: machinery not justified | Path C (provisional hot path) PoC + SPIKE-A/B. The staging-table spike beat the shmem routed stack; `ledger-routed-c` was physically deleted 2026-08-07 (`acct-uena`, commit `6ddbf47`). `ledger-direct-c`, the harness, and the replay oracle remain as reference. |
+| `ledger-v3.1/` | `acct-2ttr` (closed), `acct-0at4` (closed 2026-12-31) | **gate verdict** `acct-0at4.11.5`: machinery not justified | Path C (provisional hot path) PoC + SPIKE-A/B. The staging-table spike beat the shmem routed stack; `ledger-routed-c` was physically deleted 2026-08-07 (`acct-uena`, commit `6ddbf47`). `ledger-direct-c`, the harness, and the replay oracle remain as reference. |
 | `ledger-v3.2/` | `acct-qm7o` | closed **complete with positive verdict** 2026-08-07; hardening rides six open audit epics (below) | **The survivor.** Full implementation: alt-C hot path, logical-decoding feed, recalc engine, close gate. Phase-6 soak PASSED oracle-exact. Merged to `main` 2026-08-07. |
 
 ## Specs (`design_research/`)
 
 - `convergence-decisions-2026-08-07.md` — **the decision record** (Q1–Q14, ratified).
-- `design-v3.2.md` — the **spec-of-record** for the surviving line (§7 close semantics and §3a's
-  mechanical-guard half pending under `acct-1vur`) + `design-v3.2-recalc-{a..e}.md`, five recalc
+- `design-v3.2.md` — the **spec-of-record** for the surviving line + `design-v3.2-recalc-{a..e}.md`, five recalc
   design notes.
 - `design-v3.1.md` — Path C spec, including §16 posture / §17 feed / §18 gate verdict /
   §19 recalc risk / §20 alternatives. Decided inputs — do not re-litigate.
@@ -55,12 +54,8 @@ convergence Q12), `acct-gtp7` (operational readiness). Hardening order per Q12:
 
 ## PAUSE gates
 
-Six P0 PAUSE gates remain open, covering the retired/deferred streams: `acct-1cis`
-(batch-ledger), `acct-23kd` (acct main), `acct-hby7` (queue-extension-v21), `acct-s21z`
-(queue-extension), `acct-ui7w` (ledger-extension), `acct-ytd9` (ledger-v3). Each gate has
-a filed disposition child (`acct-1cis.1`, `acct-23kd.1`, `acct-hby7.1`, `acct-s21z.1`,
-`acct-ui7w.1`, `acct-ytd9.1`): write the stream's one-line disposition, decide its gated
-remnants, then close the gate. ledger-v3.1 and ledger-v3.2 are unpaused.
+One P0 PAUSE gate is open: `acct-23kd`, which holds the document layer until the port program is
+planned. The gates of the retired streams are closed.
 
 ## Integration posture
 
@@ -68,5 +63,6 @@ remnants, then close the gate. ledger-v3.1 and ledger-v3.2 are unpaused.
 `poc/ledger-v3.2/` as a standalone Cargo workspace on its own database (`poc_v3_2`) — it
 is not yet wired into the acct tree, which still contains its own plpgsql costing plane
 (migrations `0013`–`0015` + the WAC family) alongside the document layer (70 migrations,
-29 `post_*` wrappers, frozen 2026-05-11). Both halves of the acct tree are deferred
-pending the Q2 deciding experiments `acct-476a.2` / `acct-476a.4` (asset-vs-rebuild).
+29 `post_*` wrappers, frozen 2026-05-11). Convergence Q2 is
+resolved: the document layer is ported onto v3.2, not rebuilt. The port program is not planned yet
+(gate `acct-23kd`).

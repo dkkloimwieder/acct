@@ -203,13 +203,14 @@ pub(crate) fn apply_submission(
                 format!("ledger_submit_trx: snapshot hydration failed: {e}"),
             ),
         };
-        let plan = match plan_apply(&mut snapshot, &core_lines, posted_at) {
+        let mut plan = match plan_apply(&mut snapshot, &core_lines, posted_at) {
             Ok(p) => p,
             Err(err) => {
                 ledger_error_map::raise_ledger_error(err);
                 unreachable!()
             }
         };
+        plan.coalesce_aggregates();
         if let Err(e) = bulk_write::apply_plan_result(trx_id, posted_at, &plan) {
             bail(
                 PgSqlErrorCode::ERRCODE_INTERNAL_ERROR,
@@ -477,6 +478,19 @@ fn resolve_cfgs(pool_ids: &[i64]) -> HashMap<i64, PoolCfg> {
             format!("ledger_submit_trx: config resolution failed: {e}"),
         )
     })
+}
+
+/// The recalc and close protocols read committed state after they take a lock,
+/// which needs a new snapshot per statement. Migration 0030 puts the same
+/// check on direct writes.
+pub(crate) fn require_read_committed(caller: &str) {
+    let level = Spi::get_one::<String>("SELECT current_setting('transaction_isolation')");
+    if matches!(level.ok().flatten().as_deref(), Some("repeatable read" | "serializable")) {
+        bail(
+            PgSqlErrorCode::ERRCODE_FEATURE_NOT_SUPPORTED,
+            format!("IsolationLevel: {caller} requires READ COMMITTED"),
+        );
+    }
 }
 
 #[allow(unreachable_code)]

@@ -19,6 +19,8 @@
 //!     actual != standard but the pool's posting_account_map.variance_acct is NULL (§3.3).
 //!   SpecificPoolOccupied   → INTEGRITY_CONSTRAINT_VIOLATION (23000) — a second
 //!     receipt to a specific pool that already holds a unit; K=1 (§3.4).
+//!   SpecificPartialDepletion → INTEGRITY_CONSTRAINT_VIOLATION (23000) — a
+//!     depletion for less than a specific pool's whole layer (§3.4).
 //!   Overflow               → NUMERIC_VALUE_OUT_OF_RANGE (22003) — BIGINT
 //!     arithmetic overflowed during plan math (§3.0).
 //!
@@ -94,6 +96,15 @@ pub fn raise_ledger_error(err: LedgerError) {
                 msg,
                 "A specific-method pool is K=1 and already holds a unit. Deplete it \
                  before re-stocking, or use a distinct identity_key (a separate pool)."
+            );
+        }
+        LedgerError::SpecificPartialDepletion { .. } => {
+            ereport!(
+                ERROR,
+                PgSqlErrorCode::ERRCODE_INTEGRITY_CONSTRAINT_VIOLATION,
+                msg,
+                "A specific-method layer is consumed whole. Deplete the full layer \
+                 qty, or track each unit in its own pool."
             );
         }
         LedgerError::Overflow { .. } => {
