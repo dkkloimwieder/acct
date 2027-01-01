@@ -45,8 +45,8 @@ async fn direct_methods() {
         submit(&pool, "inv_adjustment", 3, json!([line(f.pool_id, "inv_adjustment_line", -4, 0)]))
             .await
             .expect("wac deplete");
-    // amount 4*62 = 248; value 2500-248 = 2252; qty 36; avg re-derived 63.
-    assert_eq!(aggregate(&pool, f.pool_id).await, Some((36, 63, 2252)), "post-depletion");
+    // amount 2500*4/40 = 250; value 2500-250 = 2250; qty 36; avg 62.5 -> 62.
+    assert_eq!(aggregate(&pool, f.pool_id).await, Some((36, 62, 2250)), "post-depletion");
     let (amt, deb, cred, tl_uc): (i64, i64, i64, i64) = sqlx::query_as(
         "SELECT p.amount, p.debit_account, p.credit_account, t.unit_cost \
            FROM posting_line p JOIN trx_line t ON t.id = p.trx_line_id WHERE t.trx_id = $1",
@@ -55,7 +55,7 @@ async fn direct_methods() {
     .fetch_one(&pool)
     .await
     .unwrap();
-    assert_eq!((amt, deb, cred), (248, ADJ_ACCT, INV_ACCT), "depletion posting swaps pair");
+    assert_eq!((amt, deb, cred), (250, ADJ_ACCT, INV_ACCT), "depletion posting swaps pair");
     assert_eq!(tl_uc, 62, "depletion records the pre-update running average");
 
     // Gate: depleting more than on-hand raises 23000 and writes NOTHING.
@@ -70,7 +70,36 @@ async fn direct_methods() {
     .expect_err("wac overdraw must raise");
     assert_eq!(sqlstate(&err), "23000", "insufficient inventory SQLSTATE");
     assert_eq!(count(&pool, "SELECT count(*) FROM trx").await, trx_before, "nothing written");
-    assert_eq!(aggregate(&pool, f.pool_id).await, Some((36, 63, 2252)), "aggregate untouched");
+    assert_eq!(aggregate(&pool, f.pool_id).await, Some((36, 62, 2250)), "aggregate untouched");
+
+    // The issue that empties the pool posts all the value that is left.
+    submit(&pool, "inv_adjustment", 5, json!([line(f.pool_id, "inv_adjustment_line", -36, 0)]))
+        .await
+        .expect("wac issue of the whole pool");
+    assert_eq!(aggregate(&pool, f.pool_id).await, Some((0, 62, 0)), "emptied pool");
+    assert_eq!(inventory_balance(&pool).await, 0, "no value stays in the inventory account");
+
+    // 4@1 and 6@2 hold 16. Issue 9 posts 14, and the last unit carries the other 2.
+    reset_state(&pool).await;
+    let f = seed_fixture(&pool, "wac", "running_avg").await;
+    for (source_id, qty, cost) in [(1, 4, 1), (2, 6, 2)] {
+        submit(
+            &pool,
+            "po_receipt",
+            source_id,
+            json!([line(f.pool_id, "po_receipt_line", qty, cost)]),
+        )
+        .await
+        .expect("wac receipt");
+    }
+    submit(&pool, "inv_adjustment", 3, json!([line(f.pool_id, "inv_adjustment_line", -9, 0)]))
+        .await
+        .expect("wac issue of 9 out of 10");
+    assert_eq!(aggregate(&pool, f.pool_id).await, Some((1, 2, 2)), "last unit keeps value 2");
+    submit(&pool, "inv_adjustment", 4, json!([line(f.pool_id, "inv_adjustment_line", -1, 0)]))
+        .await
+        .expect("wac issue of the last unit");
+    assert_eq!(inventory_balance(&pool).await, 0, "no value stays in the inventory account");
 
     // trx_line.posted_at denorm matches trx.posted_at (recalc-d D1).
     let mismatches = count(

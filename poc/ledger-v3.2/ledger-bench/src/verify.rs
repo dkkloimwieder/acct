@@ -6,11 +6,14 @@
 //!
 //! Whole-run invariants (all methods):
 //!   V1  qty conservation      aggregate qty == Σ trx_line.qty per pool
-//!   V2  value reconciliation  value_sum == the hot path's commit-order fold
-//!                             over recorded costs (with the exact-empty
+//!   V2  value reconciliation  FL: value_sum == the hot path's commit-order
+//!                             fold over recorded costs (with the exact-empty
 //!                             flush) − the telescoped settlement deltas
 //!                             Σ (auth_maxgen − observed) × qty − the swept
-//!                             residue (zero-qty adjustment GL)
+//!                             residue (zero-qty adjustment GL).
+//!                             WAC: value_sum == the commit-order fold in which
+//!                             an issue takes its share of the value, and ==
+//!                             the net journal amount of the pool
 //!   V5  structural integrity  every trx has ≥1 line; FL physical lines post
 //!                             no hot-path GL; wac physical lines post
 //!                             exactly one; engine/sweep output
@@ -143,8 +146,25 @@ fn reference_walk(newest_first: bool, events: &[(i64, i64, i64)]) -> ReferenceWa
     }
 }
 
-/// The hot path's commit-order fold over recorded costs, including the FL/WAC
-/// CTE exact-empty flush (qty hitting 0 flushes value_sum to 0). Also reports
+/// The WAC commit-order fold: a receipt adds qty × cost, an issue takes value ×
+/// issue qty / pool qty. The quantity gate keeps the pool qty at or above the
+/// issue qty.
+fn wac_fold(events_by_id: &[(i64, i64, i64)]) -> i128 {
+    let mut qty: i64 = 0;
+    let mut value: i128 = 0;
+    for &(_, q, c) in events_by_id {
+        if q > 0 {
+            value += q as i128 * c as i128;
+        } else if qty > 0 {
+            value -= banker_div(value * (-q) as i128, qty) as i128;
+        }
+        qty += q;
+    }
+    value
+}
+
+/// The FL hot path's commit-order fold over recorded costs, including the
+/// exact-empty flush (qty hitting 0 flushes value_sum to 0). Also reports
 /// whether any depletion flushed: a flush wipes whatever recalc value
 /// corrections the engine had folded into the live aggregate by that point,
 /// so the offline `fold − deltas` identity is not reconstructible for a
@@ -265,6 +285,21 @@ pub async fn run_verify(
         *swept.entry(pid).or_default() += signed;
     }
 
+    // Net journal amount per strict pool: receipts less issues.
+    let journal: HashMap<i64, i128> = sqlx::query_as::<_, (i64, i64)>(
+        "SELECT tl.pool_id, \
+                sum(CASE WHEN tl.qty > 0 THEN pl.amount ELSE -pl.amount END)::bigint \
+           FROM posting_line pl \
+           JOIN trx_line tl ON tl.id = pl.trx_line_id \
+          WHERE pl.event_type IN ('inventory_receipt', 'inventory_depletion') \
+          GROUP BY tl.pool_id",
+    )
+    .fetch_all(pool)
+    .await?
+    .into_iter()
+    .map(|(p, v)| (p, v as i128))
+    .collect();
+
     let mut drift_by_method: HashMap<String, Vec<i64>> = HashMap::new();
     let mut auth_sums: HashMap<String, i128> = HashMap::new();
 
@@ -295,6 +330,16 @@ pub async fn run_verify(
         // (see hot_fold docs); post-close V4 covers those pools exactly.
         let mut by_commit = events.clone();
         by_commit.sort_by_key(|(id, _, _)| *id);
+        if method == "wac" {
+            let fold = wac_fold(&by_commit);
+            let posted = journal.get(pid).copied().unwrap_or(0);
+            if agg_value as i128 != fold || posted != fold {
+                report.fail(format!(
+                    "V2 pool {pid} (wac): value_sum {agg_value}, journal {posted}, fold {fold}"
+                ));
+            }
+            continue;
+        }
         let (fold, flushed) = hot_fold(&by_commit);
         let observed_of: HashMap<i64, (i64, i64)> =
             events.iter().map(|&(id, q, c)| (id, (q, c))).collect();
@@ -486,6 +531,14 @@ mod tests {
         assert_eq!(filled.costings, vec![(2, banker_div(1400, 8))]);
         assert_eq!(filled.layers, vec![(3, 1, 300)]);
         assert_eq!(filled.short_value, 0);
+    }
+
+    #[test]
+    fn wac_fold_takes_the_share_of_value() {
+        // 4@1 and 6@2 hold 16. Issue 9 takes 14, and the last unit takes 2.
+        let events = [(1, 4, 1), (2, 6, 2), (3, -9, 2), (4, -1, 2)];
+        assert_eq!(wac_fold(&events[..3]), 2);
+        assert_eq!(wac_fold(&events), 0);
     }
 
     #[test]

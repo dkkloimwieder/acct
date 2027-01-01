@@ -13,9 +13,10 @@
 //!
 //! Four statements:
 //! - WAC receipt / depletion — strict: the qty gate rides in the depletion's
-//!   WHERE (`qty - Δ >= 0`), the applied cost is the pre-update running average
-//!   (`RETURNING old.unit_cost`), and the cost leg posts. Formula-equal to
-//!   `ledger_core::wac` (the SPIKE-B differential verification).
+//!   WHERE (`qty - Δ >= 0`), and the cost leg posts. A depletion posts its
+//!   share of the book value (design-v3.2 §3.3); its line records the
+//!   pre-update running average for display. Formula-equal to
+//!   `ledger_core::wac`.
 //! - FIFO/LIFO receipt / depletion — alt-C appends (design-v3.1 §16): no gate
 //!   (the aggregate goes negative and is flagged, not rejected), no posting_line
 //!   (recalc posts the only cost legs), observed cost recorded on the line
@@ -74,28 +75,32 @@ SELECT id FROM ins_tl";
 /// $1 pool_id, $2 |qty|(>0), $3 trx_id, $4 line_type, $5 line source_id,
 /// $6 posted_at, $7 debit (swapped pair), $8 credit. Empty result = the qty
 /// gate failed (or no aggregate row exists) => InsufficientInventory.
+///
+/// The amount is value_sum * $2 / qty, rounded once, and is exactly what leaves
+/// value_sum. The gate gives $2 <= qty, so the issue that empties the pool
+/// takes all the value and value_sum never goes negative.
 const WAC_DEPLETE: &str = "\
 WITH mv AS ( \
   UPDATE pool_state ps \
      SET qty       = ps.qty - $2, \
-         value_sum = CASE WHEN ps.qty - $2 = 0 THEN 0 \
-                          ELSE (ps.value_sum::numeric - $2::numeric * ps.unit_cost::numeric)::bigint END, \
+         value_sum = ps.value_sum - banker_div(ps.value_sum::numeric * $2::numeric, ps.qty), \
          unit_cost = CASE WHEN ps.qty - $2 > 0 \
-                          THEN banker_div(ps.value_sum::numeric - $2::numeric * ps.unit_cost::numeric, \
+                          THEN banker_div(ps.value_sum::numeric \
+                                          - banker_div(ps.value_sum::numeric * $2::numeric, ps.qty)::numeric, \
                                           ps.qty - $2) \
                           ELSE ps.unit_cost END \
    WHERE ps.pool_id = $1 AND ps.layer_id = 0 AND ps.qty - $2 >= 0 \
-  RETURNING old.unit_cost AS applied_uc \
+  RETURNING old.unit_cost AS average, old.value_sum - new.value_sum AS amount \
 ), \
 ins_tl AS ( \
   INSERT INTO trx_line (trx_id, pool_id, line_type, source_id, qty, unit_cost, source_trx_line_id, posted_at) \
-  SELECT $3, $1, $4::line_type, $5, 0 - $2, mv.applied_uc, NULL::bigint, $6::timestamptz FROM mv \
+  SELECT $3, $1, $4::line_type, $5, 0 - $2, mv.average, NULL::bigint, $6::timestamptz FROM mv \
   RETURNING id \
 ), \
 ins_pl AS ( \
   INSERT INTO posting_line (trx_line_id, event_type, amount, debit_account, credit_account, posted_at) \
   SELECT ins_tl.id, 'inventory_depletion'::posting_event_type, \
-         ($2::numeric * mv.applied_uc::numeric)::bigint, $7, $8, $6::timestamptz FROM ins_tl, mv \
+         mv.amount, $7, $8, $6::timestamptz FROM ins_tl, mv \
 ) \
 SELECT id FROM ins_tl";
 

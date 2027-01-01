@@ -1,10 +1,10 @@
 //! Numeric helpers for ledger-core (design-v3.1 §3.0).
 //!
-//! All monetary values and quantities are BIGINT at 1e-6 fixed precision. The
-//! one division site is the WAC weighted-average formula on aggregate receipts:
-//! `new_unit_cost = (old_qty*old_unit_cost + Q*C) / new_qty`. It uses banker's
-//! rounding (round-half-to-even) so that, over many fractional remainders, the
-//! rounding bias cancels to net-zero drift instead of accumulating.
+//! All monetary values and quantities are BIGINT at 1e-6 fixed precision. Every
+//! division goes through `banker_div`: the average derived from `value_sum`, and
+//! the share of value that a WAC issue takes. It uses banker's rounding
+//! (round-half-to-even) so that, over many fractional remainders, the rounding
+//! bias cancels to net-zero drift instead of accumulating.
 
 /// Banker's rounding (round-half-to-even) for integer division.
 ///

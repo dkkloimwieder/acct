@@ -249,6 +249,19 @@ pub async fn count(pool: &PgPool, sql: &str) -> i64 {
     sqlx::query_scalar::<_, i64>(sqlx::AssertSqlSafe(sql.to_owned())).fetch_one(pool).await.expect("count query")
 }
 
+/// Balance of the inventory account over all journal rows.
+pub async fn inventory_balance(pool: &PgPool) -> i64 {
+    count(
+        pool,
+        &format!(
+            "SELECT COALESCE(sum(CASE WHEN debit_account = {INV_ACCT} THEN amount ELSE 0 END \
+                               - CASE WHEN credit_account = {INV_ACCT} THEN amount ELSE 0 END), 0)::bigint \
+               FROM posting_line"
+        ),
+    )
+    .await
+}
+
 // ── Recalc-engine helpers (feed loop + ledger_recalc_step) ──────────────────
 
 pub const SLOT: &str = "ledger_feed";

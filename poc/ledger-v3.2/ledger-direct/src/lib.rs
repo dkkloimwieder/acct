@@ -10,8 +10,8 @@
 //!   unit_cost`); the ledger resolves GL accounts from `posting_account_map`
 //!   (§3.7). Dispatch is per pool method:
 //!     - WAC — SPIKE-B single-statement commutative CTEs (qty gate in the
-//!       UPDATE's WHERE, running average via `RETURNING old`, cost leg
-//!       posted). No `pool_lock`, no Rust round-trip.
+//!       UPDATE's WHERE, the issue takes its share of the pool value, cost
+//!       leg posted). No `pool_lock`, no Rust round-trip.
 //!     - FIFO / LIFO — alt-C appends (design-v3.1 §16): record the physical
 //!       event with an observed cost, fire the commutative aggregate delta
 //!       unconditionally (negative qty allowed — a flagged signal), post NO

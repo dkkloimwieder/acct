@@ -6,9 +6,11 @@
 > not the other way round. Authoring work item: `acct-476a.1`.
 >
 > **Residual open work on the surfaces described here:** `acct-1vur.9` (the reopen workflow, §7.3)
-> and `acct-1vur.7` (the period-creation frontier check, §7.2) are named at their sites. Two
-> valuation rules wait for an owner decision: `acct-zrju.10` (WAC rounding residue) and
-> `acct-zrju.11` (standard cost change on held stock).
+> and `acct-1vur.7` (the period-creation frontier check, §7.2) are named at their sites. The owner
+> approved 13 rules for average cost on 2027-01-01. See
+> [`average-cost-design-proposal-2027-01-01.md`](average-cost-design-proposal-2027-01-01.md). Only the
+> share-of-value rule (§3.3) is built. One valuation rule waits for an owner decision: `acct-zrju.11`
+> (standard cost change on held stock).
 >
 > Decided inputs are consolidated **by reference** from design-v3.1 §16 (posture) / §17 (feed) / §18
 > (gate verdict) / §19 (recalc risk) / §20 (alternatives) / §3.7 (wire contract), and from
@@ -132,7 +134,7 @@ row *is* the status: durable, observable, cleanly re-claimed after a committer c
 | Method | Quantity | Cost | Journal |
 |---|---|---|---|
 | FIFO / LIFO | No gate; aggregate may go negative (the flag surface is pending — §9) | Observed provisional cost recorded on the line, by the pool's basis (§3.2) | **None** as built — recalc posts the only cost legs (alt C). A provisional cost leg at observed cost is **decided, pending implementation**: see §5.4 |
-| WAC | Strict gate in the depletion's `WHERE (qty − Δ >= 0)` | Final, at the pre-update running average (`RETURNING old`) | Cost leg posts |
+| WAC | Strict gate in the depletion's `WHERE (qty − Δ >= 0)` | The issue's share of the pool value (§3.3). Final as built. Recalculation is approved and pending (`acct-1vur.16`) | Cost leg posts |
 | STD / specific | Strict gate via `ledger_core::plan_apply` under pool-row locks | Final | Cost leg posts |
 
 **Lock order** is a fixed two-tier global order — `ledger-core` pool-row locks (ascending) strictly
@@ -188,6 +190,27 @@ quantity. `pool.provisional_basis` selects the temporary cost for each pool:
 
 A temporary cost of 0 cannot reach a closed period. The quantity that still carries a temporary cost
 is a shortage, and a period with a shortage at its end does not close (§7.1).
+
+### 3.3 The cost of a WAC issue: share of value
+
+An issue takes its share of the pool's book value, rounded once:
+
+```
+amount = banker_div(value_sum × issue qty, pool qty)
+```
+
+`value_sum` decreases by exactly this amount, and the journal posts exactly this amount. The quantity
+gate keeps the issue quantity at or below the pool quantity. Three properties follow:
+
+- The issue that empties the pool takes all the value that is left. An empty pool has no value in the
+  inventory account.
+- `value_sum` never becomes negative, so the last unit is always issuable.
+- `value_sum` is always equal to the net journal amount of the pool.
+
+`trx_line.unit_cost` on an issue is the rounded average before the issue. It is for display only. The
+cost is `posting_line.amount`, and `qty × unit_cost` can differ from it. This section replaces the
+depletion formula of design-v3.1 §3.1, and the comment on `value_sum` in migration `0003` that permits
+a negative value on strict pools.
 
 ### 3a. The `posted_at` write contract
 

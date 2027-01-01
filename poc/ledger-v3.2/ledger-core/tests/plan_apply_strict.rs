@@ -117,6 +117,66 @@ fn wac_depletion_uses_running_average_unchanged_cost() {
     assert_eq!(r.posting_lines[0].event_type, PostingEventType::InventoryDepletion);
 }
 
+/// The issue that empties the pool posts all the value that is left.
+#[test]
+fn wac_issue_that_empties_the_pool_takes_all_its_value() {
+    let mut s = Snapshot::default();
+    pool(&mut s, 1, PoolMethod::Wac);
+    // 2 @ 3 and 1 @ 4 hold 10, and the average 10/3 rounds to 3.
+    let r = plan_apply(&mut s, &[receipt(1, 2, 3), receipt(1, 1, 4), deplete(1, 3)], ts()).unwrap();
+    assert_eq!(r.trx_lines[2].unit_cost, 3);
+    assert_eq!(r.posting_lines[2].amount, 10);
+    assert_eq!(
+        *r.pool_state_mutations.last().unwrap(),
+        PoolStateMutation::UpsertAggregate { pool_id: 1, qty: 0, unit_cost: 3, value_sum: 0 }
+    );
+}
+
+/// Issues never take more than the pool holds, so the last unit stays issuable.
+#[test]
+fn wac_partial_issue_leaves_a_value_the_last_unit_can_carry() {
+    let mut s = Snapshot::default();
+    pool(&mut s, 1, PoolMethod::Wac);
+    // 4 @ 1 and 6 @ 2 hold 16. Issue 9 takes 16 * 9 / 10 = 14.4, posted as 14.
+    let r = plan_apply(
+        &mut s,
+        &[receipt(1, 4, 1), receipt(1, 6, 2), deplete(1, 9), deplete(1, 1)],
+        ts(),
+    )
+    .unwrap();
+    assert_eq!(r.posting_lines[2].amount, 14);
+    assert_eq!(r.trx_lines[3].unit_cost, 2);
+    assert_eq!(r.posting_lines[3].amount, 2);
+}
+
+/// Every small pool, drained by every pair of issues, posts exactly its value.
+#[test]
+fn wac_issues_post_exactly_the_pool_value() {
+    for qty in 1..=8 {
+        for value in 0..=40 {
+            for first in 1..=qty {
+                let mut s = Snapshot::default();
+                pool(&mut s, 1, PoolMethod::Wac);
+                s.pools.entry(1).or_default().push(PoolStateRow {
+                    layer_id: 0,
+                    qty,
+                    unit_cost: ledger_core::banker_div(value as i128, qty),
+                    value_sum: value,
+                });
+                let mut lines = vec![deplete(1, first)];
+                if first < qty {
+                    lines.push(deplete(1, qty - first));
+                }
+                let r = plan_apply(&mut s, &lines, ts()).unwrap();
+                let posted: i64 = r.posting_lines.iter().map(|p| p.amount).sum();
+                assert_eq!(posted, value, "qty {qty} value {value} first {first}");
+                assert!(r.posting_lines.iter().all(|p| p.amount >= 0));
+                assert!(r.trx_lines.iter().all(|l| l.unit_cost >= 0));
+            }
+        }
+    }
+}
+
 #[test]
 fn wac_zero_qty_receipt_is_noop_no_panic() {
     // Defensive guard (§3.1): qty=0 against an empty pool must not divide by zero.

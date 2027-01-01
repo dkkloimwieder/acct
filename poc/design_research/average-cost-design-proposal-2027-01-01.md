@@ -1,14 +1,36 @@
-# Two average cost methods: design proposal
+# Two average cost methods: approved design
 
-Status: proposal. The owner asked for both methods on 2027-01-01. The points under "Decisions" are open.
-No code changed. Background: `average-cost-types-and-rounding-2027-01-01.md`.
+Status: approved by the owner on 2027-01-01. Rule 3 is built. The other rules are not built yet.
+Background: `average-cost-types-and-rounding-2027-01-01.md`.
+
+## The approved rules
+
+1. An item uses one of two methods: moving weighted average or period weighted average.
+2. An issue posts at once, at an estimate from the current average.
+3. Each issue takes `pool value x issue quantity / pool quantity`. An issue that empties the pool takes all
+   the value that is left.
+4. Moving weighted average: the final cost of an issue is the average at its own date and time.
+5. Period weighted average: all issues of the range get one average,
+   `(opening value + receipts) / (opening quantity + receipts)`.
+6. The range is a day, a week or the full accounting period. It always stops at the end of the accounting period.
+7. A late, backdated entry makes the engine recalculate all the issues that it affects.
+8. Recalculation runs in the background. It always finishes before a period closes.
+9. A correction is the new cost minus the posted cost. Its journal date is the date of the original issue. The
+   time of the run is also kept.
+10. A closed period never changes. A period cannot close with negative stock.
+11. A manual cost adjustment exists only for the period weighted average. It adds a value to one range, so it
+    revalues every issue of the range and the closing stock.
+12. The method and the range belong to the item, not to the location. They can change only on the first day of an
+    open accounting period.
+13. A corrected transfer also corrects the cost at the receiving location. If transfers form a circle inside one
+    range, the engine stops with a clear error.
 
 ## The two methods
 
 Both methods post an issue at once, at an estimate from the current average. The recalculation engine then
 replaces the estimate. The engine runs in the background, and the close always completes it first.
 
-| | Moving average | Average by period |
+| | Moving weighted average | Period weighted average |
 |---|---|---|
 | Cost of an issue | The average at the date and time of the issue | One average for all issues of the range |
 | Formula | `pool value x quantity / pool quantity` | `(opening value + receipts of the range) x quantity / (opening quantity + receipts of the range)` |
@@ -46,27 +68,20 @@ Sources: [process manufacturing setup](https://docs.oracle.com/cd/E26401_01/doc.
 4. Range and accounting period. A week can cross a month end. The range must stop at the accounting period
    end, or a closed month changes later.
 
-## Decisions
+## Reasons for the decisions
 
-1. Corrections take the date of the issue in the journal. The row also keeps the time of the run. Recommended: yes.
-2. Ranges: day, week, accounting period. Recommended: these three, and no free number of days.
-3. A change of method or range starts only at the first day of an open accounting period. Business Central also
-   allows only one average period in a fiscal year. IAS 2 paragraph 25 asks for the same formula for
-   inventories of a similar nature and use, so the configuration belongs to the item and not to each pool.
-4. A manual adjustment of average cost works differently in the two methods.
-   - Period average: the adjustment adds a value to one range. It changes the average of that range, so it
-     revalues every issue of the range and the closing stock. Later ranges change through their opening value.
-     Receipts keep their own cost. Stock on hand at the time of entry does not matter. The range must have an
-     opening quantity or a receipt.
-   - Moving average: the adjustment revalues the stock on hand at its own date. Only later issues change. It
-     needs stock on hand at that date. This form is optional, because a wrong receipt cost is better
-     corrected on the receipt itself. Open: include it or not.
-5. Transfers inside one range. Recommended first step: calculate pools in the order of the transfers, and stop
-   with a clear error for a circle. Add repeated calculation only if real data needs it.
+- Rule 6: there is no free number of days, because a range must not cross the end of an accounting period.
+- Rule 11: Oracle also permits an adjustment of a moving average, but that one revalues only the stock on hand.
+  Under our moving method, the correct tool is a correction of the receipt cost. The range of an adjustment
+  must have an opening quantity or a receipt. Receipts keep their own cost, and later ranges change through
+  their opening value.
+- Rule 12: IAS 2 paragraph 25 asks for the same formula for inventories of a similar nature and use. Business
+  Central also allows only one average period in a fiscal year.
+- Rule 13: repeated calculation for circles comes only if real data needs it.
 
 ## Order of work
 
-1. `acct-zrju.10`: the share-of-value rule.
+1. `acct-zrju.10`: the share-of-value rule. Built.
 2. `acct-1vur.17`: the date of corrections.
 3. `acct-1vur.16`: recalculation of the moving average.
 4. `acct-zrju.16`: the average by period.

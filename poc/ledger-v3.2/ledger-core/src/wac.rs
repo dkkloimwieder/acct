@@ -7,6 +7,11 @@
 //! intermediate rounding); the average is a rounded view of `value_sum`, not an
 //! independent accumulator, so a receipts-only pool's final unit_cost is exactly
 //! `banker_div(Σ qty×cost, Σ qty)` and order-independent (§3.0/§3.1).
+//!
+//! An issue takes its share of the book value, `value_sum × issue qty / pool
+//! qty`, rounded once (design-v3.2 §3.3). It never multiplies the rounded
+//! average by the quantity, so the issue that empties the pool takes exactly
+//! the value that is left.
 
 use chrono::{DateTime, Utc};
 
@@ -29,11 +34,7 @@ pub(crate) fn apply_wac(
     match line.qty.cmp(&0) {
         std::cmp::Ordering::Equal => Ok(()),
         std::cmp::Ordering::Greater => aggregate_receipt(snapshot, line, result, posted_at),
-        std::cmp::Ordering::Less => {
-            // WAC depletes at the running average (the current aggregate unit_cost).
-            let (_, applied_unit_cost, _, _) = snapshot.read_aggregate(line.pool_id);
-            aggregate_deplete(snapshot, line, result, posted_at, applied_unit_cost)
-        }
+        std::cmp::Ordering::Less => aggregate_deplete(snapshot, line, result, posted_at),
     }
 }
 
@@ -120,15 +121,14 @@ pub(crate) fn aggregate_receipt(
     Ok(())
 }
 
-/// Aggregate depletion at `applied_unit_cost` — the running average WAC passes
-/// in (§3.1). `line.qty < 0` assumed. unit_cost on the aggregate is unchanged
-/// (the average only moves on receipts).
+/// Aggregate depletion at the share of value (design-v3.2 §3.3). `line.qty < 0`
+/// assumed. The line records the rounded running average for display; the
+/// posting amount is the cost.
 pub(crate) fn aggregate_deplete(
     snapshot: &mut Snapshot,
     line: &TrxLineRequest,
     result: &mut PlanResult,
     posted_at: DateTime<Utc>,
-    applied_unit_cost: i64,
 ) -> Result<(), LedgerError> {
     // Depletion direction: swap the receipt-direction pair (debit contra, credit
     // inventory).
@@ -156,33 +156,17 @@ pub(crate) fn aggregate_deplete(
     result.trx_lines.push(TrxLineOutput {
         pool_id: line.pool_id,
         qty: line.qty,
-        unit_cost: applied_unit_cost,
+        unit_cost: current_unit_cost,
         source_trx_line_id: None,
         line_type: line.line_type,
         source_id: line.source_id,
     });
 
-    // Depletion posts qty*applied_unit_cost; value_sum drops by exactly that
-    // amount so it stays == net posted book value (GL-reconcilable). The average
-    // is re-derived from the reduced value_sum (preserved up to rounding). When
-    // the pool empties, force value_sum = 0 to clear the rounding residual and
-    // avoid a stranded value with zero qty (acct-0qps).
-    //
-    // value_sum may legitimately dip NEGATIVE at ±1 scale while qty > 0:
-    // banker-rounded running-average depletions post the rounded amount, which
-    // can exceed the remaining book value by the rounding residual. The GL
-    // stays the truth; the schema permits a negative aggregate value_sum
-    // (migration 0003).
-    let amount: i64 = (qty_to_deplete as i128 * applied_unit_cost as i128)
-        .try_into()
-        .map_err(|_| overflow(format!("deplete amount on pool {}", line.pool_id)))?;
-    let new_value_sum = if new_qty == 0 {
-        0
-    } else {
-        current_value_sum
-            .checked_sub(amount)
-            .ok_or_else(|| overflow(format!("deplete value_sum on pool {}", line.pool_id)))?
-    };
+    // The gate above gives 0 < qty_to_deplete <= current_qty, so the share is
+    // between 0 and value_sum: value_sum never goes negative, and the last
+    // issue takes all of it.
+    let amount = banker_div(current_value_sum as i128 * qty_to_deplete as i128, current_qty);
+    let new_value_sum = current_value_sum - amount;
     let new_unit_cost =
         if new_qty > 0 { banker_div(new_value_sum as i128, new_qty) } else { current_unit_cost };
 
