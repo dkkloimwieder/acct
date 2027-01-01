@@ -47,7 +47,8 @@ average is only for display.
 - An issue of the full quantity posts the full value, because the fraction is then 1.
 - An issue never posts more than the pool value.
 - The journal amount is always equal to the change of the pool value.
-- The rounding error of one issue is at most half a unit, for any quantity.
+- The rounding error of one issue is at most half a unit, for any quantity, compared with the pool value at that
+  time. Earlier roundings stay in the pool value. In a later test the total error reached 1.4 units.
 
 I tested these properties on all 36,300 combinations of quantity 1 to 24 and value 0 to 120. The test
 ran in Python and again in Postgres with the `banker_div` function of this project. It found no
@@ -242,6 +243,7 @@ The commits are the branch heads at the time of the download.
 
 ### What I did not find
 
-- No SAP or Oracle page that I read states the rounding rule for an average cost issue.
-- I did not read US GAAP (ASC 330).
+- No Oracle page that I read states the rounding rule for a moving average issue. SAP does publish a formula, and
+  it is equal to option A. See `average-cost-types-and-rounding-2027-01-01.md`.
+- I did not read the US GAAP standard (ASC 330). The other document cites a handbook about it.
 - I did not read how other systems treat the remainder of a transfer, except for short parts of ERPNext.
