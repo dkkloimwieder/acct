@@ -6,7 +6,7 @@ The options that wait for a decision are in `cost-valuation-options-2027-01-01.m
 ## Result
 
 1. "Average cost" is the name of at least four different methods. They give different costs from equal facts.
-2. Our code has a fifth behavior: a moving average in the order of arrival, which nothing corrects later.
+2. Our code uses the first type: a moving average in the order of arrival, which nothing corrects later.
 3. Recommended type: a moving average that the engine recalculates in date order.
 4. Recommended rounding: an issue takes `pool value x issue quantity / pool quantity`. SAP publishes this
    formula. Each system that stores a rounded average can leave value behind.
@@ -18,20 +18,45 @@ stock shares one average.
 
 | Type | When the average is calculated | Effect of a late, backdated receipt | Systems |
 |---|---|---|---|
-| 1. Moving average, final | At each receipt, in the order of entry | None on issues that already posted | Dynamics 365 "moving average", Oracle EBS, Dolibarr, our present code |
-| 2. Moving average, recalculated | At each receipt, in date order | The system recalculates all later issues | ERPNext, Tryton (recompute), NetSuite |
-| 3. Period average | Once for each period, from opening stock plus all receipts | It changes all issues of the period | Oracle Fusion and EBS "periodic average", PeopleSoft, SAP actual costing, Dynamics 365 "weighted average" |
+| 1. Moving average, final | At each receipt, in the order of entry | None on issues that already posted | Dynamics 365 "moving average", Oracle EBS average, Oracle Fusion "perpetual average", Dolibarr, our present code |
+| 2. Moving average, recalculated | At each receipt, in date order | The system recalculates all later issues | ERPNext, Tryton (recompute), NetSuite, PeopleSoft "retroactive perpetual" |
+| 3. Period average | Once for each period, from opening stock plus all receipts | It changes all issues of the period | Oracle Fusion and EBS "periodic average", Oracle process manufacturing, PeopleSoft, SAP actual costing, Dynamics 365 "weighted average" |
 | 4. Day or week average | Once for each short period | It changes the issues of that day and later | Dynamics 365 "weighted average date", Business Central (day, week, month or accounting period) |
 
 Types 3 and 4 need a provisional cost until the period ends. Dynamics 365 uses a running average. SAP actual
 costing uses the standard price. Oracle Fusion does not send the accounting entries until the period closes.
 
-PeopleSoft also names a "retroactive perpetual" average. It calculates the average after each receipt, and
-it applies the cost to the issues at the end of the period.
-
 The accounting rules allow both main forms. IAS 2 paragraph 27 permits an average "on a periodic basis, or
 as each additional shipment is received". For US GAAP, the KPMG handbook names a moving average and a
 weighted average for the period. I read the handbook and not the US standard (ASC 330).
+
+### Oracle and Dynamics each offer several types
+
+| Product | Name of the method | Type | What is special |
+|---|---|---|---|
+| Oracle EBS, discrete | Average costing (perpetual) | 1 | "Previously processed transactions, however, are not rolled back and reprocessed" |
+| Oracle EBS, discrete | Periodic average costing | 3 | An optional second valuation beside the perpetual one |
+| Oracle EBS, discrete | Periodic incremental LIFO | 3, for the layers | Each period with a stock increase makes one layer at the period average |
+| Oracle EBS, process | Period moving average (PMAC) | 3 | Opening stock is part of the average |
+| Oracle EBS, process | Period weighted average (PWAC) | 3 | Only receipts of the period. Opening stock is not part of the average |
+| Oracle EBS, process | Perpetual weighted average (PPAC) | 3, longer | All receipts from the start of the cost calendar to the end of the period |
+| Oracle Fusion | Perpetual average | 1 | A backdated entry takes the date of the last processed entry, if that date is later |
+| Oracle Fusion | Periodic average | 3 | Entries are final only when the period closes |
+| PeopleSoft | Perpetual, periodic, retroactive perpetual | 1, 3, 2 | The retroactive form corrects the issues at the end of the period |
+| Dynamics 365 Supply Chain | Moving average | 1 | A backdated entry takes the current average |
+| Dynamics 365 Supply Chain | Weighted average | 3 | One average for all open issues since the last close |
+| Dynamics 365 Supply Chain | Weighted average date | 4 | One average for each day |
+| Dynamics 365, China | Monthly average cost | 3 | Calculates each month separately, also if one close covers two months |
+| Dynamics 365, Global Inventory Accounting | Average | Not clear | The page says "perpetual" and does not describe late entries |
+| Business Central | Average | 4 | Day, week, month, quarter or accounting period. A backdated entry recalculates all affected entries |
+| Dynamics GP | Average perpetual | 1 or 2 | Microsoft describes the formula. I did not find a clear rule for late entries |
+
+The names are not reliable. "Moving average" in Oracle process manufacturing is a period average. "Moving
+average" in Dynamics 365 is a perpetual average. "Perpetual" in PPAC is a long period average.
+
+PWAC does not meet the requirement that no value stays behind. Example: opening stock is 100 at 10, the period
+receives 100 at 12, and 150 leave. PWAC gives a cost of 12, so the issues take 1,800 of 2,200. The 50 pieces left
+then hold 400, but their cost at 12 is 600. PMAC gives 11, and the 50 pieces hold 550, which is equal to their cost.
 
 ### Which stock shares one average
 
@@ -139,8 +164,6 @@ finish. Rounding is the rare cause.
 - Vendor pages contain errors. A NetSuite page gives an average of 12 for 90 pieces at 10 plus 100 at 12. The
   correct average is 11.05.
 - NetSuite help states that it recalculates costs after a change to the cost history. It does not state how it rounds.
-- Oracle EBS processes backdated entries first among the entries that wait. Its page does not mention a change
-  to issues that it already costed, so the place in type 1 is my reading.
 - I found no usable primary source for the rounding in NetSuite, Acumatica, JD Edwards, Sage X3, or Infor.
   Forum posts report small values at quantity 0 for NetSuite, but they are not proof.
 - My tests use invented data. They compare rules and do not describe a real business.
@@ -156,16 +179,22 @@ Documentation:
 - Dynamics 365: [Moving average](https://learn.microsoft.com/en-us/dynamics365/supply-chain/cost-management/moving-average),
   [Weighted average](https://learn.microsoft.com/en-us/dynamics365/supply-chain/cost-management/weighted-average-physical-value-marking),
   [Weighted average date](https://learn.microsoft.com/en-us/dynamics365/supply-chain/cost-management/weighted-average-date),
-  [Running average](https://learn.microsoft.com/en-us/dynamics365/supply-chain/cost-management/running-average-cost-price)
+  [Running average](https://learn.microsoft.com/en-us/dynamics365/supply-chain/cost-management/running-average-cost-price),
+  [Monthly average, China](https://learn.microsoft.com/en-us/dynamics365/finance/localizations/china/apac-chn-monthly-average-cost-model),
+  [Global Inventory Accounting](https://learn.microsoft.com/en-us/dynamics365/supply-chain/global-inventory-accounting/conventions)
+- Dynamics GP: [Average cost](https://support.microsoft.com/en-au/topic/functionality-of-average-cost-in-microsoft-dynamics-gp-inventory-f7d63c41-9c01-bba8-08a1-d9318da47e56)
 - Business Central: [Average cost](https://learn.microsoft.com/en-us/dynamics365/business-central/design-details-average-cost),
+  [Costing methods](https://learn.microsoft.com/en-us/dynamics365/business-central/design-details-costing-methods),
   [Rounding](https://learn.microsoft.com/en-us/dynamics365/business-central/design-details-rounding)
 - Dynamics AX 2012: [Rounded amounts at closing](https://learn.microsoft.com/en-us/dynamicsax-2012/appuser-itpro/rus-post-rounded-amounts-during-inventory-closing)
 - Oracle Fusion: [Cost methods](https://docs.oracle.com/en/cloud/saas/supply-chain-and-manufacturing/25c/fapma/supported-cost-methods.html),
   [Periodic average](https://docs.oracle.com/en/cloud/saas/supply-chain-and-manufacturing/25c/fapma/periodic-average-cost-method.html),
   [Process](https://docs.oracle.com/en/cloud/saas/supply-chain-and-manufacturing/26a/fapma/periodic-average-costing-process.html),
-  [Variance at quantity 0](https://docs.oracle.com/en/cloud/saas/supply-chain-and-manufacturing/25d/fapma/periodic-average-cost-adjustments.html)
+  [Variance at quantity 0](https://docs.oracle.com/en/cloud/saas/supply-chain-and-manufacturing/25d/fapma/periodic-average-cost-adjustments.html),
+  [Backdated entries, 26A guide](https://docs.oracle.com/cd/G49759_01/trans/G46445-01/using-supply-chain-cost-management.pdf)
 - Oracle EBS: [Average costing](https://docs.oracle.com/cd/E26401_01/doc.122/e48829/T372621T374058.htm),
   [Periodic costing](https://docs.oracle.com/cd/E18727_01/doc.121/e13635/T372621T378952.htm),
+  [Process manufacturing: PMAC, PWAC, PPAC](https://docs.oracle.com/cd/E26401_01/doc.122/e49061/T388436T388443.htm),
   [Support note 1392775.1, not readable without a login](https://support.oracle.com/knowledge/Oracle%20E-Business%20Suite/1392775_1.html)
 - PeopleSoft: [Average cost methods](https://docs.oracle.com/cd/G24469_01/fscm92pbr53/eng/fscm/scem/AdministeringtheAverageCostMethods-c9fc81.html)
 - NetSuite: [Costing methods](https://docs.oracle.com/en/cloud/saas/netsuite/ns-online-help/section_N2191818.html),
