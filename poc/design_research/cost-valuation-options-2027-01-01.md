@@ -1,7 +1,8 @@
 # Options for average cost and for a standard cost change
 
 Status: research and options. The owner did not decide yet. No code changed.
-Issues: `acct-zrju.10` (average cost) and `acct-zrju.11` (standard cost).
+Issues: `acct-zrju.10` (average cost rounding), `acct-1vur.16` (average cost, backdated entries) and
+`acct-zrju.11` (standard cost).
 
 The owner fixed two requirements:
 
@@ -76,6 +77,48 @@ so requirement 1 stays broken. iDempiere uses this method (see the evidence belo
 
 The issue that empties the pool posts the remainder to variance. The inventory account is then correct,
 but the value leaves as variance and not as cost of the goods. The issues before it stay wrong.
+
+### Backdated entries: a gap in options A to D
+
+Options A to D correct the rounding only. They do not correct an issue whose average changes later,
+because an entry with an earlier date arrives. The owner named this gap after the first version of this
+document.
+
+The present code keeps one average for each pool, and it updates that average in the order of arrival.
+It does not read the business date. The recalculation engine skips average cost pools, and the period
+close does not recalculate them. A test on the live database shows the result. The test rolled back.
+
+| Order of entry | Cost of the issue of 5 on day 20 | Value of the 15 units left |
+|---|---|---|
+| Receive 10 at 200 (day 5), receive 10 at 100 (day 10), issue 5 | 750 | 2,250 |
+| The same facts, but the receipt of day 5 arrives last | 500 | 2,500 |
+
+The engine returned `"skipped": "non_strict_method"` for the pool, and the issue kept the cost of 500.
+Nothing corrects the 250 later. This error is much larger than the rounding error.
+
+Recommendation: an issue posts an estimate at once, from the current average. The recalculation engine
+then replays the pool in business-date order and posts the difference. The engine runs in the
+background, as it does for FIFO and LIFO. The period close always completes the recalculation first.
+Option A stays the rule for each amount, in the estimate and in the replay.
+
+One choice remains inside this design, because the exact average has two common definitions:
+
+- Moving average: each issue uses the average at its own date. This keeps the present meaning of the method.
+- Period average: all issues of a period use one average. This needs a period end before a cost is exact.
+
+This design changes a ratified decision. Convergence Q3a states that average cost is final when the
+issue posts. The owner must approve that change.
+
+Documentation that supports this pattern:
+
+- Dynamics 365 Supply Chain posts issues at an estimated running average until a
+  [recalculation or close](https://learn.microsoft.com/en-us/dynamics365/supply-chain/cost-management/inventory-close).
+  Its [FAQ](https://learn.microsoft.com/en-us/dynamics365/supply-chain/cost-management/inventory-costing-faq)
+  names daily, weekly or monthly runs, and warns that frequent runs can affect performance.
+- Business Central uses a [period average](https://learn.microsoft.com/en-us/dynamics365/business-central/design-details-average-cost)
+  for a day, week, month or accounting period, and a batch job corrects the issues.
+- Counterexample: the separate [moving average](https://learn.microsoft.com/en-us/dynamics365/supply-chain/cost-management/moving-average)
+  method of Dynamics 365 does not recalculate for a backdated entry. The present code is similar to this method.
 
 ## Part 2: standard cost change
 
