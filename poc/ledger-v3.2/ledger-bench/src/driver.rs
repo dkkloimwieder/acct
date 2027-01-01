@@ -7,7 +7,6 @@
 //! commit (the caller's durability point — apply is asynchronous by design).
 //!
 //! Error accounting:
-//! - SQLSTATE 23000 (wac strict qty gate) — an expected reject; counted.
 //! - SQLSTATE 53400 (backpressure throttle, recalc-c §5) — an expected reject
 //!   on both paths whenever the engine lags a pool past the bound; counted.
 //! - SQLSTATE 40P01 (deadlock, documented benign under close-fence overlap) —
@@ -72,7 +71,6 @@ pub struct LoadOutcome {
     pub duration_secs: f64,
     pub submitted: u64,
     pub acked: u64,
-    pub rejected_qty_gate: u64,
     pub rejected_backpressure: u64,
     pub deadlock_retries: u64,
     pub errors: Vec<String>,
@@ -94,7 +92,6 @@ struct CallerTally {
     hist: Histogram<u64>,
     submitted: u64,
     acked: u64,
-    rejected: u64,
     throttled: u64,
     retries: u64,
     backdated: u64,
@@ -107,7 +104,6 @@ impl CallerTally {
             hist: Histogram::new_with_bounds(1, 60_000_000_000, 3).expect("hdr bounds"),
             submitted: 0,
             acked: 0,
-            rejected: 0,
             throttled: 0,
             retries: 0,
             backdated: 0,
@@ -229,10 +225,6 @@ pub async fn run_load(pool: &PgPool, cfg: &LoadCfg) -> LoadOutcome {
                             let _ = tally.hist.record(lat.as_nanos() as u64);
                             break;
                         }
-                        Err(e) if sqlstate(&e) == "23000" => {
-                            tally.rejected += 1;
-                            break;
-                        }
                         Err(e) if sqlstate(&e) == "53400" => {
                             tally.throttled += 1;
                             break;
@@ -296,7 +288,6 @@ pub async fn run_load(pool: &PgPool, cfg: &LoadCfg) -> LoadOutcome {
         hist.add(&tally.hist).expect("merge hist");
         outcome.submitted += tally.submitted;
         outcome.acked += tally.acked;
-        outcome.rejected_qty_gate += tally.rejected;
         outcome.rejected_backpressure += tally.throttled;
         outcome.deadlock_retries += tally.retries;
         outcome.backdated_submitted += tally.backdated;

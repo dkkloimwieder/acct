@@ -74,7 +74,7 @@ per-note and operational.
 
 **Phase 2 (hot path, acct-qm7o.2) SHIPPED**: the `ledger_direct` pgrx extension (crates
 `ledger-spi-common` + `ledger-direct`) with `ledger_submit_trx` — inventory-facts-only wire contract
-(§3.7/§4), per-method dispatch: WAC via the SPIKE-B commutative CTEs (strict qty gate, running average
+(§3.7/§4), per-method dispatch: WAC via the SPIKE-B commutative CTEs (running average
 via `RETURNING old`, cost leg posted), FIFO/LIFO via alt-C appends (no gate, flagged negative
 aggregates, observed cost on the line, NO cost leg), STD/specific via ledger-core (`plan_apply` under
 pool-row locks — the `pool` row is the per-pool mutex; no `pool_lock` table). Mixed-method multi-line
@@ -287,6 +287,12 @@ period again, keeps a record, and restarts the pools that halted against that pe
 day, because that period makes every later close fail. The dates of a period cannot change, also in an update that
 changes its state. Migration `0043`. See design-v3.2 §7.2. Tests: `acceptance_period_admission`,
 `acceptance_append_only`, and C12 in `property_close_period`.
+
+**Goods that leave before their receipt (acct-zrju.3) SHIPPED**: WAC and STD accept an entry without enough stock, as
+FIFO and LIFO do. A WAC shortage gets a temporary cost by the basis of the pool, and the engine replaces it. In the
+queue, an entry for a specific unit waits for the receipt of that unit. So no order of the queue workers loses an entry.
+The view `negative_pools` shows negative stock. Migrations `0044` and `0045`. See design-v3.2 §3.1 and §3.3. Tests:
+`acceptance_staging_drain`, `acceptance_recalc_engine`, and random shortages in every property test.
 
 ## Stack
 

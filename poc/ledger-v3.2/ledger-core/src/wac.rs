@@ -293,14 +293,9 @@ pub(crate) fn aggregate_deplete(
 
     let (current_qty, current_unit_cost, current_value_sum, _existed) =
         snapshot.read_aggregate(line.pool_id);
-    if current_qty < qty_to_deplete {
-        return Err(LedgerError::InsufficientInventory {
-            pool_id: line.pool_id,
-            requested: qty_to_deplete,
-            available: current_qty,
-        });
-    }
-    let new_qty = current_qty - qty_to_deplete;
+    let new_qty = current_qty
+        .checked_sub(qty_to_deplete)
+        .ok_or_else(|| overflow(format!("deplete qty on pool {}", line.pool_id)))?;
 
     let trx_line_idx = result.trx_lines.len();
     result.trx_lines.push(TrxLineOutput {
@@ -314,13 +309,23 @@ pub(crate) fn aggregate_deplete(
         shipment_line_id: line.shipment_line_id,
     });
 
-    // The gate above gives 0 < qty_to_deplete <= current_qty, so the share is
-    // at most value_sum, and the last issue takes all of it. value_sum is
-    // negative only while the engine has corrected an issue and not yet a later
-    // one. No issue can cost less than zero, so the estimate stops at zero.
-    let amount =
-        banker_div(current_value_sum as i128 * qty_to_deplete as i128, current_qty).max(0);
-    let new_value_sum = current_value_sum - amount;
+    // The covered quantity takes its share of the value, and all of it if it
+    // empties the stock. The rest is a shortage at the last average. No quantity
+    // costs less than zero, so the share stops at zero.
+    let covered = qty_to_deplete.min(current_qty).max(0);
+    let share = if covered > 0 {
+        banker_div(current_value_sum as i128 * covered as i128, current_qty).max(0)
+    } else {
+        0
+    };
+    let temporary =
+        (qty_to_deplete - covered) as i128 * current_unit_cost.max(0) as i128;
+    let amount: i64 = (share as i128 + temporary)
+        .try_into()
+        .map_err(|_| overflow(format!("deplete amount on pool {}", line.pool_id)))?;
+    let new_value_sum = current_value_sum
+        .checked_sub(amount)
+        .ok_or_else(|| overflow(format!("deplete value_sum on pool {}", line.pool_id)))?;
     let new_unit_cost =
         if new_qty > 0 { banker_div(new_value_sum as i128, new_qty) } else { current_unit_cost };
 

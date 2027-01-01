@@ -189,16 +189,28 @@ fn wac_zero_qty_receipt_is_noop_no_panic() {
     assert!(r.pool_state_mutations.is_empty());
 }
 
+/// The covered units take all the value, and the others a temporary cost. A pool
+/// that stays short keeps its last average.
 #[test]
-fn wac_depletion_exceeding_qty_raises_insufficient() {
+fn wac_depletion_beyond_the_stock_posts_a_temporary_cost() {
     let mut s = Snapshot::default();
     pool(&mut s, 1, PoolMethod::Wac);
-    seed_aggregate(&mut s, 1, 3, 100);
-    let err = plan_apply(&mut s, &[deplete(1, 5)], ts()).unwrap_err();
-    assert_eq!(
-        err,
-        LedgerError::InsufficientInventory { pool_id: 1, requested: 5, available: 3 }
-    );
+    // 3 units worth 20: the average is 7.
+    let mut lines = vec![receipt(1, 2, 10), deplete(1, 2)];
+    s.pools.entry(1).or_default().push(PoolStateRow { layer_id: 0, qty: 3, unit_cost: 7, value_sum: 20 });
+    lines.splice(..0, [deplete(1, 5)]);
+    let r = plan_apply(&mut s, &lines, ts()).unwrap();
+    let posted: Vec<i64> = r.posting_lines.iter().map(|p| p.amount).collect();
+    assert_eq!(posted, vec![20 + 2 * 7, 20, 2 * 7]);
+    let states: Vec<_> = r
+        .pool_state_mutations
+        .iter()
+        .map(|m| match m {
+            PoolStateMutation::UpsertAggregate { qty, unit_cost, value_sum, .. } => (*qty, *unit_cost, *value_sum),
+            other => panic!("{other:?}"),
+        })
+        .collect();
+    assert_eq!(states, vec![(-2, 7, -14), (0, 7, 6), (-2, 7, -8)]);
 }
 
 // ---- STD ----
@@ -311,6 +323,19 @@ fn a_late_std_entry_posts_each_later_change() {
 }
 
 #[test]
+fn std_depletion_beyond_the_stock_keeps_the_standard_cost() {
+    let mut s = Snapshot::default();
+    pool(&mut s, 1, PoolMethod::Std);
+    s.standard_cost_of.insert(1, 100);
+    let r = plan_apply(&mut s, &[deplete(1, 4), receipt(1, 4, 100)], ts()).unwrap();
+    assert_eq!(r.posting_lines.iter().map(|p| p.amount).collect::<Vec<_>>(), vec![400, 400]);
+    assert_eq!(
+        r.pool_state_mutations[0],
+        PoolStateMutation::UpsertAggregate { pool_id: 1, qty: -4, unit_cost: 100, value_sum: -400 }
+    );
+}
+
+#[test]
 fn std_missing_standard_cost_raises() {
     let mut s = Snapshot::default();
     pool(&mut s, 7, PoolMethod::Std); // sku_location = (70, 71)
@@ -354,30 +379,26 @@ fn specific_depletion_consumes_layer_and_links_source() {
 }
 
 #[test]
-fn specific_second_depletion_raises_insufficient() {
+fn specific_second_depletion_finds_no_unit() {
     let mut s = Snapshot::default();
     pool(&mut s, 1, PoolMethod::Specific);
     seed_aggregate(&mut s, 1, 1, 500);
     s.pools.get_mut(&1).unwrap().push(PoolStateRow { layer_id: 42, qty: 1, unit_cost: 500, value_sum: 500 });
     // Two depletions in one submission: first consumes the layer, second finds none.
     let err = plan_apply(&mut s, &[deplete(1, 1), deplete(1, 1)], ts()).unwrap_err();
-    assert_eq!(
-        err,
-        LedgerError::InsufficientInventory { pool_id: 1, requested: 1, available: 0 }
-    );
+    assert_eq!(err, LedgerError::SpecificUnitMissing { pool_id: 1, requested: 1 });
 }
 
 #[test]
-fn specific_partial_depletion_is_rejected() {
+fn specific_depletion_of_another_quantity_is_rejected() {
     let mut s = Snapshot::default();
     pool(&mut s, 1, PoolMethod::Specific);
     seed_aggregate(&mut s, 1, 5, 500);
     s.pools.get_mut(&1).unwrap().push(PoolStateRow { layer_id: 42, qty: 5, unit_cost: 500, value_sum: 2500 });
-    let err = plan_apply(&mut s, &[deplete(1, 2)], ts()).unwrap_err();
-    assert_eq!(
-        err,
-        LedgerError::SpecificPartialDepletion { pool_id: 1, requested: 2, layer_qty: 5 }
-    );
+    for requested in [2, 6] {
+        let err = plan_apply(&mut s, &[deplete(1, requested)], ts()).unwrap_err();
+        assert_eq!(err, LedgerError::SpecificQtyMismatch { pool_id: 1, requested, layer_qty: 5 });
+    }
 }
 
 /// 3 units for 1,000: no unit cost gives this value, and every method posts it.

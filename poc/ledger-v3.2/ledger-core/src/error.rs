@@ -4,16 +4,11 @@ use crate::method::PoolMethod;
 
 #[derive(Debug, thiserror::Error, Clone, PartialEq, Eq)]
 pub enum LedgerError {
-    /// Depletion would drive aggregate qty below zero on a strict-method pool.
-    /// WAC/STD/specific keep their synchronous qty gate (design-v3.2 §3); the
-    /// negative-allowed flagged posture (design-v3.1 §16) applies to FIFO/LIFO
-    /// appends, which never dispatch here.
-    #[error("insufficient inventory: pool={pool_id} requested={requested} available={available}")]
-    InsufficientInventory {
-        pool_id: i64,
-        requested: i64,
-        available: i64,
-    },
+    /// A depletion of a specific pool that holds no unit. Only the receipt of the
+    /// unit has its cost, so nothing can stand in for it. No other method refuses
+    /// a quantity.
+    #[error("specific pool {pool_id} holds no unit: requested={requested}")]
+    SpecificUnitMissing { pool_id: i64, requested: i64 },
 
     /// A method was dispatched to the wrong handler. Surfaces when something
     /// routes a FIFO/LIFO pool to `plan_apply` — their costing belongs to the
@@ -57,11 +52,10 @@ pub enum LedgerError {
     #[error("specific pool {pool_id} already holds a unit (qty={existing_qty}); K=1 forbids a second receipt")]
     SpecificPoolOccupied { pool_id: i64, existing_qty: i64 },
 
-    /// A depletion asked for part of a specific pool's layer. The layer is one
-    /// unit and leaves the pool whole (§3.4); removing it for a smaller qty
-    /// would strand the remainder.
-    #[error("partial depletion of specific pool {pool_id}: requested={requested} layer_qty={layer_qty}")]
-    SpecificPartialDepletion { pool_id: i64, requested: i64, layer_qty: i64 },
+    /// A depletion asked for another quantity than a specific pool's layer has. The
+    /// layer is one unit and leaves the pool whole (§3.4).
+    #[error("specific pool {pool_id} leaves as a whole: requested={requested} layer_qty={layer_qty}")]
+    SpecificQtyMismatch { pool_id: i64, requested: i64, layer_qty: i64 },
 
     #[error("arithmetic overflow: {detail}")]
     Overflow { detail: String },

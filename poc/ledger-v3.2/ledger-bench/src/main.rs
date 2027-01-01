@@ -321,8 +321,8 @@ fn print_soak_summary(r: &soak::SoakReport) {
     println!("── soak summary ──────────────────────────────────────────────");
     if let Some(d) = &r.direct {
         println!(
-            "direct : {} acked ({:.0}/s), {} qty-gate rejects, {} throttled, p99 {}µs",
-            d.acked, d.achieved_rate, d.rejected_qty_gate, d.rejected_backpressure, d.p99_us
+            "direct : {} acked ({:.0}/s), {} throttled, p99 {}µs",
+            d.acked, d.achieved_rate, d.rejected_backpressure, d.p99_us
         );
     }
     if let Some(s) = &r.staging {

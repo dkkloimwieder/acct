@@ -1,7 +1,7 @@
 # design-v3.2: cost-ledger spec-of-record — the surviving architecture
 
 > **Status: spec-of-record.** This describes the v3.2 costing plane **as built** on `main` through
-> migration `0043` (see §2 for the migration high-water mark) and the `acct-1vur` hardening lane. It is
+> migration `0045` (see §2 for the migration high-water mark) and the `acct-1vur` hardening lane. It is
 > the authoritative description of the costing plane; the code is the implementation of this document,
 > not the other way round. Authoring work item: `acct-476a.1`.
 >
@@ -112,14 +112,14 @@ as new migrations, never as edits.
 | `0041` | Receipt value and stock unit | `sku.stock_unit`: the name of the unit of every quantity. It cannot change after the first entry. `trx_line.value_amount` also holds the total value of every receipt. `cost_layer_consumption.value` replaces its `unit_cost`. See §3.4 |
 | `0042` | Period reopen | `accounting_period_reopening`: one record for each reopen, with the actor, the reason and the close that it undoes. The transition guard permits `closed → open` only with that record, and only for the latest closed period. `recalc_escalations` names the function. See §7.5 |
 | `0043` | New periods | Rejects a new period that starts at or before the closed-period frontier. The transition guard also rejects an update that moves the dates together with the state. See §7.2 |
+| `0044` | Waiting entries | `ledger_inbox.retry_at`: the time of the next attempt for an entry that waits for a specific unit. See §3.1 |
+| `0045` | Negative stock | `negative_pools`: the pools with negative stock. See §9 |
 
 Two schema properties are load-bearing rather than incidental:
 
 - **`pool_state` carries no non-negativity constraints on `qty` or `value_sum`.** Quantity is a
-  flagged running signal (§9, Q3b): a FIFO/LIFO depletion beyond on-hand drives the aggregate
-  negative and is **not rejected**. The rejection half of that posture is implemented; the *flag
-  surface* — a view, recon check, or alert that selects on the negative — is not yet built, and is
-  tracked as `acct-gtp7.3`. `value_sum` is the net posted book value, and the running
+  running signal that is never refused (§9, Q3b): a depletion beyond the stock drives the aggregate
+  negative, and the view `negative_pools` shows it. `value_sum` is the net posted book value, and the running
   average is *derived* as `banker_div(value_sum, qty)` — never re-rounded incrementally.
 - **`trx.UNIQUE (trx_type, source_id)` is the ledger idempotency key.** Re-submitting a pair raises a
   constraint violation rather than duplicating. Engine-generated adjustment transactions satisfy it
@@ -143,9 +143,10 @@ row *is* the status: durable, observable, cleanly re-claimed after a committer c
 
 | Method | Quantity | Cost | Journal |
 |---|---|---|---|
-| FIFO / LIFO | No gate; aggregate may go negative (the flag surface is pending — §9) | Observed provisional cost recorded on the line, by the pool's basis (§3.2) | **None** as built — recalc posts the only cost legs (alt C). A provisional cost leg at observed cost is **decided, pending implementation**: see §5.4 |
-| WAC | Strict gate in the depletion's `WHERE (qty − Δ >= 0)` | An estimate: the issue's share of the pool value (§3.3). The recalc engine makes it final (§5.1b) | Cost leg posts at the estimate |
-| STD / specific | Strict gate via `ledger_core::plan_apply` under pool-row locks | Final | Cost leg posts |
+| FIFO / LIFO | No check. The aggregate can go negative | Observed provisional cost recorded on the line, by the pool's basis (§3.2) | **None** as built — recalc posts the only cost legs (alt C). A provisional cost leg at observed cost is **decided, pending implementation**: see §5.4 |
+| WAC | No check. The aggregate can go negative | An estimate: the share of the pool value (§3.3), plus a temporary cost for a shortage by the pool's basis (§3.2). The recalc engine makes it final (§5.1b) | Cost leg posts at the estimate |
+| STD | No check. The aggregate can go negative | Final: the standard cost of the date | Cost leg posts |
+| Specific | The unit must be in stock (§3.1) | Final | Cost leg posts |
 
 **Lock order** is a fixed two-tier global order — `ledger-core` pool-row locks (ascending) strictly
 before any commutative tuple lock (ascending pool) — so concurrent mixed-method submissions cannot
@@ -159,9 +160,9 @@ be used, because pgrx re-reports any SQLSTATE outside its enum as `XX000`.
 
 | Condition | SQLSTATE | Meaning |
 |---|---|---|
-| `InsufficientInventory` | `23000` | A strict-method depletion exceeds on-hand. The commutative WAC gate raises the same code |
-| `SpecificPoolOccupied` | `23000` | A second receipt to an occupied specific pool (K = 1) |
-| `SpecificPartialDepletion` | `23000` | A depletion for less than a specific pool's whole layer |
+| `SpecificUnitMissing` | `23000` | A depletion of a specific pool that holds no unit. In the queue, the entry waits |
+| `SpecificPoolOccupied` | `23000` | A second receipt to an occupied specific pool (K = 1). In the queue, the entry waits |
+| `SpecificQtyMismatch` | `22023` | A depletion for another quantity than a specific pool's whole layer |
 | `IsolationLevel` | `0A000` | A write, recalc or close call above READ COMMITTED (§7.2) |
 | `LineValue` | `22023` | A receipt without a total value, a negative value, or a value on a line that takes none (§3.4) |
 | `StockUnit` | `55000` | A change of the stock unit, or a deletion, of an item with entries (§3.4) |
@@ -184,15 +185,22 @@ re-claim cleanly. Transient errors (deadlock, serialization failure, lock timeou
 resources) say nothing about the submission. The drain raises them, the batch rolls back, and its rows
 stay `pending`.
 
-**Cross-committer same-pool apply order is not guaranteed** (per-committer FIFO only). This is benign
-under alt C: costing chronology is the engine's R-1 re-sort, and the qty aggregate delta is
-commutative. The observed provisional cost a racing depletion records is order-sensitive — and
-already provisional by construction.
+**A specific unit waits in the queue** (`acct-zrju.3`). Only the receipt of a specific unit has its cost. An entry that
+takes the unit out cannot post before that receipt. A receipt cannot post while the unit is still in stock. In the
+queue, such an entry stays `pending`, and `error` holds the reason. The drain claims it again after `retry_at`. The
+pause is the age of the entry, from one second up to one minute. Other entries continue. The direct path raises
+`23000` instead, because its caller sees the error.
+
+**The order in which workers apply entries does not matter.** Two workers can apply the entries of one pool in any
+order, and goods can leave before someone records their receipt. FIFO, LIFO and WAC get their final cost from the
+engine, in date order. The cost of an STD line depends only on its date. A specific unit waits. The research is in
+[`staging-queue-order-2027-01-01.md`](staging-queue-order-2027-01-01.md).
 
 ### 3.2 The observed cost of a FIFO/LIFO issue
 
 An issue records a temporary cost. Recalc replaces it with the cost of the receipts that supplied the
-quantity. `pool.provisional_basis` selects the temporary cost for each pool:
+quantity. A WAC issue uses the same rule for the quantity that has no stock. `pool.provisional_basis`
+selects the temporary cost for each pool:
 
 | Basis | Temporary cost | If that cost does not exist |
 |---|---|---|
@@ -214,15 +222,18 @@ amount = banker_div(value_sum × issue qty, pool qty)
 The hot path applies this rule in the order of arrival, so its amount is an estimate. The recalc engine
 applies the same rule in business order, and that amount is final (§5.1b).
 
-`value_sum` decreases by exactly this amount, and the journal posts exactly this amount. The quantity
-gate keeps the issue quantity at or below the pool quantity. Three properties follow:
+`value_sum` decreases by exactly this amount, and the journal posts exactly this amount. If the
+pool has too little stock, the rest of the quantity gets the temporary cost of §3.2, and the amount includes it.
+Example: a pool has 2 units worth 20, and 5 units leave. The amount is 20 + 3 × 10 = 50. A receipt of 10 units for 120
+then fills the 3 units for 36, so the engine posts the difference of 6. Three properties follow:
 
 - The issue that empties the pool takes all the value that is left. An empty pool has no value in the
   inventory account.
 - After a pass reaches the head of the stream, `value_sum` is not negative unless the pool is short.
 - `value_sum` is always equal to the net journal amount of the pool.
 
-`value_sum` can be negative for a short time. This occurs when a pass corrects an issue and another issue
+`value_sum` is negative while the pool is short. With stock on hand it can also be negative for a short time. This
+occurs when a pass corrects an issue and another issue
 commits before the pass can read it. The estimate of an issue then stops at zero, so the hot path stays
 open. The next pass makes every cost exact.
 
@@ -499,8 +510,8 @@ time of the issue. The engine replays the pool in `(posted_at, id)` order throug
   fills the oldest shortage first, at the receipt cost, as in §5.1a. Only the quantity that remains enters
   the stock.
 
-The hot-path gate works in arrival order. Thus a shortage in date order is possible when an issue has an earlier
-date than its receipt, although the pool is never negative in arrival order.
+A shortage in date order is possible although the pool never is negative in arrival order. This occurs when an issue
+has an earlier date than its receipt.
 
 Example: a pool receives 10 at 100, and then issues 5 at the estimate 500. Later, a receipt of 10 at 200
 arrives with an earlier date. The pass changes the issue to 750 and posts a correction of 250 on the date of the
@@ -1102,25 +1113,8 @@ on-hand is recorded and surfaced rather than refused. Gating is a document/seam 
 concern. The period close is the one place that refuses a negative quantity (§7.1). It refuses the
 close, never the physical event.
 
-> **Two named gaps, stated plainly — the posture is ratified, its implementation is partial.**
->
-> **(a) The flag surface does not exist yet.** The *rejection* half is implemented: FIFO/LIFO appends
-> take no gate and drive the aggregate negative. The *flagging* half is not — nothing in the tree
-> selects on `qty < 0` to raise a view, recon check, or alert, and the conservation verifier passes a
-> uniformly-negative pool. So "flagged" describes the ratified posture, not current behaviour: today
-> the negative is *recorded* and readable, not *surfaced*. Building that surface is `acct-gtp7.3`.
->
-> **(b) The strict methods still gate.** WAC gates in the depletion statement's `WHERE`, STD and
-> specific in `plan_apply`, and the soak measured this in production shape: **84 WAC qty-gate rejects
-> on the direct path and 87 qty-gate rejects on staging** in the headline run. Convergence Q3b directs
-> that reconciliation **toward removal**; the follow-through is folded into `acct-gtp7.3` alongside the
-> flag surface, which is the coherent pairing — you want somewhere for the negative to show up before
-> you stop refusing it.
->
-> Neither gap is a second posture: nothing here should be read as endorsing a quantity gate as the
-> ledger's steady state. Note the two axes are independent — a method can be *final-costed* on the hot
-> path (Q3a) without *gating quantity* (Q3b); the strict methods currently do both, and only the
-> second is at issue.
+No method checks the stock before it posts (`acct-zrju.3`). The view `negative_pools` lists every pool with negative
+stock. A specific unit is the one exception, because only its own receipt has its cost (§3.1).
 
 **Q4 — substrate.** Harden on the built pgrx artifact. `ledger_direct` is **shmem-free** and requires
 no `shared_preload_libraries` entry; `ledger_feed` is an ordinary client of the logical-decoding SQL

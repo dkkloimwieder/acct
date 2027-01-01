@@ -9,9 +9,12 @@
 //! is the staging path's structural win.
 //!
 //! Failure isolation: each submission applies inside a subtransaction
-//! (`PgTryBuilder`). A failing submission — strict-method qty gate, duplicate
+//! (`PgTryBuilder`). A failing submission — duplicate
 //! (trx_type, source_id), bad payload — rolls back only its own writes and
 //! marks its row 'failed' with the error text; the rest of the batch proceeds.
+//! An entry for a specific unit that is not ready (the unit has no receipt yet, or
+//! it is still in stock) waits: its row stays pending, with the reason in `error`,
+//! and a later call claims it after `retry_at`.
 //! Transient errors (deadlock, lock timeout, cancel, exhausted resources) are
 //! raised instead, so the batch rolls back and its rows stay pending.
 //! The status updates commit atomically with the batch's ledger writes, so a
@@ -19,10 +22,10 @@
 //! the recovery protocol).
 //!
 //! Cross-committer same-pool apply order is not guaranteed (per-committer FIFO
-//! only). Benign under alt C: costing chronology is recalc's R-1 re-sort on
-//! (pool_id, posted_at, id), and the qty aggregate delta is commutative. The
-//! observed provisional cost a racing depletion records is order-sensitive —
-//! and already provisional (design-v3.1 §16 re-derivation).
+//! only), and no method needs it. FIFO, LIFO and WAC get their final cost from
+//! recalc's R-1 re-sort on (pool_id, posted_at, id). The cost of a STD line
+//! depends only on its date. The quantity delta is commutative, and a pool can go
+//! negative. A specific unit waits, as above.
 //!
 //! Backpressure (recalc-c §5) gates ADMISSION only: the `ledger_inbox` BEFORE
 //! INSERT trigger rejects enqueues to throttled pools; this drain applies
@@ -100,8 +103,8 @@ struct Claimed {
 }
 
 /// Claim up to `p_limit` pending rows (SKIP LOCKED, id order), apply each in a
-/// subtransaction, mark done/failed, and return the number of rows claimed
-/// (the committer loop's progress signal; 0 = queue empty).
+/// subtransaction, mark the outcome, and return the number of rows claimed
+/// (the committer loop's progress signal; 0 = nothing to do now).
 #[pg_extern]
 fn ledger_staging_drain(p_limit: i32) -> i64 {
     let limit = i64::from(p_limit.max(1));
@@ -115,6 +118,7 @@ fn ledger_staging_drain(p_limit: i32) -> i64 {
                         (extract(epoch FROM posted_at) * 1000000)::bigint, lines \
                    FROM ledger_inbox \
                   WHERE status = 'pending' \
+                    AND (retry_at IS NULL OR retry_at <= clock_timestamp()) \
                   ORDER BY id \
                     FOR UPDATE SKIP LOCKED \
                   LIMIT $1",
@@ -150,6 +154,8 @@ fn ledger_staging_drain(p_limit: i32) -> i64 {
     let mut done_ids: Vec<i64> = Vec::with_capacity(raw.len());
     let mut failed_ids: Vec<i64> = Vec::new();
     let mut failed_errors: Vec<String> = Vec::new();
+    let mut waiting_ids: Vec<i64> = Vec::new();
+    let mut waiting_errors: Vec<String> = Vec::new();
     let mut ready: Vec<Claimed> = Vec::with_capacity(raw.len());
 
     for (id, trx_type, source_id, posted_at_us, lines_json) in raw {
@@ -198,8 +204,15 @@ fn ledger_staging_drain(p_limit: i32) -> i64 {
                 if is_transient(report.sql_error_code()) {
                     cause.rethrow();
                 }
-                failed_ids.push(c.id);
-                failed_errors.push(report.message().to_string());
+                let (ids, errors) = if report.sql_error_code()
+                    == PgSqlErrorCode::ERRCODE_INTEGRITY_CONSTRAINT_VIOLATION
+                {
+                    (&mut waiting_ids, &mut waiting_errors)
+                } else {
+                    (&mut failed_ids, &mut failed_errors)
+                };
+                ids.push(c.id);
+                errors.push(report.message().to_string());
             }
         }
     }
@@ -209,7 +222,8 @@ fn ledger_staging_drain(p_limit: i32) -> i64 {
         if !done_ids.is_empty() {
             client.update(
                 "UPDATE ledger_inbox \
-                    SET status = 'done', drained_at = clock_timestamp() \
+                    SET status = 'done', error = NULL, retry_at = NULL, \
+                        drained_at = clock_timestamp() \
                   WHERE id = ANY($1::bigint[])",
                 None,
                 &[done_ids.into()],
@@ -218,11 +232,25 @@ fn ledger_staging_drain(p_limit: i32) -> i64 {
         if !failed_ids.is_empty() {
             client.update(
                 "UPDATE ledger_inbox \
-                    SET status = 'failed', error = f.msg, drained_at = clock_timestamp() \
+                    SET status = 'failed', error = f.msg, retry_at = NULL, drained_at = clock_timestamp() \
                    FROM UNNEST($1::bigint[], $2::text[]) AS f(fid, msg) \
                   WHERE ledger_inbox.id = f.fid",
                 None,
                 &[failed_ids.into(), failed_errors.into()],
+            )?;
+        }
+        if !waiting_ids.is_empty() {
+            // The pause is the age of the row, so it doubles with each attempt,
+            // from one second up to one minute.
+            client.update(
+                "UPDATE ledger_inbox \
+                    SET error = f.msg, \
+                        retry_at = clock_timestamp() \
+                                   + LEAST(GREATEST(clock_timestamp() - enqueued_at, '1 second'), '1 minute') \
+                   FROM UNNEST($1::bigint[], $2::text[]) AS f(fid, msg) \
+                  WHERE ledger_inbox.id = f.fid",
+                None,
+                &[waiting_ids.into(), waiting_errors.into()],
             )?;
         }
         Ok(())

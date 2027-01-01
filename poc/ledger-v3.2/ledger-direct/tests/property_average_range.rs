@@ -85,7 +85,7 @@ async fn apply(pool: &PgPool, consumer: &ledger_feed::FeedConsumer, source_id: u
         }
         Op::Issue { pool: p, day, qty } => {
             let res = submit_raw(pool, id, &stamp(day, source_id), p, -qty, 0).await;
-            allow(res, &["23000", "55000"], "issue");
+            allow(res, &["55000"], "issue");
         }
         Op::Adjust { pool: p, day, value } => {
             if value != 0 {

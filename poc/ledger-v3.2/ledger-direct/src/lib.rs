@@ -9,12 +9,12 @@
 //!   path. Callers send inventory facts only (`pool_id, line_type, qty`, and
 //!   the total `value` of a receipt); the ledger resolves GL accounts from `posting_account_map`
 //!   (§3.7). Dispatch is per pool method:
-//!     - WAC — SPIKE-B single-statement commutative CTEs (qty gate in the
-//!       UPDATE's WHERE, the issue takes its share of the pool value, cost
+//!     - WAC — SPIKE-B single-statement commutative CTEs (a depletion takes its
+//!       share of the pool value, and a temporary cost for a shortage, cost
 //!       leg posted). No `pool_lock`, no Rust round-trip.
 //!     - FIFO / LIFO — alt-C appends (design-v3.1 §16): record the physical
 //!       event with an observed cost, fire the commutative aggregate delta
-//!       unconditionally (negative qty allowed — a flagged signal), post NO
+//!       unconditionally (negative qty allowed, as for WAC and STD), post NO
 //!       cost leg. The recalc engine is their sole costing plane.
 //!     - STD / specific — the ledger-core dispatch (stateful / multi-leg):
 //!       pool-row locks, hydrate, `plan_apply`, bulk write.
@@ -23,7 +23,7 @@
 //!   claims pending `ledger_inbox` rows FOR UPDATE SKIP LOCKED in id order and
 //!   applies each through the same dispatch inside a per-submission
 //!   subtransaction (failures mark the row 'failed' and roll back only that
-//!   submission).
+//!   submission). An entry for a specific unit that is not ready waits.
 //!
 //! - `ledger_recalc_step()` — one recalc-engine worker tick (design-v3.2 §5):
 //!   claims ONE dirty pool from `recalc_queue` FOR UPDATE SKIP LOCKED, replays

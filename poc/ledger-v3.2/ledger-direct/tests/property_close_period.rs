@@ -245,18 +245,14 @@ async fn run_case(
             }
             Op::Deplete { pool_idx, ts_idx, qty } => {
                 let pid = (pool_idx + 1) as i64;
-                let res = sqlx::query_scalar::<_, i64>(
-                    "SELECT ledger_submit_trx($1, $2, $3, $4::jsonb)",
+                submit_at(
+                    pool,
+                    "inv_adjustment",
+                    source_id,
+                    TS_GRID[ts_idx],
+                    json!([line(pid, "inv_adjustment_line", -qty, 0)]),
                 )
-                .bind("inv_adjustment")
-                .bind(source_id)
-                .bind(TS_GRID[ts_idx])
-                .bind(json!([line(pid, "inv_adjustment_line", -qty, 0)]))
-                .fetch_one(pool)
                 .await;
-                if let Err(e) = res {
-                    assert_eq!(sqlstate(&e), "23000", "only the strict qty gate may reject");
-                }
             }
             Op::Ingest => {
                 consumer.ingest_once(10_000).await.expect("feed ingest");
@@ -380,16 +376,7 @@ async fn run_case(
         } else {
             ("inv_adjustment", line(pid, "inv_adjustment_line", qty, 0))
         };
-        let res = sqlx::query_scalar::<_, i64>("SELECT ledger_submit_trx($1, $2, $3, $4::jsonb)")
-            .bind(trx_type)
-            .bind(9200 + i as i64)
-            .bind(TS_GRID[ts_idx])
-            .bind(json!([entry]))
-            .fetch_one(pool)
-            .await;
-        if let Err(e) = res {
-            assert_eq!(sqlstate(&e), "23000", "C11 only the strict qty gate may reject: {e}");
-        }
+        submit_at(pool, trx_type, 9200 + i as i64, TS_GRID[ts_idx], json!([entry])).await;
         if i % 2 == 0 {
             consumer.ingest_once(10_000).await.expect("feed ingest");
             recalc_step(pool).await;

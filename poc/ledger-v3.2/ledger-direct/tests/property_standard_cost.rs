@@ -49,12 +49,14 @@ enum Op {
 fn op_strategy() -> impl Strategy<Value = Op> {
     let at = proptest::sample::select(&LOCATIONS[..]);
     let percent = prop_oneof![Just(100i64), 1i64..=100];
+    // More than 100 takes the stock below zero.
+    let out = prop_oneof![4 => percent.clone(), 1 => 101i64..=160];
     prop_oneof![
         4 => (at.clone(), 0u32..15, 1i64..=40, 0i64..=9_000)
             .prop_map(|(at, day, qty, value)| Op::Receipt { at, day, qty, value }),
-        3 => (at.clone(), 0u32..15, percent.clone())
+        3 => (at.clone(), 0u32..15, out.clone())
             .prop_map(|(at, day, percent)| Op::Issue { at, day, percent }),
-        3 => (at.clone(), 0u32..15, percent.clone())
+        3 => (at.clone(), 0u32..15, out)
             .prop_map(|(at, day, percent)| Op::Ship { at, day, percent }),
         4 => (any::<usize>(), at.clone(), 0u32..4, percent)
             .prop_map(|(pick, at, later, percent)| Op::Arrive { pick, at, later, percent }),
@@ -192,7 +194,8 @@ async fn apply(pool: &PgPool, record: &mut Record, closed: bool, op_no: usize, o
         }
         Op::Receipt { at, day, qty, value } => (Kind::Receipt { value }, at, day, qty),
         Op::Issue { at, day, percent } | Op::Ship { at, day, percent } => {
-            let qty = record.stock(at) * percent / 100;
+            let stock = record.stock(at);
+            let qty = if stock > 0 { stock * percent / 100 } else { (percent - 90).max(0) };
             if qty == 0 {
                 return;
             }

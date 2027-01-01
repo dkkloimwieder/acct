@@ -8,19 +8,15 @@
 //!
 //! Data-modifying CTEs all execute even when unreferenced by the final SELECT;
 //! the `FROM mv` / `FROM ins_tl` chaining makes every downstream write cascade
-//! off the aggregate mutation, so an empty `mv` (the WAC qty gate failing)
-//! atomically writes nothing and surfaces as a `None` return.
+//! off the aggregate mutation.
 //!
 //! Five statements:
-//! - WAC receipt / depletion — strict: the qty gate rides in the depletion's
-//!   WHERE (`qty - Δ >= 0`), and the cost leg posts. A depletion posts its
-//!   share of the book value (design-v3.2 §3.3) as an estimate, which the
-//!   recalc engine replaces (§5.1b); its line records the
-//!   pre-update running average for display. Formula-equal to
-//!   `ledger_core::wac`.
+//! - WAC receipt / depletion — the cost leg posts. A depletion posts its
+//!   share of the book value (design-v3.2 §3.3), and a temporary cost for the
+//!   quantity that the stock does not cover. Both are estimates, which the
+//!   recalc engine replaces (§5.1b).
 //! - WAC value adjustment — adds a value to the aggregate, with no quantity.
-//! - FIFO/LIFO receipt / depletion — alt-C appends (design-v3.1 §16): no gate
-//!   (the aggregate goes negative and is flagged, not rejected), no posting_line
+//! - FIFO/LIFO receipt / depletion — alt-C appends (design-v3.1 §16): no posting_line
 //!   (recalc posts the only cost legs), observed cost recorded on the line
 //!   (running average, or the basis cost passed by the caller). The unit_cost
 //!   derivation preserves the prior average whenever the new qty is <= 0
@@ -28,6 +24,9 @@
 //!   missing-aggregate case (depletion before any receipt) upserts the row at
 //!   negative qty, with the standard cost as its average, or 0 if there is no
 //!   standard cost.
+//!
+//! No statement refuses a quantity. The aggregate can go negative, and the period
+//! close refuses a negative pool (design-v3.2 §7.1).
 //!
 //! All trx_line writes stamp the submission's posted_at (recalc-d D1).
 
@@ -53,7 +52,8 @@ thread_local! {
 /// $1 pool_id, $2 qty(>0), $3 unit_cost, $4 trx_id, $5 line_type, $6 line
 /// source_id, $7 posted_at, $8 debit, $9 credit, $10 value, $11 shipment
 /// line (NULL unless a transfer receipt). The value is the cost of the receipt,
-/// and the unit cost is its rounded display.
+/// and the unit cost is its rounded display. A pool that stays short keeps its
+/// last average.
 const WAC_RECEIPT: &str = "\
 WITH mv AS ( \
   INSERT INTO pool_state (pool_id, layer_id, qty, unit_cost, value_sum) \
@@ -61,7 +61,9 @@ WITH mv AS ( \
   ON CONFLICT (pool_id, layer_id) DO UPDATE \
      SET qty       = pool_state.qty + $2, \
          value_sum = pool_state.value_sum + $10, \
-         unit_cost = banker_div(pool_state.value_sum::numeric + $10::numeric, pool_state.qty + $2) \
+         unit_cost = CASE WHEN pool_state.qty + $2 > 0 \
+                          THEN banker_div(pool_state.value_sum::numeric + $10::numeric, pool_state.qty + $2) \
+                          ELSE pool_state.unit_cost END \
   RETURNING 1 AS ok \
 ), \
 ins_tl AS ( \
@@ -77,30 +79,45 @@ ins_pl AS ( \
 SELECT id FROM ins_tl";
 
 /// $1 pool_id, $2 |qty|(>0), $3 trx_id, $4 line_type, $5 line source_id,
-/// $6 posted_at, $7 debit (swapped pair), $8 credit. Empty result = the qty
-/// gate failed (or no aggregate row exists) => InsufficientInventory.
+/// $6 posted_at, $7 debit (swapped pair), $8 credit, $9 cost by the pool's basis
+/// (NULL for the running average), $10 standard cost (NULL if none).
 ///
-/// The amount is value_sum * $2 / qty, rounded once, and is exactly what leaves
-/// value_sum. The gate gives $2 <= qty, so the issue that empties the pool
-/// takes all the value. value_sum is negative only while the engine has
-/// corrected an issue and not yet a later one. No issue can cost less than
-/// zero, so the estimate stops at zero (trx_line also CHECKs unit_cost >= 0).
+/// The quantity that the stock covers takes value_sum * covered / qty, rounded
+/// once, so it takes all the value if it empties the stock. The rest is a
+/// shortage at a temporary cost: $9, or the last average. A pool without a row
+/// has no average, so $10 stands in, or 0. The engine replaces the temporary cost
+/// when a receipt fills the shortage, and it reads that cost from the line. So
+/// the line of a short depletion records the temporary cost, and any other line
+/// records the average for display.
+///
+/// value_sum is negative in a short pool. With stock on hand, it is negative only
+/// until the engine makes the earlier costs final. No quantity costs less than
+/// zero, so the share stops at zero (trx_line also CHECKs unit_cost >= 0).
 const WAC_DEPLETE: &str = "\
 WITH mv AS ( \
-  UPDATE pool_state ps \
+  INSERT INTO pool_state AS ps (pool_id, layer_id, qty, unit_cost, value_sum) \
+  VALUES ($1, 0, 0 - $2, GREATEST(COALESCE($9, $10, 0), 0), \
+          (0 - $2::numeric * GREATEST(COALESCE($9, $10, 0), 0))::bigint) \
+  ON CONFLICT (pool_id, layer_id) DO UPDATE \
      SET qty       = ps.qty - $2, \
-         value_sum = ps.value_sum - GREATEST(banker_div(ps.value_sum::numeric * $2::numeric, ps.qty), 0), \
-         unit_cost = CASE WHEN ps.qty - $2 > 0 \
+         value_sum = CASE WHEN ps.qty >= $2 \
+                          THEN ps.value_sum - GREATEST(banker_div(ps.value_sum::numeric * $2::numeric, ps.qty), 0) \
+                          ELSE (ps.value_sum::numeric \
+                                - CASE WHEN ps.qty > 0 THEN GREATEST(ps.value_sum, 0) ELSE 0 END \
+                                - ($2 - GREATEST(ps.qty, 0))::numeric \
+                                  * GREATEST(COALESCE($9, ps.unit_cost), 0))::bigint END, \
+         unit_cost = CASE WHEN ps.qty > $2 \
                           THEN banker_div(ps.value_sum::numeric \
                                           - GREATEST(banker_div(ps.value_sum::numeric * $2::numeric, ps.qty), 0)::numeric, \
                                           ps.qty - $2) \
                           ELSE ps.unit_cost END \
-   WHERE ps.pool_id = $1 AND ps.layer_id = 0 AND ps.qty - $2 >= 0 \
-  RETURNING GREATEST(old.unit_cost, 0) AS average, old.value_sum - new.value_sum AS amount \
+  RETURNING GREATEST(CASE WHEN old.qty >= $2 THEN old.unit_cost \
+                          ELSE COALESCE($9, old.unit_cost, $10, 0) END, 0) AS observed, \
+            COALESCE(old.value_sum, 0) - new.value_sum AS amount \
 ), \
 ins_tl AS ( \
   INSERT INTO trx_line (trx_id, pool_id, line_type, source_id, qty, unit_cost, source_trx_line_id, posted_at) \
-  SELECT $3, $1, $4::line_type, $5, 0 - $2, mv.average, NULL::bigint, $6::timestamptz FROM mv \
+  SELECT $3, $1, $4::line_type, $5, 0 - $2, mv.observed, NULL::bigint, $6::timestamptz FROM mv \
   RETURNING id \
 ), \
 ins_pl AS ( \
@@ -205,8 +222,7 @@ ins_tl AS ( \
 ) \
 SELECT id FROM ins_tl";
 
-/// Run a kept-plan CTE and read back the single trx_line.id (`None` when the
-/// primary SELECT returns no rows — the WAC depletion gate-fail signal).
+/// Run a kept-plan CTE and read back the single trx_line.id.
 fn run_cte(
     slot: &'static LocalKey<RefCell<Option<OwnedPreparedStatement>>>,
     sql: &str,
@@ -274,8 +290,10 @@ pub(crate) fn wac_deplete(
     posted_at_rfc3339: &str,
     debit: i64,
     credit: i64,
+    basis_cost: Option<i64>,
+    standard_cost: Option<i64>,
 ) -> Result<Option<i64>, pgrx::spi::Error> {
-    let args: [DatumWithOid<'_>; 8] = [
+    let args: [DatumWithOid<'_>; 10] = [
         pool_id.into(),
         abs_qty.into(),
         trx_id.into(),
@@ -284,11 +302,13 @@ pub(crate) fn wac_deplete(
         posted_at_rfc3339.to_string().into(),
         debit.into(),
         credit.into(),
+        basis_cost.into(),
+        standard_cost.into(),
     ];
     run_cte(
         &PLAN_WAC_DEPLETE,
         WAC_DEPLETE,
-        &pgrx::oids_of![Int8, Int8, Int8, Text, Int8, Text, Int8, Int8],
+        &pgrx::oids_of![Int8, Int8, Int8, Text, Int8, Text, Int8, Int8, Int8, Int8],
         &args,
     )
 }

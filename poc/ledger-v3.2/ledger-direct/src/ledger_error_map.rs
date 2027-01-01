@@ -4,9 +4,8 @@
 //! SQLSTATE surfaces to the client.
 //!
 //! SQLSTATE assignment:
-//!   InsufficientInventory  → INTEGRITY_CONSTRAINT_VIOLATION (23000) — a
-//!     strict-method depletion (WAC/STD/specific) exceeds on-hand; the
-//!     commutative WAC gate raises the same SQLSTATE from submit.rs.
+//!   SpecificUnitMissing    → INTEGRITY_CONSTRAINT_VIOLATION (23000) — a
+//!     depletion of a specific pool that holds no unit (§3.4).
 //!   MethodMismatch         → DATA_EXCEPTION (22000) — a FIFO/LIFO pool reached
 //!     plan_apply; their costing belongs to the recalc engine (dispatch bug).
 //!   UnknownPool            → UNDEFINED_OBJECT (42704) — line references a pool
@@ -19,8 +18,10 @@
 //!     actual != standard but the pool's posting_account_map.variance_acct is NULL (§3.3).
 //!   SpecificPoolOccupied   → INTEGRITY_CONSTRAINT_VIOLATION (23000) — a second
 //!     receipt to a specific pool that already holds a unit; K=1 (§3.4).
-//!   SpecificPartialDepletion → INTEGRITY_CONSTRAINT_VIOLATION (23000) — a
-//!     depletion for less than a specific pool's whole layer (§3.4).
+//!     The staging drain reads 23000 as "not yet" and tries the entry again.
+//!     Only these two errors can use it.
+//!   SpecificQtyMismatch    → INVALID_PARAMETER_VALUE (22023) — a depletion for
+//!     another quantity than a specific pool's whole layer (§3.4).
 //!   Overflow               → NUMERIC_VALUE_OUT_OF_RANGE (22003) — BIGINT
 //!     arithmetic overflowed during plan math (§3.0).
 //!
@@ -33,14 +34,13 @@ use pgrx::prelude::*;
 pub fn raise_ledger_error(err: LedgerError) {
     let msg = err.to_string();
     match err {
-        LedgerError::InsufficientInventory { .. } => {
+        LedgerError::SpecificUnitMissing { .. } => {
             ereport!(
                 ERROR,
                 PgSqlErrorCode::ERRCODE_INTEGRITY_CONSTRAINT_VIOLATION,
                 msg,
-                "Strict methods (WAC/STD/specific) gate depletions on on-hand qty. \
-                 Reduce the qty, receive more inventory first, or use an alt-C \
-                 FIFO/LIFO pool if negative-on-hand recording is intended."
+                "Only the receipt of a specific unit has its cost. Submit the receipt \
+                 first, or send this entry through ledger_inbox, where it waits."
             );
         }
         LedgerError::MethodMismatch { .. } => {
@@ -98,10 +98,10 @@ pub fn raise_ledger_error(err: LedgerError) {
                  before re-stocking, or use a distinct identity_key (a separate pool)."
             );
         }
-        LedgerError::SpecificPartialDepletion { .. } => {
+        LedgerError::SpecificQtyMismatch { .. } => {
             ereport!(
                 ERROR,
-                PgSqlErrorCode::ERRCODE_INTEGRITY_CONSTRAINT_VIOLATION,
+                PgSqlErrorCode::ERRCODE_INVALID_PARAMETER_VALUE,
                 msg,
                 "A specific-method layer is consumed whole. Deplete the full layer \
                  qty, or track each unit in its own pool."

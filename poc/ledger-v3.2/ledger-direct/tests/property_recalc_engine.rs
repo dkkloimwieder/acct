@@ -147,20 +147,14 @@ async fn run_case(pool: &PgPool, n_pools: usize, range: &str, ops: &[Op]) {
             }
             Op::Deplete { pool_idx, ts_idx, qty } => {
                 let pid = (pool_idx + 1) as i64;
-                // wac and std keep a strict hot-path gate; a rejected depletion is
-                // that path's contract, not this test's subject.
-                let res = sqlx::query_scalar::<_, i64>(
-                    "SELECT ledger_submit_trx($1, $2, $3, $4::jsonb)",
+                submit_at(
+                    pool,
+                    "inv_adjustment",
+                    source_id,
+                    TS_GRID[ts_idx],
+                    json!([line(pid, "inv_adjustment_line", -qty, 0)]),
                 )
-                .bind("inv_adjustment")
-                .bind(source_id)
-                .bind(TS_GRID[ts_idx])
-                .bind(json!([line(pid, "inv_adjustment_line", -qty, 0)]))
-                .fetch_one(pool)
                 .await;
-                if let Err(e) = res {
-                    assert_eq!(sqlstate(&e), "23000", "only the strict qty gate may reject");
-                }
             }
             Op::Adjust { ts_idx, value } => {
                 if n_pools >= 3 && range != "moving" && value != 0 {

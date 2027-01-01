@@ -1,7 +1,8 @@
 # Order in the staging queue: research and options
 
-Status: decision 1 waits for the owner. Options 2A and 3A are assumptions, because the owner did not answer those
-questions. No code changed.
+Status: 1A and 2A are built (`acct-zrju.3`). See `design-v3.2.md` sections 3.1 and 3.3. The owner decided 1A earlier, in
+Q3b and in the rules for negative stock. Options 2A and 3A are assumptions, because the owner did not answer those
+questions. 3A is not built (`acct-1vur.18`). The problem below describes the code before this change.
 Tasks: `acct-zrju.3`, and `acct-1vur.18` for the closed period.
 
 ## The problem
@@ -41,7 +42,7 @@ already accepted.
 ## What is already decided
 
 - Convergence decision Q3b (2026-08-07): "The ledger flags negative inventory; it never rejects on quantity." The WAC,
-  STD and specific methods do not follow it yet. `acct-gtp7.3` holds that work.
+  STD and specific methods did not follow it.
 - Owner decision of 2027-01-01 (`acct-1vur.14`): a receipt fills open shortages first, and a period cannot close with
   negative stock.
 - WAC costs are estimates until the recalculation engine makes them final (`acct-1vur.16`). The engine already has the

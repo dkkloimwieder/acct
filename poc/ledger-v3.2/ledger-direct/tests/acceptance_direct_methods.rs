@@ -1,6 +1,6 @@
 //! Acceptance tests for `ledger_submit_trx` per-method dispatch (design-v3.2
-//! §3/§4): WAC via the SPIKE-B commutative CTEs (strict, gated, posts GL),
-//! FIFO/LIFO via alt-C appends (unconditional, flagged negatives, no GL),
+//! §3/§4): WAC via the SPIKE-B commutative CTEs (posts GL),
+//! FIFO/LIFO via alt-C appends (no GL), a depletion beyond the stock for each,
 //! STD/specific via the ledger-core path (variance leg, K=1 layers), plus the
 //! wire-contract failure modes and the multi-line mixed dispatch.
 
@@ -14,7 +14,7 @@ use serde_json::json;
 async fn direct_methods() {
     let pool = connect_pool().await;
 
-    // ── WAC: strict aggregate via the commutative CTEs ──────────────────
+    // ── WAC: aggregate via the commutative CTEs ────────────────────────
     reset_state(&pool).await;
     let f = seed_fixture(&pool, "wac", "running_avg").await;
 
@@ -58,26 +58,30 @@ async fn direct_methods() {
     assert_eq!((amt, deb, cred), (250, ADJ_ACCT, INV_ACCT), "depletion posting swaps pair");
     assert_eq!(tl_uc, 62, "depletion records the pre-update running average");
 
-    // Gate: depleting more than on-hand raises 23000 and writes NOTHING.
-    let trx_before = count(&pool, "SELECT count(*) FROM trx").await;
-    let err = submit(
-        &pool,
-        "inv_adjustment",
-        4,
-        json!([line(f.pool_id, "inv_adjustment_line", -100, 0)]),
-    )
-    .await
-    .expect_err("wac overdraw must raise");
-    assert_eq!(sqlstate(&err), "23000", "insufficient inventory SQLSTATE");
-    assert_eq!(count(&pool, "SELECT count(*) FROM trx").await, trx_before, "nothing written");
-    assert_eq!(aggregate(&pool, f.pool_id).await, Some((36, 62, 2250)), "aggregate untouched");
-
     // The issue that empties the pool posts all the value that is left.
     submit(&pool, "inv_adjustment", 5, json!([line(f.pool_id, "inv_adjustment_line", -36, 0)]))
         .await
         .expect("wac issue of the whole pool");
     assert_eq!(aggregate(&pool, f.pool_id).await, Some((0, 62, 0)), "emptied pool");
     assert_eq!(inventory_balance(&pool).await, 0, "no value stays in the inventory account");
+
+    // A pool without stock takes a depletion, at the last average: 3 * 62.
+    submit(&pool, "inv_adjustment", 6, json!([line(f.pool_id, "inv_adjustment_line", -3, 0)]))
+        .await
+        .expect("wac depletion without stock");
+    assert_eq!(aggregate(&pool, f.pool_id).await, Some((-3, 62, -186)), "short pool");
+    assert_eq!(inventory_balance(&pool).await, -186, "the account follows the pool");
+    let short: Vec<(i64, i64, i64)> =
+        sqlx::query_as("SELECT pool_id, qty, value_sum FROM negative_pools")
+            .fetch_all(&pool)
+            .await
+            .unwrap();
+    assert_eq!(short, vec![(f.pool_id, -3, -186)], "the view shows the shortage");
+    // A receipt that does not fill the whole shortage keeps the last average.
+    submit(&pool, "po_receipt", 7, json!([line(f.pool_id, "po_receipt_line", 1, 10)]))
+        .await
+        .expect("wac receipt into a short pool");
+    assert_eq!(aggregate(&pool, f.pool_id).await, Some((-2, 62, -176)), "pool stays short");
 
     // 4@1 and 6@2 hold 16. Issue 9 posts 14, and the last unit carries the other 2.
     reset_state(&pool).await;
@@ -110,7 +114,7 @@ async fn direct_methods() {
     .await;
     assert_eq!(mismatches, 0, "posted_at denorm");
 
-    // ── FIFO: alt-C append — no GL, no gate, flagged negatives ─────────
+    // ── FIFO: alt-C append — no GL ──────────────────────────── ─────────
     reset_state(&pool).await;
     let f = seed_fixture(&pool, "fifo", "running_avg").await;
 
@@ -307,20 +311,15 @@ async fn direct_methods() {
     .unwrap();
     assert_eq!((deb, cred), (AP_ACCT, VAR_ACCT), "favorable variance flips");
 
-    // Depletion at standard; gate holds.
+    // Depletion at standard, also beyond the stock.
     submit(&pool, "inv_adjustment", 32, json!([line(f.pool_id, "inv_adjustment_line", -4, 0)]))
         .await
         .expect("std deplete");
     assert_eq!(aggregate(&pool, f.pool_id).await, Some((16, 50, 800)), "std deplete");
-    let err = submit(
-        &pool,
-        "inv_adjustment",
-        33,
-        json!([line(f.pool_id, "inv_adjustment_line", -100, 0)]),
-    )
-    .await
-    .expect_err("std overdraw must raise");
-    assert_eq!(sqlstate(&err), "23000");
+    submit(&pool, "inv_adjustment", 33, json!([line(f.pool_id, "inv_adjustment_line", -100, 0)]))
+        .await
+        .expect("std depletion beyond the stock");
+    assert_eq!(aggregate(&pool, f.pool_id).await, Some((-84, 50, -4200)), "short std pool");
 
     // Variance needed but variance_acct NULL fails loud.
     sqlx::query("UPDATE posting_account_map SET variance_acct = NULL WHERE sku_id = $1")

@@ -1,33 +1,32 @@
 //! Property test for `ledger_submit_trx` (acct-1cer convention).
 //!
 //! Each case picks a random method (wac / fifo / lifo / std) and a random
-//! receipt/depletion mix, tracks the expected strict-gate outcomes Rust-side,
-//! and checks the v3.2 invariants after the workload:
+//! receipt/depletion mix, replays it Rust-side, and checks the v3.2 invariants after the workload:
 //!
 //!   I1  every trx has ≥ 1 trx_line (one submission per op; failures roll the
 //!       whole submission back, so trx count == successful ops)
 //!   I2  posting amounts — the payables account has exactly the value of the
-//!       receipts, a std line posts |qty| × standard cost, and a wac issue posts
-//!       its share of the pool value, value × issue qty / pool qty, so the
-//!       amounts equal an independent replay
+//!       receipts, a std line posts |qty| × standard cost, and a wac depletion
+//!       posts its share of the pool value, value × covered qty / pool qty, plus
+//!       the temporary cost of its shortage by the pool's basis, so the amounts
+//!       equal an independent replay
 //!   I3  aggregate qty == Σ signed trx_line.qty
 //!   I4  zero layer rows (these methods never materialize layers on the hot
 //!       path; layers are specific's and, later, recalc's)
 //!   I5  every trx_line has NULL source_trx_line_id
 //!   I6  trx_line.posted_at == trx.posted_at (the D1 denorm)
-//!   I7  strict-method gate: wac/std depletions beyond on-hand raise 23000 and
-//!       write nothing; the aggregate never goes negative
-//!   I8  alt-C posture: fifo/lifo depletions NEVER raise, the aggregate may go
-//!       negative, and NO posting_line exists (no hot-path cost leg)
+//!   I7  no depletion is refused: the aggregate can go negative, and
+//!       negative_pools shows exactly the short pools
+//!   I8  alt-C posture: fifo/lifo have NO posting_line (no hot-path cost leg)
 //!   I9  whenever the final aggregate qty > 0, unit_cost ==
 //!       banker_div(value_sum, qty) — the derived-average identity, checked
 //!       through the SQL banker_div itself
-//!   I10 strict methods: the inventory account balance == value_sum, so an
+//!   I10 wac/std: the inventory account balance == value_sum, so an
 //!       empty pool leaves no value in the account
 //!
 //! The random method × op mix is the class-confusion catch-net: a depletion
-//! priced off the wrong basis, a gate leaking onto the alt-C path (or vice
-//! versa), or a lost aggregate update all surface here.
+//! priced off the wrong basis, a cost leg on the alt-C path, or a lost aggregate
+//! update all surface here.
 
 mod common;
 
@@ -58,21 +57,25 @@ fn op_strategy() -> impl Strategy<Value = Op> {
     ]
 }
 
-fn case_strategy() -> impl Strategy<Value = (&'static str, Vec<Op>)> {
+fn case_strategy() -> impl Strategy<Value = (&'static str, &'static str, Vec<Op>)> {
     (
-        prop_oneof![Just("fifo"), Just("lifo"), Just("wac"), Just("std")],
+        prop_oneof![1 => Just("fifo"), 1 => Just("lifo"), 3 => Just("wac"), 1 => Just("std")],
+        prop_oneof![Just("running_avg"), Just("last_purchase"), Just("standard")],
         proptest::collection::vec(op_strategy(), 1..=MAX_OPS),
     )
 }
 
-async fn run_case(pool: &PgPool, method: &str, ops: &[Op]) {
+async fn run_case(pool: &PgPool, method: &str, basis: &str, ops: &[Op]) {
     reset_state(pool).await;
-    let f = seed_fixture(pool, method, "running_avg").await;
-    if method == "std" {
+    let f = seed_fixture(pool, method, basis).await;
+    if method == "std" || basis == "standard" {
         set_standard_cost(pool, &f, STD_COST).await;
     }
 
-    let strict = matches!(method, "wac" | "std");
+    let posts = matches!(method, "wac" | "std");
+    // The last average of a wac pool, and its last purchase cost.
+    let mut average: i64 = 0;
+    let mut last_purchase: Option<i64> = None;
     let mut expected_qty: i64 = 0;
     let mut expected_value: i64 = 0;
     let mut received: i64 = 0;
@@ -86,6 +89,10 @@ async fn run_case(pool: &PgPool, method: &str, ops: &[Op]) {
             Op::DepleteAll => Op::Deplete { qty: expected_qty },
             other => other.clone(),
         };
+        // A wac pool with stock derives its average after each entry.
+        if expected_qty > 0 {
+            average = banker_div(expected_value as i128, expected_qty);
+        }
         match op {
             Op::DepleteAll => unreachable!("resolved above"),
             Op::Receipt { qty, value } => {
@@ -100,6 +107,7 @@ async fn run_case(pool: &PgPool, method: &str, ops: &[Op]) {
                 expected_qty += qty;
                 expected_value += if method == "std" { qty * STD_COST } else { value };
                 received += value;
+                last_purchase = Some(banker_div(value as i128, qty));
                 successes += 1;
             }
             Op::Deplete { qty } => {
@@ -110,25 +118,24 @@ async fn run_case(pool: &PgPool, method: &str, ops: &[Op]) {
                     json!([line(f.pool_id, "inv_adjustment_line", -qty, 0)]),
                 )
                 .await;
-                if strict && qty > expected_qty {
-                    // I7: the gate rejects with 23000 and writes nothing.
-                    let err = res.expect_err(&format!(
-                        "strict overdraw must raise ({method}, op {i}, qty {qty} > {expected_qty})"
-                    ));
-                    assert_eq!(sqlstate(&err), "23000", "gate SQLSTATE ({method}, op {i})");
-                } else {
-                    // I8 for fifo/lifo: never raises; strict in-bounds succeeds.
-                    res.unwrap_or_else(|e| {
-                        panic!("depletion must succeed ({method}, op {i}): {e}")
-                    });
-                    if strict {
-                        let amount = banker_div(expected_value as i128 * qty as i128, expected_qty);
-                        expected_issues.push(amount);
-                        expected_value -= amount;
-                    }
-                    expected_qty -= qty;
-                    successes += 1;
+                res.unwrap_or_else(|e| panic!("depletion must succeed ({method}, op {i}): {e}"));
+                if posts {
+                    let covered = qty.min(expected_qty).max(0);
+                    let share = match covered {
+                        0 => 0,
+                        n => banker_div(expected_value as i128 * n as i128, expected_qty).max(0),
+                    };
+                    let temporary = match (method, basis) {
+                        ("std", _) | (_, "standard") => STD_COST,
+                        (_, "last_purchase") => last_purchase.unwrap_or(average),
+                        _ => average.max(0),
+                    };
+                    let amount = share + (qty - covered) * temporary;
+                    expected_issues.push(amount);
+                    expected_value -= amount;
                 }
+                expected_qty -= qty;
+                successes += 1;
             }
         }
     }
@@ -150,11 +157,21 @@ async fn run_case(pool: &PgPool, method: &str, ops: &[Op]) {
     let agg_qty = agg.map(|(q, _, _)| q).unwrap_or(0);
     assert_eq!(agg_qty, signed_sum, "I3 aggregate == signed line sum");
     assert_eq!(agg_qty, expected_qty, "I3 aggregate == tracked expectation");
+    if method == "wac" && basis == "running_avg" {
+        if expected_qty > 0 {
+            average = banker_div(expected_value as i128, expected_qty);
+        }
+        assert_eq!(agg.map_or(0, |(_, c, _)| c), average, "I3 last average");
+    }
 
-    // I7 / I8 — strictness vs flagged-negative posture.
-    if strict {
-        assert!(agg_qty >= 0, "I7 strict aggregate never negative");
-    } else {
+    // I7 / I8 — the shortage is visible, and alt-C posts nothing.
+    let short: Vec<(i64, i64)> = sqlx::query_as("SELECT pool_id, qty FROM negative_pools")
+        .fetch_all(pool)
+        .await
+        .unwrap();
+    let expected_short = if agg_qty < 0 { vec![(f.pool_id, agg_qty)] } else { vec![] };
+    assert_eq!(short, expected_short, "I7 negative_pools");
+    if !posts {
         assert_eq!(
             count(pool, "SELECT count(*) FROM posting_line").await,
             0,
@@ -172,7 +189,7 @@ async fn run_case(pool: &PgPool, method: &str, ops: &[Op]) {
     .fetch_one(pool)
     .await
     .unwrap();
-    assert_eq!(payable, if strict { received } else { 0 }, "I2 receipts ({method})");
+    assert_eq!(payable, if posts { received } else { 0 }, "I2 receipts ({method})");
     let issues: Vec<i64> = sqlx::query_scalar(
         "SELECT amount FROM posting_line WHERE event_type = 'inventory_depletion' ORDER BY id",
     )
@@ -182,7 +199,7 @@ async fn run_case(pool: &PgPool, method: &str, ops: &[Op]) {
     assert_eq!(issues, expected_issues, "I2 issue amounts ({method})");
 
     // I10 — the journal and the pool agree on the value.
-    if strict {
+    if posts {
         let value_sum = agg.map(|(_, _, v)| v).unwrap_or(0);
         assert_eq!(value_sum, expected_value, "I10 value_sum == replay ({method})");
         assert_eq!(inventory_balance(pool).await, value_sum, "I10 account == value_sum ({method})");
@@ -239,9 +256,9 @@ async fn invariants_hold_across_random_submissions() {
     let strategy = case_strategy();
 
     for case_no in 0..cases {
-        let (method, ops) =
+        let (method, basis, ops) =
             strategy.new_tree(&mut runner).expect("generate case").current();
-        println!("case {case_no}: method={method} ops={ops:?}");
-        run_case(&pool, method, &ops).await;
+        println!("case {case_no}: method={method} basis={basis} ops={ops:?}");
+        run_case(&pool, method, basis, &ops).await;
     }
 }

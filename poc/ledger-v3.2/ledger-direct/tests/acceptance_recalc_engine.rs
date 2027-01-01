@@ -739,3 +739,43 @@ async fn an_emptied_pool_keeps_its_corrections() {
 
     drop_feed_slot(&pool).await;
 }
+
+/// An average cost pool has 2 units worth 20, and 5 units leave. The 3 units
+/// without stock get a temporary cost by the basis of the pool. The next receipt
+/// replaces it, and the engine posts the difference.
+#[tokio::test]
+#[ignore = "needs running poc_v3_2 with ledger_direct installed"]
+async fn a_receipt_replaces_the_temporary_cost_of_an_average_cost_shortage() {
+    let pool = connect_pool().await;
+    for (basis, temporary) in [("running_avg", 10), ("last_purchase", 12), ("standard", 15)] {
+        reset_state(&pool).await;
+        let f = seed_fixture(&pool, "wac", basis).await;
+        set_standard_cost(&pool, &f, 15).await;
+        receipt_at(&pool, f.pool_id, 1, T09, 1, 8).await;
+        receipt_at(&pool, f.pool_id, 2, T10, 1, 12).await;
+        let out = deplete_at(&pool, f.pool_id, 3, T11, 5).await;
+        let posted = -(20 + 3 * temporary);
+        assert_eq!(aggregate(&pool, f.pool_id).await.unwrap().2, 20 + posted, "{basis}");
+
+        mark_dirty(&pool, f.pool_id).await;
+        drain_recalc(&pool).await;
+        assert_eq!(open_shortage(&pool, f.pool_id).await, (3, 3 * temporary), "{basis}");
+
+        // 10 units for 120: 3 fill the shortage for 36, and 7 worth 84 stay.
+        receipt_at(&pool, f.pool_id, 4, T12, 10, 12).await;
+        mark_dirty(&pool, f.pool_id).await;
+        drain_recalc(&pool).await;
+        let (qty, average, value) = aggregate(&pool, f.pool_id).await.unwrap();
+        assert_eq!((qty, average, value), (7, 12, 84), "{basis}");
+        assert_eq!(inventory_balance(&pool).await, 84, "{basis}");
+        let cost = count(
+            &pool,
+            &format!(
+                "SELECT authoritative_value FROM cost_settlement \
+                  WHERE depletion_trx_line_id = {out} ORDER BY recalc_generation DESC LIMIT 1"
+            ),
+        )
+        .await;
+        assert_eq!(cost, 56, "{basis}");
+    }
+}

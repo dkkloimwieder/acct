@@ -131,20 +131,14 @@ fn deplete(
         .and_then(|rows| rows.iter().filter(|r| r.layer_id > 0).min_by_key(|r| r.layer_id))
         .cloned();
 
-    let layer = match layer {
-        Some(l) if l.qty >= qty_to_deplete => l,
-        _ => {
-            let available = layer.as_ref().map(|l| l.qty).unwrap_or(0);
-            return Err(LedgerError::InsufficientInventory {
-                pool_id: line.pool_id,
-                requested: qty_to_deplete,
-                available,
-            });
-        }
+    let Some(layer) = layer else {
+        return Err(LedgerError::SpecificUnitMissing {
+            pool_id: line.pool_id,
+            requested: qty_to_deplete,
+        });
     };
-
     if layer.qty != qty_to_deplete {
-        return Err(LedgerError::SpecificPartialDepletion {
+        return Err(LedgerError::SpecificQtyMismatch {
             pool_id: line.pool_id,
             requested: qty_to_deplete,
             layer_qty: layer.qty,
@@ -180,7 +174,7 @@ fn deplete(
     });
 
     // In-memory: remove the consumed layer, update aggregate, so a second
-    // depletion in the same submission finds nothing -> InsufficientInventory.
+    // depletion in the same submission finds nothing -> SpecificUnitMissing.
     if let Some(rows) = snapshot.pools.get_mut(&line.pool_id) {
         rows.retain(|r| r.layer_id != layer.layer_id);
     }

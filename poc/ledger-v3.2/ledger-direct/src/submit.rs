@@ -508,32 +508,19 @@ fn dispatch_cte_line(line: &TrxLineRequest, cfg: &PoolCfg, trx_id: i64, posted_a
         }
         (PoolMethod::Wac, false) => {
             let (rcv_debit, rcv_credit) = accounts.pair_for(line.line_type);
-            let abs_qty = abs_qty(line);
-            match cte::wac_deplete(
+            let res = cte::wac_deplete(
                 line.pool_id,
-                abs_qty,
+                abs_qty(line),
                 trx_id,
                 lt,
                 line.source_id,
                 posted_at_txt,
                 rcv_credit,
                 rcv_debit,
-            ) {
-                Ok(Some(_)) => {}
-                // Empty RETURNING == the qty gate (qty - Δ >= 0) failed, or the
-                // pool has no aggregate row yet. Strict methods reject.
-                Ok(None) => bail(
-                    PgSqlErrorCode::ERRCODE_INTEGRITY_CONSTRAINT_VIOLATION,
-                    format!(
-                        "insufficient inventory: pool={} requested={abs_qty}",
-                        line.pool_id
-                    ),
-                ),
-                Err(e) => bail(
-                    PgSqlErrorCode::ERRCODE_INTERNAL_ERROR,
-                    format!("ledger_submit_trx: wac depletion failed: {e}"),
-                ),
-            }
+                basis_cost(line.pool_id, cfg),
+                cfg.standard_cost,
+            );
+            expect_row(res, "wac depletion", line.pool_id);
         }
         (PoolMethod::Fifo | PoolMethod::Lifo, true) => {
             let value = receipt_value();
@@ -551,29 +538,10 @@ fn dispatch_cte_line(line: &TrxLineRequest, cfg: &PoolCfg, trx_id: i64, posted_a
             expect_row(res, "fifo/lifo receipt", line.pool_id);
         }
         (PoolMethod::Fifo | PoolMethod::Lifo, false) => {
-            // Observed-cost basis (pool.provisional_basis). None means the
-            // pre-update aggregate average, which the statement reads itself:
-            // the running_avg basis, and a pool with no purchase yet.
-            let basis_cost: Option<i64> = match cfg.basis {
-                ProvisionalBasis::RunningAvg => None,
-                ProvisionalBasis::LastPurchase => last_purchase_cost(line.pool_id),
-                ProvisionalBasis::Standard => match cfg.standard_cost {
-                    Some(c) => Some(c),
-                    None => {
-                        ledger_error_map::raise_ledger_error(
-                            ledger_core::LedgerError::MissingStandardCost {
-                                sku_id: cfg.sku_id,
-                                location_id: cfg.location_id,
-                            },
-                        );
-                        unreachable!()
-                    }
-                },
-            };
             let res = cte::fl_deplete(
                 line.pool_id,
                 abs_qty(line),
-                basis_cost,
+                basis_cost(line.pool_id, cfg),
                 cfg.standard_cost,
                 trx_id,
                 lt,
@@ -583,6 +551,26 @@ fn dispatch_cte_line(line: &TrxLineRequest, cfg: &PoolCfg, trx_id: i64, posted_a
             expect_row(res, "fifo/lifo depletion", line.pool_id);
         }
         (PoolMethod::Std | PoolMethod::Specific, _) => unreachable!("core methods filtered out"),
+    }
+}
+
+/// The cost of a quantity without stock, by `pool.provisional_basis`. None means the
+/// average before the depletion, which the statement reads itself: the running_avg
+/// basis, and a pool with no purchase yet.
+fn basis_cost(pool_id: i64, cfg: &PoolCfg) -> Option<i64> {
+    match cfg.basis {
+        ProvisionalBasis::RunningAvg => None,
+        ProvisionalBasis::LastPurchase => last_purchase_cost(pool_id),
+        ProvisionalBasis::Standard => match cfg.standard_cost {
+            Some(c) => Some(c),
+            None => {
+                ledger_error_map::raise_ledger_error(ledger_core::LedgerError::MissingStandardCost {
+                    sku_id: cfg.sku_id,
+                    location_id: cfg.location_id,
+                });
+                unreachable!()
+            }
+        },
     }
 }
 

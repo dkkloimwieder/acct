@@ -7,9 +7,9 @@
 //! A late entry has later standard costs (`snapshot.later_standards_of`). It also
 //! posts `qty * (new - old)` on the start of each one (design-v3.2 §5.1e).
 //!
-//! STD maintains an aggregate row (`layer_id = 0`) for qty tracking; depletions
-//! gate synchronously on available qty (strict methods keep their gate,
-//! design-v3.2 §3). The aggregate's unit_cost is the newest standard cost.
+//! STD maintains an aggregate row (`layer_id = 0`) for qty tracking. A depletion
+//! can make it negative: its cost does not depend on the stock. The aggregate's
+//! unit_cost is the newest standard cost.
 //!
 //! File named `standard` (not `std`) to avoid `mod std` shadowing `::std`.
 
@@ -197,14 +197,9 @@ fn deplete(
         .qty
         .checked_abs()
         .ok_or_else(|| overflow(format!("std deplete qty.abs() on pool {}", line.pool_id)))?;
-    if old_qty < qty_to_deplete {
-        return Err(LedgerError::InsufficientInventory {
-            pool_id: line.pool_id,
-            requested: qty_to_deplete,
-            available: old_qty,
-        });
-    }
-    let new_qty = old_qty - qty_to_deplete;
+    let new_qty = old_qty
+        .checked_sub(qty_to_deplete)
+        .ok_or_else(|| overflow(format!("std deplete qty on pool {}", line.pool_id)))?;
 
     let trx_line_idx = result.trx_lines.len();
     result.trx_lines.push(TrxLineOutput {

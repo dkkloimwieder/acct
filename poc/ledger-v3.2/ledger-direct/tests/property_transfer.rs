@@ -110,7 +110,7 @@ async fn apply(
         Op::Issue { pool: p, day, qty } => {
             let line = line(p, "inv_adjustment_line", -qty, 0);
             let res = submit_line(pool, "inv_adjustment", id, &stamp(day, op_no), line).await;
-            allow(res, &["23000", "55000"], "issue");
+            allow(res, &["55000"], "issue");
         }
         Op::Adjust { pool: p, day, value } => {
             if value != 0 && case.method == "wac" {
@@ -120,7 +120,7 @@ async fn apply(
         }
         Op::Ship { pool: p, day, qty } => {
             let res = ship_at(pool, p, id, &stamp(day, op_no), qty).await;
-            if let Some(line) = allow(res, &["23000", "55000"], "shipment") {
+            if let Some(line) = allow(res, &["55000"], "shipment") {
                 case.shipments.push(Shipment { line, from: p, day, open: qty });
             }
         }
@@ -140,7 +140,7 @@ async fn apply(
             }
         }
         Op::Return { from, to, day, later, qty } => {
-            let errors = ["23000", "55000"];
+            let errors = ["55000"];
             let back = (to, from, day + later, qty / 2 + 1, id + 100_000);
             for (from, to, day, qty, id) in [(from, to, day, qty, id), back] {
                 let out = ship_at(pool, from, id, &stamp(day, op_no), qty).await;
