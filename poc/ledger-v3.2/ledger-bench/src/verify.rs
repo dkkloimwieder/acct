@@ -17,7 +17,8 @@
 //!   V5  structural integrity  every trx has ≥1 line; FL physical lines post
 //!                             no hot-path GL; wac physical lines post
 //!                             exactly one; engine/sweep output
-//!                             (cost_adjustment_line) posts exactly one
+//!                             (cost_adjustment_line) posts exactly one,
+//!                             and a correction has the date of its issue
 //!   V6  intent                acked submissions == recorded trx (no silent
 //!                             drop, no phantom), when the driver supplies
 //!                             its counts
@@ -454,6 +455,17 @@ pub async fn run_verify(
     .await?;
     if adj_bad != 0 {
         report.fail(format!("V5: {adj_bad} cost_adjustment_lines without exactly one posting"));
+    }
+    let misdated: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM posting_line pl \
+           JOIN trx_line tl ON tl.id = pl.trx_line_id \
+           JOIN trx_line issue ON issue.id = tl.source_trx_line_id \
+          WHERE pl.event_type = 'cost_adjustment' AND pl.posted_at <> issue.posted_at",
+    )
+    .fetch_one(pool)
+    .await?;
+    if misdated != 0 {
+        report.fail(format!("V5: {misdated} corrections not dated on their issue"));
     }
 
     // V6 — intent: acked == recorded.

@@ -228,9 +228,10 @@ async fn frontier_tracks_the_greatest_closed_end_date() {
         .expect("first instant above the frontier");
 }
 
-/// The engine's own `cost_adjustment_line` output stays exempt: it is stamped
-/// `posted_at = now()` and excluded from replay, and the close's residue
-/// sweep must be able to post it while the period is being finalized.
+/// The engine's own `cost_adjustment_line` rows stay exempt: they carry the
+/// time of the run and are excluded from replay, and the close's residue sweep
+/// must be able to post them while the period is being finalized. Their journal
+/// rows are not exempt: no correction can be dated at or before the frontier.
 #[tokio::test]
 #[ignore = "needs running poc_v3_2 with ledger_direct installed"]
 async fn adjustment_lines_stay_exempt_from_the_frontier() {
@@ -259,6 +260,32 @@ async fn adjustment_lines_stay_exempt_from_the_frontier() {
 
     // A post-close settle on the same pool still posts its own adjustments.
     settle_pool(&pool, f.pool_id).await;
+
+    // The journal date itself is guarded, also for a date no period covers.
+    for (posted_at, admitted) in [
+        (T11, false),
+        ("2026-07-11T23:59:59.999999+00:00", false),
+        ("2001-01-01T00:00:00+00:00", false),
+        ("2026-07-12T00:00:00+00:00", true),
+    ] {
+        let res = sqlx::query(
+            "INSERT INTO posting_line \
+                    (trx_line_id, event_type, amount, debit_account, credit_account, posted_at) \
+             SELECT trx_line_id, event_type, amount, debit_account, credit_account, $1::timestamptz \
+               FROM posting_line WHERE event_type = 'cost_adjustment' ORDER BY id LIMIT 1",
+        )
+        .bind(posted_at)
+        .execute(&pool)
+        .await;
+        match res {
+            Ok(_) => assert!(admitted, "{posted_at} must reject"),
+            Err(e) => {
+                assert!(!admitted, "{posted_at} must be admitted: {e}");
+                assert_eq!(sqlstate(&e), "55000");
+                assert!(e.to_string().contains("PeriodClosed:"), "{e}");
+            }
+        }
+    }
 }
 
 /// A dedicated session connection + its backend pid (for lock-wait polling).

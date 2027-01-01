@@ -262,6 +262,22 @@ pub async fn inventory_balance(pool: &PgPool) -> i64 {
     .await
 }
 
+/// Cost corrections whose journal row does not carry the date of the corrected
+/// issue, or whose line does not carry the time of the run. The fixtures never
+/// date an issue within a day of the run.
+pub async fn misdated_corrections(pool: &PgPool) -> i64 {
+    count(
+        pool,
+        "SELECT count(*) FROM posting_line pl \
+           JOIN trx_line tl ON tl.id = pl.trx_line_id \
+           JOIN trx_line issue ON issue.id = tl.source_trx_line_id \
+          WHERE pl.event_type = 'cost_adjustment' \
+            AND (pl.posted_at <> issue.posted_at \
+                 OR abs(extract(epoch FROM tl.posted_at - pl.created_at)) > 60)",
+    )
+    .await
+}
+
 // ── Recalc-engine helpers (feed loop + ledger_recalc_step) ──────────────────
 
 pub const SLOT: &str = "ledger_feed";

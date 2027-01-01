@@ -1,7 +1,7 @@
 # design-v3.2: cost-ledger spec-of-record — the surviving architecture
 
 > **Status: spec-of-record.** This describes the v3.2 costing plane **as built** on `main` through
-> migration `0032` (see §2 for the migration high-water mark) and the `acct-1vur` hardening lane. It is
+> migration `0033` (see §2 for the migration high-water mark) and the `acct-1vur` hardening lane. It is
 > the authoritative description of the costing plane; the code is the implementation of this document,
 > not the other way round. Authoring work item: `acct-476a.1`.
 >
@@ -9,7 +9,7 @@
 > and `acct-1vur.7` (the period-creation frontier check, §7.2) are named at their sites. The owner
 > approved 13 rules for average cost on 2027-01-01. See
 > [`average-cost-design-proposal-2027-01-01.md`](average-cost-design-proposal-2027-01-01.md). Only the
-> share-of-value rule (§3.3) is built. One valuation rule waits for an owner decision: `acct-zrju.11`
+> share-of-value rule (§3.3) and the correction dates (§3a) are built. One valuation rule waits for an owner decision: `acct-zrju.11`
 > (standard cost change on held stock).
 >
 > Decided inputs are consolidated **by reference** from design-v3.1 §16 (posture) / §17 (feed) / §18
@@ -102,6 +102,7 @@ as new migrations, never as edits.
 | `0030` | Isolation, inbox and reseed guards | Rejects `trx_line` and `cost_settlement` inserts above READ COMMITTED, rejects a non-finite `ledger_inbox.posted_at`, and adds the `feed_reseed_pending` flag. See §3a, §6.1 and §7.2 |
 | `0031` | Last-purchase basis | Adds `last_purchase` to `pool_provisional_basis`. See §3.2 |
 | `0032` | Open shortage | `pool_settlement.short_qty` and `short_value`: the shortage still open at the settled frontier. See §5.1a |
+| `0033` | Correction dates | Rejects a cost correction whose journal date is at or before the closed-period frontier. See §3a and §7.2 |
 
 Two schema properties are load-bearing rather than incidental:
 
@@ -239,10 +240,18 @@ replays rather than forward-scans), so "close to now" is not a test of correctne
 - **Deriving `posted_at` from ingestion batching.** The batch boundary is a property of the
   transport, not of the business event.
 
-**The one exception, and it is the engine's own.** Cost-adjustment transactions the engine posts are
-stamped `posted_at = now()` deliberately — never a business date — so that their own feed delivery
-cannot lower a recost floor and loop the pool. These rows are excluded from replay, from the gauges,
-and from the period guard.
+**The one exception, and it is the engine's own.** The `trx` and `trx_line` rows of a cost adjustment
+are stamped `posted_at = now()`, the time of the run, so that their own feed delivery cannot lower a
+recost floor and loop the pool. These rows are excluded from replay, from the gauges, and from the
+`trx_line` period guard.
+
+**The accounting date of a correction is on its journal row.** `posting_line.posted_at` of a correction
+is the `posted_at` of the issue that it corrects, so the cost stays in the period of the issue. The
+close sweep dates its residue in the last instant of the period that it closes, because a residue
+belongs to a pool and not to one issue. The sweep settles the pool to the head of its stream, so the
+residue also contains the rounding of next-period issues that are already in the ledger. A period report reads `posting_line.posted_at`. An audit of the
+run reads `posting_line.created_at`, or the `posted_at` of the adjustment's `trx`. `0033` rejects a
+correction dated at or before the closed-period frontier.
 
 **The mechanical guards** (`0027`). Truthfulness is unenforceable, but three things around it are, and
 the migration is mostly a *lock* rather than an addition:
@@ -275,7 +284,7 @@ a recost floor, and triggers a re-fold that emits another adjustment: a self-sus
 the root by filtering `line_type` there.
 
 **Writer audit: clean.** `ledger_submit_trx` takes `posted_at` from the caller with no fallback. Engine
-and close-sweep adjustment lines stamp `now()` by design and are excluded from replay. The bench
+and close-sweep `trx_line` rows stamp `now()` by design and are excluded from replay. The bench
 workload stamps a varying time per operation plus its deliberate backdate injector, so it exercises
 business-order ≠ commit-order rather than collapsing it. One real finding was fixed: the bench universe
 seeded `accounting_period` bounds from a session-dependent `current_date`, now pinned to
@@ -655,7 +664,7 @@ shortage value` in one statement whose `RETURNING old` yields the residue. The s
 next-period issue that is still short. That residue — banker-rounding remainder and the hot-path
 exact-empty flush — posts as a single zero-qty
 `cost_adjustment_line` + `posting_line` against `variance_acct` (NULL ⇒ `MissingVarianceAccount`, fail
-loud; §4.1). The sweep drains to head even when the period-scoped gate passed, because the residue is
+loud; §4.1), dated in the last instant of the period. The sweep drains to head even when the period-scoped gate passed, because the residue is
 only defined at full settlement.
 
 **4. Fence, re-check, stamp.** Take advisory `(32022, 0)` — the **global sentinel** every physical
@@ -671,14 +680,15 @@ in-period depletion. Nothing is rewritten at close.
 
 ### 7.2 Admission: what closed actually forbids
 
-Closed-period immutability is a **schema invariant, not API discipline** (**D13**) — five mechanisms:
-four declarative `BEFORE` trigger sets (`0017`/`0022`/`0030` on INSERT, `0023` on UPDATE/DELETE) plus
-two table constraints (`0021`), rather than checks in the entry points:
+Closed-period immutability is a **schema invariant, not API discipline** (**D13**) — six mechanisms:
+five declarative `BEFORE` trigger sets (`0017`/`0022`/`0030`/`0033` on INSERT, `0023` on UPDATE/DELETE)
+plus two table constraints (`0021`), rather than checks in the entry points:
 
 - **Coverage (`0017`).** No physical `trx_line`, and no `cost_settlement` for a depletion, may land
   inside a closed period. `cost_adjustment_line` rows are exempt: they are the engine's own output,
   stamped `now()`, excluded from replay and gauges, and their valuation invariant is keyed by the
-  *depletion's* `posted_at`, which the settlement guard covers.
+  *depletion's* `posted_at`, which the settlement guard covers. Their journal rows carry the accounting
+  date, and `0033` rejects one at or before the frontier.
 - **The monotonic frontier (`0022`).** Coverage has holes — dates before the first period, and gaps
   between periods, which `0021` deliberately permits. So admission is reframed: once any period is
   closed, **nothing physical may land at or before `max(end_date) FILTER (state = 'closed')`**,
@@ -694,6 +704,8 @@ two table constraints (`0021`), rather than checks in the entry points:
 - **Isolation (`0030`).** The guards take the sentinel lock and then read `accounting_period`, which
   needs a snapshot taken after the lock. Inserts, recalc passes and closes above READ COMMITTED are
   rejected, because their snapshot can predate a close.
+- **Correction dates (`0033`).** No journal row of a cost correction may be dated at or before the
+  frontier. See §3a.
 - **Append-only (`0023`).** `UPDATE`/`DELETE` are rejected on `trx_line`, `posting_line`,
   `cost_settlement`, `cost_layer_consumption` (`AppendOnly:`, SQLSTATE `55006`), and
   `accounting_period` transitions are confined to exactly `open → closing`, `open → closed`,

@@ -67,6 +67,7 @@ async fn fifo_full_replay_costs_links_and_posts() {
     .await
     .unwrap();
     assert_eq!(gl, vec![("cost_adjustment".into(), 495, INV_ACCT, ADJ_ACCT, d, 167)]);
+    assert_eq!(misdated_corrections(&pool).await, 0, "the journal row has the date of the issue");
     assert_eq!(
         count(&pool, "SELECT count(*) FROM trx WHERE trx_type = 'cost_adjustment'").await,
         1

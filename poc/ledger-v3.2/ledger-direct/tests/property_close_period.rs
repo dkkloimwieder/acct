@@ -34,6 +34,8 @@
 //!   C8  no negative close — while any pool of any method is below zero at
 //!       the period end, even a forced close refuses and names exactly those
 //!       pools. In-period receipts for the missing quantity let it close.
+//!   C9  journal dates — every correction has the date of its issue, and every
+//!       swept residue has the last day of the closed period
 
 mod common;
 
@@ -340,6 +342,19 @@ async fn run_case(
             "C3 conservation incl. sweep: pool {pid}"
         );
     }
+
+    // C9 — journal dates.
+    assert_eq!(misdated_corrections(pool).await, 0, "C9 correction dates");
+    let stray_residues = sqlx::query_scalar::<_, i64>(
+        "SELECT count(*) FROM posting_line pl JOIN trx_line tl ON tl.id = pl.trx_line_id \
+          WHERE tl.line_type = 'cost_adjustment_line' AND tl.qty = 0 \
+            AND (pl.posted_at AT TIME ZONE 'UTC')::date <> $1::date",
+    )
+    .bind(PERIOD_END)
+    .fetch_one(pool)
+    .await
+    .unwrap();
+    assert_eq!(stray_residues, 0, "C9 residue dates");
 
     // C4 — random backdates into the closed period reject for every method.
     for (probe_no, &(pool_idx, ts_idx)) in backdates.iter().enumerate() {

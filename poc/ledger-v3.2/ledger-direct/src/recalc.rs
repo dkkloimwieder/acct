@@ -25,10 +25,12 @@
 //!    `cost_adjustment` trx wrapping a `cost_adjustment_line` + `posting_line`
 //!    per nonzero delta `(authoritative − prior) × qty`, routed through the
 //!    depletion's own operation pair from `posting_account_map` (swapped to
-//!    depletion direction; a negative delta reverses). The adjustment trx is
-//!    stamped `posted_at = now()` — NEVER a business date — so its own feed
-//!    delivery can't lower the recost floor and loop the pool. Zero-delta
-//!    passes write nothing and do not bump the generation (D6).
+//!    depletion direction; a negative delta reverses). The journal row
+//!    carries the depletion's own `posted_at`, so the correction lands in the
+//!    period of the issue. The adjustment trx and line are stamped
+//!    `posted_at = now()`, the time of the run, so their feed delivery can't
+//!    lower the recost floor and loop the pool. Zero-delta passes write
+//!    nothing and do not bump the generation (D6).
 //! 4. **Materialize** the open layers (`pool_state.layer_id > 0`, the next
 //!    pass's checkpoint) and fold the net GL delta into the aggregate row's
 //!    `value_sum` (provisional net → authoritative net, recalc-d §6).
@@ -847,10 +849,10 @@ fn write_generation(pool_id: i64, generation: i64, pending: &[Pending]) -> usize
 
         let mut adjustments = 0usize;
         if let Some(accounts) = &accounts {
-            // One system trx wraps this pass's corrections. posted_at = now(),
-            // never a business date: its feed delivery must sort AHEAD of every
-            // settled frontier so it can only trigger a free no-op pass, not a
-            // floor-lowering loop.
+            // One system trx wraps this pass's corrections. The trx and its
+            // lines carry the time of the run: the feed delivers the lines,
+            // which must not trigger a floor-lowering loop. The accounting date
+            // is on the posting_line, which the feed does not publish.
             let trx_id: i64 = client
                 .update(
                     "INSERT INTO trx (trx_type, source_id, posted_at) \
@@ -894,7 +896,8 @@ fn write_generation(pool_id: i64, generation: i64, pending: &[Pending]) -> usize
                          ) \
                          INSERT INTO posting_line \
                                 (trx_line_id, event_type, amount, debit_account, credit_account, posted_at) \
-                         SELECT tl.id, 'cost_adjustment', $6, $7, $8, now() FROM tl \
+                         SELECT tl.id, 'cost_adjustment', $6, $7, $8, issue.posted_at \
+                           FROM tl, trx_line issue WHERE issue.id = $5 \
                          RETURNING id",
                         None,
                         &[

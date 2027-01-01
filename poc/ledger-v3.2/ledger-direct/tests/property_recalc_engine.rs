@@ -44,6 +44,8 @@
 //!       (200/20) these case sizes never approach the bound, so the throttled
 //!       set must remain empty throughout (recalc-c §5 "stays off otherwise";
 //!       a counter-residue bug would surface here as a spurious engage)
+//!   R10 correction dates — the journal row of every correction has the date of
+//!       its issue, and its line keeps the time of the run
 //!
 //! This is where the engine's plumbing (scan bounds, R-1 ordering, floor
 //! races, generation deltas, loopback filtering) has to hold under shapes no
@@ -406,6 +408,9 @@ async fn run_case(pool: &PgPool, n_pools: usize, ops: &[Op]) {
             );
         }
     }
+
+    // R10 — correction dates.
+    assert_eq!(misdated_corrections(pool).await, 0, "R10 correction dates");
 
     // R5 — idempotency: re-mark everything, drain, nothing may move.
     let gens_before: Vec<(i64, i64)> =

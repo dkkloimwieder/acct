@@ -209,6 +209,49 @@ async fn sweep_absorbs_banker_residue() {
     .await
     .unwrap();
     assert_eq!((amount, debit, credit, qty), (4, VAR_ACCT, INV_ACCT, 0));
+
+    // The close runs long after the period, and its journal rows stay inside it:
+    // the correction on the day of the issue, the residue at the period end.
+    assert_eq!(misdated_corrections(&pool).await, 0);
+    let dates = sqlx::query_as::<_, (i64, String)>(
+        "SELECT tl.qty, (pl.posted_at AT TIME ZONE 'UTC')::text FROM posting_line pl \
+           JOIN trx_line tl ON tl.id = pl.trx_line_id ORDER BY pl.id",
+    )
+    .fetch_all(&pool)
+    .await
+    .unwrap();
+    assert_eq!(
+        dates,
+        vec![(-12, "2026-07-11 11:00:00".into()), (0, "2026-07-11 23:59:59.999999".into())]
+    );
+}
+
+/// The close of a period drains its pools to the head of the stream. The
+/// correction of a next-period issue still lands in the next period.
+#[tokio::test]
+#[ignore = "needs running poc_v3_2 with ledger_direct installed"]
+async fn close_dates_next_period_corrections_in_the_next_period() {
+    let pool = connect_pool().await;
+    reset_state(&pool).await;
+    set_feed_required(&pool, false).await;
+    let f = seed_fixture(&pool, "fifo", "running_avg").await;
+    create_period(&pool, 1, PERIOD_START, PERIOD_END).await;
+    receipt_at(&pool, f.pool_id, 1, T09, 10, 100).await;
+    receipt_at(&pool, f.pool_id, 2, T10, 10, 300).await;
+    deplete_at(&pool, f.pool_id, 3, T11, 5).await;
+    deplete_at(&pool, f.pool_id, 4, N09, 5).await;
+
+    let report = close_period(&pool, 1, "closer", true).await;
+    assert_eq!(report["closed"], json!(true));
+    let by_day = sqlx::query_as::<_, (String, i64)>(
+        "SELECT (pl.posted_at AT TIME ZONE 'UTC')::date::text, count(*) FROM posting_line pl \
+           JOIN trx_line tl ON tl.id = pl.trx_line_id WHERE tl.qty <> 0 GROUP BY 1 ORDER BY 1",
+    )
+    .fetch_all(&pool)
+    .await
+    .unwrap();
+    assert_eq!(by_day, vec![("2026-07-11".into(), 1), ("2026-07-12".into(), 1)]);
+    assert_eq!(misdated_corrections(&pool).await, 0);
 }
 
 /// Exact-empty flush residue: a depletion that zeroes the aggregate qty

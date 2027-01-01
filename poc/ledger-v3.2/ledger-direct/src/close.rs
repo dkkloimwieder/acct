@@ -269,7 +269,7 @@ fn ledger_close_period(period_id: i64, actor: &str, force: bool) -> pgrx::JsonB 
     let mut adjustment_trx: Option<i64> = None;
     let mut swept: Vec<SweepResult> = Vec::new();
     for g in &gate {
-        swept.push(sweep_pool(g.pool_id, &mut adjustment_trx));
+        swept.push(sweep_pool(g.pool_id, &period.end, &mut adjustment_trx));
     }
 
     // The stamp fence, in two parts. The SENTINEL (32022, 0) is taken FIRST:
@@ -302,7 +302,7 @@ fn ledger_close_period(period_id: i64, actor: &str, force: bool) -> pgrx::JsonB 
             );
         }
         for pool_id in stragglers {
-            let result = sweep_pool(pool_id, &mut adjustment_trx);
+            let result = sweep_pool(pool_id, &period.end, &mut adjustment_trx);
             match swept.iter_mut().find(|s| s.pool_id == pool_id) {
                 Some(prior) => merge_sweep(prior, result),
                 None => swept.push(result),
@@ -790,7 +790,11 @@ fn stamp_closed(period_id: i64, actor: &str) -> String {
 /// on this pool (every FL statement's first write is the aggregate upsert)
 /// until this transaction resolves — which is what makes `value_sum := Σ
 /// layer value` exact rather than racing a concurrent append's contribution.
-fn sweep_pool(pool_id: i64, adjustment_trx: &mut Option<i64>) -> SweepResult {
+fn sweep_pool(
+    pool_id: i64,
+    period_end: &str,
+    adjustment_trx: &mut Option<i64>,
+) -> SweepResult {
     let claim = claim_pool(pool_id);
     if claim.method != "fifo" && claim.method != "lifo" {
         bail(
@@ -833,8 +837,8 @@ fn sweep_pool(pool_id: i64, adjustment_trx: &mut Option<i64>) -> SweepResult {
         return SweepResult { pool_id, residue: 0, posting_line_id: None, drain };
     }
     let residue = apply_residue(pool_id);
-    let posting_line_id =
-        if residue != 0 { Some(post_residue_gl(pool_id, residue, adjustment_trx)) } else { None };
+    let posting_line_id = (residue != 0)
+        .then(|| post_residue_gl(pool_id, residue, period_end, adjustment_trx));
     SweepResult { pool_id, residue, posting_line_id, drain }
 }
 
@@ -900,9 +904,15 @@ fn apply_residue(pool_id: i64) -> i64 {
 /// A positive residue means the aggregate book value overstated the
 /// authoritative layer value — value leaves inventory into variance; a
 /// negative residue reverses. All of a close's residues ride ONE
-/// `cost_adjustment` trx, stamped `posted_at = now()` (never a business
-/// date — the same feed-loopback rule as the engine's adjustments).
-fn post_residue_gl(pool_id: i64, residue: i64, adjustment_trx: &mut Option<i64>) -> i64 {
+/// `cost_adjustment` trx. The journal row carries the last instant of the
+/// closed period; the trx and its lines carry the time of the run, as the
+/// engine's corrections do.
+fn post_residue_gl(
+    pool_id: i64,
+    residue: i64,
+    period_end: &str,
+    adjustment_trx: &mut Option<i64>,
+) -> i64 {
     let accounts = resolve_accounts(pool_id);
     let Some(variance) = accounts.variance else {
         ledger_error_map::raise_ledger_error(ledger_core::LedgerError::MissingVarianceAccount {
@@ -949,10 +959,19 @@ fn post_residue_gl(pool_id: i64, residue: i64, adjustment_trx: &mut Option<i64>)
                  ) \
                  INSERT INTO posting_line \
                         (trx_line_id, event_type, amount, debit_account, credit_account, posted_at) \
-                 SELECT tl.id, 'cost_adjustment', $3, $4, $5, now() FROM tl \
+                 SELECT tl.id, 'cost_adjustment', $3, $4, $5, \
+                        (($6::date + 1)::timestamp AT TIME ZONE 'UTC') - interval '1 microsecond' \
+                   FROM tl \
                  RETURNING id",
                 None,
-                &[trx_id.into(), pool_id.into(), amount.into(), debit.into(), credit.into()],
+                &[
+                    trx_id.into(),
+                    pool_id.into(),
+                    amount.into(),
+                    debit.into(),
+                    credit.into(),
+                    period_end.into(),
+                ],
             )?
             .first()
             .get::<i64>(1)?
