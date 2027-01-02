@@ -3,7 +3,8 @@
 //! Each case has one item at three locations, dates from 2026-06-26 to
 //! 2026-07-10, and a June period. In a random order it enters receipts, issues,
 //! shipments, arrivals and manual adjustments, changes the range of the item, and
-//! runs the feed and the engine.
+//! runs the feed and the engine. In half of the cases a late entry waits for one
+//! hour, also during the close. Only `quiesce` ends the waits.
 //!
 //!   X1  after the engine is at rest, the pools that it stopped are exactly the
 //!       pools that a plain search finds on a circle or after one
@@ -86,6 +87,7 @@ struct Shipment {
 
 struct Case {
     method: &'static str,
+    wait: &'static str,
     shipments: Vec<Shipment>,
 }
 
@@ -176,6 +178,7 @@ async fn quiesce(
     case: &Case,
     tag: &str,
 ) -> Vec<i64> {
+    set_late_entry_wait(pool, "0").await;
     for _ in 0..12 {
         ingest_all(consumer).await;
         drain_recalc(pool).await;
@@ -225,6 +228,7 @@ async fn quiesce(
         if on_circle.is_empty() {
             assert_in_transit(pool, tag).await;
         }
+        set_late_entry_wait(pool, case.wait).await;
         return on_circle;
     }
     panic!("{tag}: the engine does not come to rest");
@@ -270,6 +274,7 @@ async fn run_case(
     pool: &PgPool,
     method: &'static str,
     initial: &str,
+    wait: &'static str,
     before: &[Op],
     after: &[Op],
     seen: &mut Seen,
@@ -285,7 +290,8 @@ async fn run_case(
     }
     receipt_at(pool, 1, 9001, "2026-06-20T08:00:00+00:00", 60, 130).await;
     receipt_at(pool, 2, 9002, "2026-06-20T08:00:00+00:00", 7, 31).await;
-    let mut case = Case { method, shipments: Vec::new() };
+    let mut case = Case { method, wait, shipments: Vec::new() };
+    set_late_entry_wait(pool, wait).await;
     for (i, op) in before.iter().enumerate() {
         apply(pool, &consumer, &mut case, i + 1, op).await;
     }
@@ -342,6 +348,7 @@ async fn transfers_match_an_independent_replay_of_the_item() {
     let strategy = (
         prop_oneof![4 => Just("wac"), 1 => Just("fifo"), 1 => Just("lifo")],
         proptest::sample::select(&RANGES[..]),
+        prop_oneof![Just("0"), Just("1 hour")],
         proptest::collection::vec(op_strategy(), 5..=30),
         proptest::collection::vec(op_strategy(), 0..=12),
     );
@@ -349,10 +356,10 @@ async fn transfers_match_an_independent_replay_of_the_item() {
     let mut runner = TestRunner::default();
     let mut seen = Seen::default();
     for case_no in 0..cases {
-        let (method, initial, before, after) =
+        let (method, initial, wait, before, after) =
             strategy.new_tree(&mut runner).expect("generate case").current();
-        println!("case {case_no}: {method} {initial} before={before:?} after={after:?}");
-        run_case(&pool, method, initial, &before, &after, &mut seen).await;
+        println!("case {case_no}: {method} {initial} wait={wait} before={before:?} after={after:?}");
+        run_case(&pool, method, initial, wait, &before, &after, &mut seen).await;
     }
     println!("{cases} cases: {seen:?}");
     assert!(cases < 30 || (seen.closed > 0 && seen.circles > 0), "{seen:?}");

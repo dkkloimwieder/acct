@@ -254,7 +254,8 @@ pub async fn set_settled_through(pool: &PgPool, pool_id: i64, posted_at: &str, i
             SET settled_through_posted_at = EXCLUDED.settled_through_posted_at, \
                 settled_through_id        = EXCLUDED.settled_through_id, \
                 recost_floor_posted_at    = NULL, \
-                recost_floor_id           = NULL",
+                recost_floor_id           = NULL, \
+                recost_wait_from          = NULL",
     )
     .bind(pool_id)
     .bind(posted_at)
@@ -274,6 +275,15 @@ pub async fn floor_of(pool: &PgPool, pool_id: i64) -> Option<(DateTime<Utc>, i64
     .await
     .expect("read recost floor")
     .and_then(|(ts, id)| Some((ts?, id?)))
+}
+
+/// When the pool's wait after a late entry started.
+pub async fn wait_from(pool: &PgPool, pool_id: i64) -> Option<DateTime<Utc>> {
+    sqlx::query_scalar("SELECT recost_wait_from FROM pool_settlement WHERE pool_id = $1")
+        .bind(pool_id)
+        .fetch_one(pool)
+        .await
+        .expect("read pool_settlement")
 }
 
 /// All dirty pool ids, ascending.

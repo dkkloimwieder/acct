@@ -8,7 +8,8 @@
 //! this function is one worker tick:
 //!
 //! 1. **Claim** ONE dirty pool from `recalc_queue` (`FOR UPDATE SKIP LOCKED`,
-//!    oldest mark first — recalc-b D9). The queue-row lock is the per-pool
+//!    oldest mark first — recalc-b D9). A pool that waits after a late entry is
+//!    not claimed (`recalc_waiting`, design-v3.2 §5.3a). The queue-row lock is the per-pool
 //!    exclusivity the serial fold requires (recalc-b §3); the settlement state
 //!    is read AFTER the lock lands, on a fresh snapshot (`read_claim`).
 //!    Std and specific pools are drained as free no-ops (the feed is
@@ -435,7 +436,7 @@ pub(crate) fn run_claimed_pass(claim: &Claim) -> PassOutcome {
         adjustments = write_generation(claim.pool_id, generation, &pending);
     }
 
-    // The persisted layers ARE the next pass's checkpoint; rewrite them
+    // The persisted layers ARE the next pass's checkpoint; bring them up to date
     // whenever the replay advanced state. Only this engine writes FIFO/LIFO
     // layer rows, and the claim lock excludes sibling workers.
     let average = match checkpoint {
@@ -698,7 +699,8 @@ fn lock_receivers(pool_id: i64, shipments: &[i64]) -> Vec<i64> {
 }
 
 /// The cost of these shipments changed: make the engine cost their receipts
-/// again. The item lock (`lock_item`) keeps every pass of a receiving pool out, so
+/// again, without a wait of their own: the shipment's pool already waited. The
+/// item lock (`lock_item`) keeps every pass of a receiving pool out, so
 /// no pass can miss the new cost. A receipt that commits later has no cost from
 /// the engine yet, and its own feed mark queues its pool.
 fn recost_receivers(shipments: &[i64], receivers: &[i64]) {
@@ -1106,7 +1108,8 @@ fn claim_next() -> Option<Claim> {
             // Pools halted by an unresolved escalation are not claimed: their fold
             // is known to contradict a frozen period, so a pass could only
             // rediscover that and spin (acct-1vur.2b). `ledger_reopen_period`
-            // clears the escalation.
+            // clears the escalation. A pool that waits after a late entry is not
+            // claimed either (`recalc_waiting`).
             let candidate = {
                 let mut t = client.update(
                     "SELECT c.pool_id FROM ( \
@@ -1116,6 +1119,8 @@ fn claim_next() -> Option<Claim> {
                             AND NOT EXISTS (SELECT 1 FROM recalc_escalation e \
                                              WHERE e.pool_id = q.pool_id \
                                                AND e.resolved_at IS NULL) \
+                            AND NOT EXISTS (SELECT 1 FROM recalc_waiting w \
+                                             WHERE w.pool_id = q.pool_id) \
                           ORDER BY q.enqueued_at, q.pool_id OFFSET 0) c \
                       WHERE pg_try_advisory_xact_lock($2, hashint8(c.sku_id)) \
                       LIMIT 1",
@@ -1549,24 +1554,30 @@ fn pair_for(accounts: &PostingAccounts, line_type: &str) -> (i64, i64) {
     }
 }
 
-/// Rewrite the pool's open-layer materialization wholesale. Correct for both
-/// replay shapes; only this engine writes FIFO/LIFO layer rows, under the
-/// claim lock.
+/// Make the pool's layer rows equal to `layers`, and write only the rows that
+/// differ. Correct for both replay shapes; only this engine writes FIFO/LIFO layer
+/// rows, under the claim lock.
 fn materialize_layers(pool_id: i64, layers: &[StrictLayer]) {
     let layer_ids: Vec<i64> = layers.iter().map(|l| l.layer_id).collect();
     let qtys: Vec<i64> = layers.iter().map(|l| l.qty).collect();
     let values: Vec<i64> = layers.iter().map(|l| value_i64(l.value, pool_id)).collect();
     Spi::connect_mut(|client| -> Result<(), pgrx::spi::Error> {
         client.update(
-            "DELETE FROM pool_state WHERE pool_id = $1 AND layer_id > 0",
+            "DELETE FROM pool_state \
+              WHERE pool_id = $1 AND layer_id > 0 AND layer_id <> ALL($2::bigint[])",
             None,
-            &[pool_id.into()],
+            &[pool_id.into(), layer_ids.clone().into()],
         )?;
         if !layer_ids.is_empty() {
             client.update(
                 "INSERT INTO pool_state (pool_id, layer_id, qty, unit_cost, value_sum) \
                  SELECT $1, u.l, u.q, banker_div(u.v::numeric, u.q), u.v \
-                   FROM UNNEST($2::bigint[], $3::bigint[], $4::bigint[]) AS u(l, q, v)",
+                   FROM UNNEST($2::bigint[], $3::bigint[], $4::bigint[]) AS u(l, q, v) \
+                 ON CONFLICT (pool_id, layer_id) DO UPDATE \
+                    SET qty = EXCLUDED.qty, unit_cost = EXCLUDED.unit_cost, \
+                        value_sum = EXCLUDED.value_sum \
+                  WHERE (pool_state.qty, pool_state.value_sum) \
+                        IS DISTINCT FROM (EXCLUDED.qty, EXCLUDED.value_sum)",
                 None,
                 &[pool_id.into(), layer_ids.into(), qtys.into(), values.into()],
             )?;
@@ -1612,7 +1623,8 @@ fn reconcile_aggregate_value(pool_id: i64, book_delta: i128) {
 /// Advance the settlement row: generation (bumped iff the pass wrote),
 /// `settled_through_*` to the new frontier, and the recost floor cleared ONLY
 /// if it still equals the claimed value — a feed batch lowering it mid-pass
-/// wins, and the surviving floor forces the next pass to re-cost. The
+/// wins, and the surviving floor forces the next pass to re-cost. Its late entry
+/// arrived during this pass, so its wait starts now. The
 /// generation write is clamped monotonic (`GREATEST`): committed generations
 /// are load-bearing for `cost_layer_consumption`'s primary key, so no pass may
 /// ever lower one; a no-op pass writes its claimed generation back unchanged
@@ -1657,6 +1669,11 @@ fn settle(
                      WHEN pool_settlement.recost_floor_posted_at IS NOT DISTINCT FROM $5::timestamptz \
                       AND pool_settlement.recost_floor_id IS NOT DISTINCT FROM $6 \
                      THEN NULL ELSE pool_settlement.recost_floor_id END, \
+                 recost_wait_from = CASE \
+                     WHEN pool_settlement.recost_floor_posted_at IS NOT DISTINCT FROM $5::timestamptz \
+                      AND pool_settlement.recost_floor_id IS NOT DISTINCT FROM $6 \
+                       OR pool_settlement.recost_wait_from IS NULL \
+                     THEN NULL ELSE now() END, \
                  last_recalc_at = now(), \
                  short_qty = EXCLUDED.short_qty, \
                  short_value = EXCLUDED.short_value, \
@@ -1756,7 +1773,9 @@ fn decide_queue(
                 let id: i64 = row.get::<i64>(2)?.expect("id NOT NULL");
                 client.update(
                     "UPDATE pool_settlement \
-                        SET recost_floor_posted_at = $2::timestamptz, recost_floor_id = $3 \
+                        SET recost_floor_posted_at = $2::timestamptz, recost_floor_id = $3, \
+                            recost_wait_from = CASE WHEN recost_floor_posted_at IS NULL \
+                                                    THEN now() ELSE recost_wait_from END \
                       WHERE pool_id = $1 \
                         AND (recost_floor_posted_at IS NULL \
                              OR ($2::timestamptz, $3) \

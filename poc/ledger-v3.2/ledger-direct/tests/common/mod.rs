@@ -62,6 +62,17 @@ pub async fn reset_state(pool: &PgPool) {
         .execute(pool)
         .await
         .expect("reset close gate config");
+    set_late_entry_wait(pool, "0").await;
+}
+
+/// How long a pool waits after a late entry. `reset_state` sets 0, so a test that
+/// does not ask for a wait sees the result of each pass at once.
+pub async fn set_late_entry_wait(pool: &PgPool, wait: &str) {
+    sqlx::query("UPDATE recalc_config SET late_entry_wait = $1::interval")
+        .bind(wait)
+        .execute(pool)
+        .await
+        .expect("set recalc_config.late_entry_wait");
 }
 
 /// Set the close gate's feed-currency policy (0020). Every binary starts

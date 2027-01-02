@@ -1,7 +1,7 @@
 # design-v3.2: cost-ledger spec-of-record — the surviving architecture
 
 > **Status: spec-of-record.** This describes the v3.2 costing plane **as built** on `main` through
-> migration `0049` (see §2 for the migration high-water mark) and the `acct-1vur` hardening lane. It is
+> migration `0051` (see §2 for the migration high-water mark) and the `acct-1vur` hardening lane. It is
 > the authoritative description of the costing plane; the code is the implementation of this document,
 > not the other way round. Authoring work item: `acct-476a.1`.
 >
@@ -118,6 +118,8 @@ as new migrations, never as edits.
 | `0047` | Entries that cannot post | `ledger_inbox_retry()`, `ledger_inbox_dismiss()` and the status `dismissed`. See §3.1 |
 | `0048` | Pool method | The method, item, location and identity key of a pool cannot change after its first entry. See §3.5 |
 | `0049` | New snapshots | More rules that search after a lock refuse an old snapshot. See §7.2 |
+| `0050` | Late entry wait | `recalc_config.late_entry_wait`: how long a pool waits after a late entry, default one hour. `pool_settlement.recost_wait_from`: when the wait started. `recalc_waiting`: the pools that wait. `recalc_queue_depth` shows their number and leaves them out of the oldest mark. See §5.3a |
+| `0051` | Correction gauge | `recalc_corrections`: the corrections and the entries of each pool in the last 24 hours. See §5.3a |
 
 Two schema properties are load-bearing rather than incidental:
 
@@ -479,7 +481,8 @@ authoritative cost is needed — not merely when a correction lands.
 
 `ledger_recalc_step()` is one worker tick, in one transaction:
 
-1. **Claim** one dirty pool from `recalc_queue` (`FOR UPDATE SKIP LOCKED`, oldest mark first). The
+1. **Claim** one dirty pool from `recalc_queue` (`FOR UPDATE SKIP LOCKED`, oldest mark first). A pool that waits
+   after a late entry is not claimed (§5.3a). The
    queue-row lock *is* the per-pool exclusivity the serial fold requires. STD and specific pools drain as
    free no-ops — the feed is method-agnostic, and the engine decides per pool what a pass means.
 2. **Replay** the pool's physical events in R-1 `(posted_at, id)` order through
@@ -504,7 +507,8 @@ authoritative cost is needed — not merely when a correction lands.
    wrapping a `cost_adjustment_line` + `posting_line` per nonzero delta (authoritative value − prior value),
    routed through the depletion's own operation pair and swapped to depletion direction (a negative
    delta reverses). **Zero-delta passes write nothing and do not bump the generation.**
-4. **Materialize** the open layers at `pool_state.layer_id > 0` — the next pass's checkpoint — and
+4. **Materialize** the open layers at `pool_state.layer_id > 0` — the next pass's checkpoint, and only the rows
+   that changed — and
    fold the net GL delta into the aggregate's `value_sum`.
 5. **Settle**: advance `settled_through_*`, bump the generation *iff* anything was written, and clear
    the recost floor **only if it still equals the claimed value** — a feed batch may have lowered it
@@ -763,8 +767,35 @@ Row-lock order, shared by every writer (feed apply, engine pass, close sweep):
 
 **Scope.** The bound is the *un-costed tail*. A backdated/backfill flood is a different axis: those
 events settle promptly while invalidating already-settled costs behind them, so they never accumulate
-in this counter. Their cost is re-cost write amplification, bounded today by cadence and the close
-gate.
+in this counter. Their cost is re-cost write amplification. The wait of §5.3a bounds it.
+
+### 5.3a The wait after a late entry
+
+Owner decision, `acct-m0ab.1`. Research: `late-entry-cost-research-2027-01-02.md`.
+
+A late entry has a date before entries of its pool that already have a final cost. Each pass for a late entry reads the
+pool from its first entry and can correct every later issue. Ten late entries in ten passes can write ten corrections
+for one issue. So the pool waits after its first late entry, and one pass handles everything that came until then.
+
+- `recalc_config.late_entry_wait` is the length of the wait for the whole system. The default is one hour. The value 0
+  means no wait. With `infinity`, only a close or `ledger_settle_pool()` makes the costs final.
+- The wait starts when the feed delivers the first late entry. A later one does not start it again. An entry that arrives
+  during a pass belongs to the next pass, and its wait starts with that pass.
+- The whole pool waits, also its entries in date order. Until the pass, they have the estimate of the hot path.
+- A pool without a late entry does not wait.
+- The wait ends early if the unsettled entries reach half of the bound of §5.3. So a wait alone never causes a refusal.
+- The wait of every pool ends if a period is pending close. `ledger_close_period()` and `ledger_settle_pool()` never wait.
+- A correction that the engine itself causes does not wait: the receipt of a corrected shipment (§5.1d), a new average
+  range (§5.1c), a reseed (§6.1). If the pool already waits, the correction joins that pass.
+
+Two entries that are saved at almost the same time can arrive in the wrong order. The second one is then a late entry too.
+
+The wait changes when a cost becomes final, never the final cost. R13 and the transfer net test this with random waits.
+
+The view `recalc_waiting` is the one definition of the rule. The engine reads it, and it shows an operator until when
+each pool waits. The view `recalc_corrections` shows the corrections and the entries of each pool in the last 24 hours.
+One correction for each issue is normal, because the hot path posts an estimate. Many more corrections than entries mean
+that late entries correct the same issues again and again. A longer wait then helps.
 
 ### 5.4 The journal entry of a FIFO or LIFO entry
 
@@ -1154,15 +1185,15 @@ passes, because a pass that still sees the closed period can halt its pool. Abov
 
 ## 8. Testing estate
 
-Twenty-six test binaries, all against `poc_v3_2`. **One test run in flight at a time** — they share the
+Twenty-nine test binaries, all against `poc_v3_2`. **One test run in flight at a time** — they share the
 database.
 
 | Layer | Coverage |
 |---|---|
-| Acceptance — core (`ledger-direct`) | `acceptance_direct_methods`, `acceptance_staging_drain`, `acceptance_recalc_engine` (14 cases), `acceptance_recalc_stale_claim` (two deterministic multi-session interleavings), `acceptance_recalc_backpressure` (7 cases), `acceptance_close_period` (20 cases), `acceptance_average_range` (9 cases), `acceptance_transfer` (11 cases), `acceptance_standard_cost` (11 cases), `acceptance_receipt_value` (4 cases), `acceptance_reopen_period` (5 cases), `acceptance_repeated_entry` (5 cases) |
+| Acceptance — core (`ledger-direct`) | `acceptance_direct_methods`, `acceptance_staging_drain`, `acceptance_recalc_engine` (14 cases), `acceptance_recalc_stale_claim` (two deterministic multi-session interleavings), `acceptance_recalc_backpressure` (7 cases), `acceptance_close_period` (20 cases), `acceptance_average_range` (9 cases), `acceptance_transfer` (11 cases), `acceptance_standard_cost` (11 cases), `acceptance_receipt_value` (4 cases), `acceptance_reopen_period` (5 cases), `acceptance_repeated_entry` (5 cases), `acceptance_late_entry_wait` (9 cases) |
 | Acceptance — hardening (`ledger-direct`) | `acceptance_period_admission` (11 cases: overlap/inversion rejected, no new period at or before the frontier, gaps allowed, both uncovered-date holes closed, the frontier tracking the greatest closed `end_date`, and a two-session interleaving pinning the sentinel interlock), `acceptance_append_only` (6), `acceptance_timezone_independence`, `acceptance_posted_at_contract` (5), `acceptance_slot_recovery` |
 | Acceptance (`ledger-feed`) | `acceptance_feed_ingest` (10 cases) |
-| Property | `property_ledger_submit_trx`, `property_ledger_staging_drain` (100-case drain-vs-direct equivalence), `property_recalc_engine` (**R1–R12**), `property_close_period` (**C1–C13**), `property_average_range` (**A1–A4**), `property_transfer` (**X1–X6**), `property_standard_cost` (**S1–S4**), `property_backpressure`, `property_feed_ingest` |
+| Property | `property_ledger_submit_trx`, `property_ledger_staging_drain` (100-case drain-vs-direct equivalence), `property_recalc_engine` (**R1–R13**), `property_close_period` (**C1–C13**), `property_average_range` (**A1–A4**), `property_transfer` (**X1–X6**), `property_standard_cost` (**S1–S4**), `property_backpressure`, `property_feed_ingest` |
 | At scale | `ledger-bench soak` (whole architecture concurrently, then quiesce → verify → close → immutability probes), `ledger-bench verify` (**V1–V7** conservation + at-quiesce oracle equivalence + the drift distribution), `scripts/soak.sh`, `scripts/slo-sweep.sh` |
 
 **The correctness anchor** is unchanged from the PoC line: the engine's output is validated equal to a

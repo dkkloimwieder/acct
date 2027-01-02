@@ -360,7 +360,8 @@ impl FeedConsumer {
         // frontier, and only downward. Both guards live in the UPDATE itself
         // (single-statement read-modify-write under the row lock), and the
         // per-pool minimum over the batch means within-batch delivery order is
-        // irrelevant.
+        // irrelevant. The first late entry starts the wait of the pool
+        // (`recalc_waiting`), and a later one does not start it again.
         //
         // `cost_adjustment_line` rows are excluded, matching the backpressure
         // bump below. They are the engine's OWN output and are never replay
@@ -386,7 +387,9 @@ impl FeedConsumer {
              ) \
              UPDATE pool_settlement ps \
                 SET recost_floor_posted_at = m.posted_at, \
-                    recost_floor_id        = m.id \
+                    recost_floor_id        = m.id, \
+                    recost_wait_from       = CASE WHEN ps.recost_floor_posted_at IS NULL \
+                                                  THEN now() ELSE ps.recost_wait_from END \
                FROM mins m \
               WHERE ps.pool_id = m.pool_id \
                 AND ps.settled_through_posted_at IS NOT NULL \

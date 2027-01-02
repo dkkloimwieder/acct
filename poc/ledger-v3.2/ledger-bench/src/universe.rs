@@ -38,6 +38,8 @@ pub async fn reset(pool: &PgPool) -> Result<(), sqlx::Error> {
     )
     .execute(pool)
     .await?;
+    // The quiesce of a run waits for every floor, so late entries must not wait.
+    sqlx::query("UPDATE recalc_config SET late_entry_wait = INTERVAL '0'").execute(pool).await?;
     Ok(())
 }
 

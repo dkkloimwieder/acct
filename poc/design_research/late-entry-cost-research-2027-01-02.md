@@ -1,6 +1,7 @@
 # The work that late entries cause: research and options
 
-Date: 2027-01-02. Task: `acct-m0ab.1`. Status: options for the owner. No code changed.
+Date: 2027-01-02. Task: `acct-m0ab.1`. Status: the owner chose option 1 with a configuration value.
+The numbers in this document are from before the change. The rule is in design-v3.2 §5.3a.
 
 A late entry is an entry with a date before entries that already have a final cost.
 
@@ -187,6 +188,7 @@ The task text asks for a repeat of the load test. The owner does not permit load
 deterministic tests: many late entries cause one run, and the final costs are equal to a full calculation.
 The repeat of the load test stays open in `acct-63qs.6`.
 
-## 7. Decision for the owner
+## 7. Decision
 
-How long can the cost of an item stay an estimate after a late entry? The proposal is one hour.
+The owner decided on 2027-01-02: build option 1. The length of the wait is a configuration value for the whole system,
+and its default is one hour.

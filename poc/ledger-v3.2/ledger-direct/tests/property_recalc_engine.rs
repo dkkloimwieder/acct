@@ -48,6 +48,9 @@
 //!   R12 arrival order — the same average cost events, entered in date order or
 //!       in a random order with engine passes between, end with the same cost for
 //!       every issue, and the date order needs no correction at all
+//!   R13 wait after a late entry — half of the cases run with a wait of one hour,
+//!       which ends before the quiesce. No step claims a pool that waits, every
+//!       pool that waits has a floor and a mark, and R1 to R11 hold unchanged
 //!
 //! This is where the engine's plumbing (scan bounds, R-1 ordering, floor
 //! races, generation deltas, loopback filtering) has to hold under shapes no
@@ -92,11 +95,12 @@ fn op_strategy(n_pools: usize) -> impl Strategy<Value = Op> {
     ]
 }
 
-fn case_strategy() -> impl Strategy<Value = (usize, &'static str, Vec<Op>)> {
+fn case_strategy() -> impl Strategy<Value = (usize, &'static str, bool, Vec<Op>)> {
     (1usize..=METHODS.len()).prop_flat_map(|n_pools| {
         (
             Just(n_pools),
             proptest::sample::select(&AVERAGE_RANGES[..]),
+            any::<bool>(),
             proptest::collection::vec(op_strategy(n_pools), 4..=14),
         )
     })
@@ -122,12 +126,32 @@ async fn assert_gen_monotonic(pool: &PgPool, max_gen: &mut HashMap<i64, i64>) {
     assert_eq!(engaged, 0, "R9 backpressure engaged under a workload far below the bound");
 }
 
-async fn run_case(pool: &PgPool, n_pools: usize, range: &str, ops: &[Op]) {
+/// R13 — one step, which must leave the waiting pools alone.
+async fn step_and_check_waits(pool: &PgPool) {
+    let waiting: Vec<(i64, bool)> = sqlx::query_as(
+        "SELECT w.pool_id, ps.recost_floor_posted_at IS NOT NULL \
+                       AND EXISTS (SELECT 1 FROM recalc_queue q WHERE q.pool_id = w.pool_id) \
+           FROM recalc_waiting w JOIN pool_settlement ps ON ps.pool_id = w.pool_id",
+    )
+    .fetch_all(pool)
+    .await
+    .unwrap();
+    let report = recalc_step(pool).await;
+    for (pid, marked) in waiting {
+        assert!(marked, "R13 pool {pid} waits without a floor or a mark");
+        assert_ne!(report["pool_id"], json!(pid), "R13 a step claimed a waiting pool");
+    }
+}
+
+async fn run_case(pool: &PgPool, n_pools: usize, range: &str, waits: bool, ops: &[Op]) {
     reset_state(pool).await;
     let consumer = reset_feed(pool).await;
     let mut max_gen: HashMap<i64, i64> = HashMap::new();
 
     seed_method_pools(pool, &METHODS[..n_pools]).await;
+    if waits {
+        set_late_entry_wait(pool, "1 hour").await;
+    }
     // The third pool is the average cost pool.
     set_average_range(pool, 3, "-infinity", range).await.unwrap();
 
@@ -165,9 +189,7 @@ async fn run_case(pool: &PgPool, n_pools: usize, range: &str, ops: &[Op]) {
             Op::Ingest => {
                 consumer.ingest_once(10_000).await.expect("feed ingest");
             }
-            Op::Step => {
-                recalc_step(pool).await;
-            }
+            Op::Step => step_and_check_waits(pool).await,
             Op::CrashStep => {
                 let mut tx = pool.begin().await.unwrap();
                 let _: Value = sqlx::query_scalar("SELECT ledger_recalc_step()")
@@ -179,6 +201,8 @@ async fn run_case(pool: &PgPool, n_pools: usize, range: &str, ops: &[Op]) {
         }
         assert_gen_monotonic(pool, &mut max_gen).await;
     }
+
+    set_late_entry_wait(pool, "0").await;
 
     // ── quiesce: ingest + drain until nothing moves. Bounded — a pool that
     // never settles (floor/requeue livelock) is a failure, not a wait. ──────
@@ -284,9 +308,10 @@ async fn recalc_matches_strict_replay_across_random_interleavings() {
     let strategy = case_strategy();
 
     for case_no in 0..cases {
-        let (n_pools, range, ops) = strategy.new_tree(&mut runner).expect("generate case").current();
-        println!("case {case_no}: pools={n_pools} range={range} ops={ops:?}");
-        run_case(&pool, n_pools, range, &ops).await;
+        let (n_pools, range, waits, ops) =
+            strategy.new_tree(&mut runner).expect("generate case").current();
+        println!("case {case_no}: pools={n_pools} range={range} waits={waits} ops={ops:?}");
+        run_case(&pool, n_pools, range, waits, &ops).await;
     }
 
     drop_feed_slot(&pool).await;

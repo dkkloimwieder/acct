@@ -317,6 +317,13 @@ its start. So it got around rules that search for entries: the stock unit, the d
 range, the deletion of a period, and the new try of a queue entry. The database now refuses these changes there
 (`IsolationLevel:`). Migration `0049`. See design-v3.2 §7.2. Test: `acceptance_period_admission`.
 
+**Wait after a late entry (acct-m0ab.1) SHIPPED**: a late entry has a date before entries that already have a final cost.
+The pool now waits one hour after its first late entry, and one pass handles everything that came until then. So many late
+entries write one correction for each issue. `recalc_config.late_entry_wait` sets the time, and 0 means no wait. A close and
+`ledger_settle_pool()` never wait. The view `recalc_waiting` shows the pools that wait, and `recalc_corrections` shows the
+corrections of the last 24 hours. A pass also writes only the layer rows that changed. Migrations `0050` and `0051`. See
+design-v3.2 §5.3a. Tests: `acceptance_late_entry_wait`, R13 in `property_recalc_engine`, and `property_transfer`.
+
 **Cleanup (acct-zrju.12) SHIPPED**: the crate `ledger-spi-common` is part of `ledger-direct`. `ledger-core` has no average
 cost planning any more, because one SQL statement posts each WAC line. One function (`accounts::read`) reads the account
 setup for every caller. A failed or empty read is now an error and never the number 0.

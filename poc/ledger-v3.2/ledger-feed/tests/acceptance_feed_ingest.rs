@@ -138,6 +138,10 @@ async fn backdated_event_lowers_recost_floor() {
     assert_eq!(report.floors_lowered, 1);
     assert_eq!(floor_of(&pool, f.pool_id).await, Some((ts(T11), ev1)));
 
+    // The first late entry starts the wait, and no later one changes it.
+    let wait = wait_from(&pool, f.pool_id).await;
+    assert!(wait.is_some());
+
     // Deeper backdate to T09 → floor lowers again.
     let ev2 = receipt_at(&pool, f.pool_id, 4002, T09, 5, 100).await;
     let report = consumer.ingest_once(10_000).await.expect("ingest");
@@ -158,6 +162,13 @@ async fn backdated_event_lowers_recost_floor() {
     assert_eq!(report.floors_lowered, 0);
     assert_eq!(floor_of(&pool, f.pool_id).await, Some((ts(T09), ev2)));
     assert_eq!(queue_pools(&pool).await, vec![1]);
+    assert_eq!(wait_from(&pool, f.pool_id).await, wait);
+
+    // A floor without a wait (a reseed, a corrected transfer) does not get one.
+    sqlx::query("UPDATE pool_settlement SET recost_wait_from = NULL").execute(&pool).await.unwrap();
+    receipt_at(&pool, f.pool_id, 4005, "2026-07-11T08:00:00+00:00", 5, 100).await;
+    assert_eq!(consumer.ingest_once(10_000).await.expect("ingest").floors_lowered, 1);
+    assert_eq!(wait_from(&pool, f.pool_id).await, None);
     drop_feed_slot(&pool).await;
 }
 
