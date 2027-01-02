@@ -315,6 +315,20 @@ pub async fn inventory_balance(pool: &PgPool) -> i64 {
     .await
 }
 
+/// Net amount of one pool on the inventory account.
+pub async fn pool_journal(pool: &PgPool, pool_id: i64) -> i64 {
+    sqlx::query_scalar(
+        "SELECT COALESCE(sum(CASE WHEN p.debit_account = $2 THEN p.amount ELSE -p.amount END), 0)::bigint \
+           FROM posting_line p JOIN trx_line l ON l.id = p.trx_line_id \
+          WHERE l.pool_id = $1 AND $2 IN (p.debit_account, p.credit_account)",
+    )
+    .bind(pool_id)
+    .bind(INV_ACCT)
+    .fetch_one(pool)
+    .await
+    .expect("pool journal")
+}
+
 /// Cost corrections whose journal row does not carry the date of the corrected
 /// issue, or whose line does not carry the time of the run. The fixtures never
 /// date an issue within a day of the run.
@@ -1137,14 +1151,14 @@ pub async fn assert_strict_settled(
         let journal: i64 = sqlx::query_scalar(
             "SELECT COALESCE(sum(CASE WHEN g.credit_account = $2 THEN g.amount ELSE -g.amount END), 0)::bigint \
                FROM trx_line l JOIN posting_line g ON g.trx_line_id = l.id \
-              WHERE l.source_trx_line_id = $1 AND l.line_type = 'cost_adjustment_line'",
+              WHERE l.id = $1 OR l.source_trx_line_id = $1",
         )
         .bind(id)
         .bind(INV_ACCT)
         .fetch_one(pool)
         .await
         .unwrap();
-        assert_eq!(journal, value - observed, "{what}: journal");
+        assert_eq!(journal, value, "{what}: journal");
         let (drawn, draws): (i64, i64) = sqlx::query_as(
             "SELECT COALESCE(sum(qty), 0)::bigint, COALESCE(sum(value), 0)::bigint \
                FROM cost_layer_consumption \
@@ -1176,13 +1190,14 @@ pub async fn assert_strict_settled(
     let stock: (i64, i64) =
         expected.iter().fold((0, 0), |sum, l| (sum.0 + l.1, sum.1 + l.2));
     assert_eq!((qty, value), (stock.0 - short.0, stock.1 - short.1), "{tag}: stock, pool {pool_id}");
+    assert_eq!(pool_journal(pool, pool_id).await, value, "{tag}: inventory account, pool {pool_id}");
     let settled = settlement_of(pool, pool_id).await.expect("settled pool has a row");
     assert_eq!((settled.1, settled.2), (entries.last().map(|e| e.id), false), "{tag}: frontier, pool {pool_id}");
     assert_transfer_receipts(pool, pool_id, entries, tag).await;
 }
 
 /// The journal rows of each transfer receipt of a pool, with the corrections, add
-/// up to the value that `entries` gives it. FIFO and LIFO post only corrections.
+/// up to the value that `entries` gives it.
 pub async fn assert_transfer_receipts(
     pool: &PgPool,
     pool_id: i64,
@@ -1191,8 +1206,7 @@ pub async fn assert_transfer_receipts(
 ) {
     let mut booked: Vec<(i64, i64)> = sqlx::query_as(
         "SELECT r.id, COALESCE(j.value, 0)::bigint \
-                      + CASE WHEN p.method = 'wac' THEN 0 ELSE r.value_amount END \
-           FROM trx_line r JOIN pool p ON p.id = r.pool_id \
+           FROM trx_line r \
            LEFT JOIN LATERAL ( \
                SELECT sum(CASE WHEN g.debit_account = $2 THEN g.amount ELSE -g.amount END) AS value \
                  FROM trx_line l JOIN posting_line g ON g.trx_line_id = l.id \
@@ -1275,15 +1289,7 @@ pub async fn assert_average_settled(pool: &PgPool, pool_id: i64, tag: &str) {
     if qty > 0 {
         assert_eq!(unit_cost, banker_div(value_sum as i128, qty), "{tag}: average {pool_id}");
     }
-    let journal: i64 = sqlx::query_scalar(
-        "SELECT sum(CASE WHEN p.debit_account = $2 THEN p.amount ELSE -p.amount END)::bigint \
-           FROM posting_line p JOIN trx_line l ON l.id = p.trx_line_id WHERE l.pool_id = $1",
-    )
-    .bind(pool_id)
-    .bind(INV_ACCT)
-    .fetch_one(pool)
-    .await
-    .unwrap();
+    let journal = pool_journal(pool, pool_id).await;
     assert_eq!(journal, value_sum, "{tag}: inventory account == value_sum, pool {pool_id}");
     assert_eq!(layer_value(pool, pool_id).await, 0, "{tag}: no layers, pool {pool_id}");
 }

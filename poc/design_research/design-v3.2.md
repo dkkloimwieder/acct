@@ -133,7 +133,7 @@ Two shapes, both PG-native, chosen per call site. Both share one dispatch (`subm
 so their semantics differ only in transaction boundary and admission point.
 
 **Direct single-statement (SPIKE-B).** One kept-plan statement per line folds the aggregate mutation,
-the `trx_line` write, and (for WAC) the `posting_line` on PG's own tuple lock. Data-modifying CTEs
+the `trx_line` write and the `posting_line` on PG's own tuple lock. Data-modifying CTEs
 chain off the aggregate mutation, so a failed gate atomically writes nothing.
 
 **Staging-table outbox (SPIKE-A).** The caller's enqueue is an in-tx heap `INSERT` into
@@ -145,7 +145,7 @@ row *is* the status: durable, observable, cleanly re-claimed after a committer c
 
 | Method | Quantity | Cost | Journal |
 |---|---|---|---|
-| FIFO / LIFO | No check. The aggregate can go negative | Observed provisional cost recorded on the line, by the pool's basis (§3.2) | **None** as built — recalc posts the only cost legs (alt C). A provisional cost leg at observed cost is **decided, pending implementation**: see §5.4 |
+| FIFO / LIFO | No check. The aggregate can go negative | Observed provisional cost recorded on the line, by the pool's basis (§3.2) | A receipt posts its value. An issue posts at the observed cost, and the engine posts the difference to the final cost (§5.4) |
 | WAC | No check. The aggregate can go negative | An estimate: the share of the pool value (§3.3), plus a temporary cost for a shortage by the pool's basis (§3.2). The recalc engine makes it final (§5.1b) | Cost leg posts at the estimate |
 | STD | No check. The aggregate can go negative | Final: the standard cost of the date | Cost leg posts |
 | Specific | The unit must be in stock (§3.1) | Final | Cost leg posts |
@@ -410,8 +410,7 @@ manual_adjustment_line`; `revaluation ← revaluation_line`. A caller cannot sub
 `revaluation_run` or the line type `revaluation_line`. Only `ledger_change_standard_cost` writes them.
 
 A touched pool whose `(sku_id, location_id)` has no map row **fails loud** (`MissingPostingAccounts`)
-at submit time — including for FIFO/LIFO, which post no journal row on the hot path, because the
-engine must find the config later and a submit-time check is the early, cheap place to fail.
+at submit time, for every method.
 
 **Admission control.** The direct path probes the throttled set before any write and rejects with
 `53400`; the staging path is gated by a `BEFORE INSERT` trigger on `ledger_inbox`. The probe is one
@@ -448,9 +447,8 @@ close to surface the misconfiguration: populate `variance_acct` for every pool a
 
 ## 5. Recalc engine
 
-The engine assigns the final cost of every FIFO, LIFO and WAC issue. Under alt C it is the **sole costing
-plane for FIFO/LIFO pools**: their hot-path appends post no GL, so recalc produces the only authoritative
-valuation. A WAC issue posts an estimate, and the engine posts the difference (§5.1b). Its backlog gates whenever any
+The engine assigns the final cost of every FIFO, LIFO and WAC issue. Each issue first posts an estimate (§5.4, §5.1b),
+and the engine posts the difference. Only the engine knows the layers of a FIFO or LIFO pool. Its backlog gates whenever any
 authoritative cost is needed — not merely when a correction lands.
 
 ### 5.1 The pass
@@ -541,10 +539,8 @@ Example: a pool receives 10 at 100, and then issues 5 at the estimate 500. Later
 arrives with an earlier date. The pass changes the issue to 750 and posts a correction of 250 on the date of the
 issue. The pool keeps 15 units with the value 2,250.
 
-Three parts differ from FIFO and LIFO:
+Two parts differ from FIFO and LIFO:
 
-- **First prior value.** It is the amount that the hot path posted. A FIFO or LIFO issue posted nothing, so its
-  first prior value is the quantity × the observed cost.
 - **Checkpoint.** `pool_settlement.settled_qty` and `settled_value` hold the stock at `settled_through_*`. A
   WAC pool has no layer rows and no `cost_layer_consumption` rows.
 - **No residue.** Every posting changes `value_sum` by its exact amount. So at the head of the stream
@@ -707,7 +703,7 @@ deadlock with a change, and Postgres then aborts one of them. The caller repeats
 ### 5.2 Idempotency (generation-delta, Model 1)
 
 The authoritative cost of a depletion is its **max-generation `cost_settlement` row**;
-`prior_value` is the `authoritative_value` of generation N−1 (or the observed value at N = 1), and the two
+`prior_value` is the `authoritative_value` of generation N−1 (or the posted estimate at N = 1), and the two
 unit costs are for display. The GL
 posted is exactly the delta. This yields the re-run contract directly: a repeated pass over an
 unchanged stream computes identical costs, finds zero deltas, posts nothing, and does not bump the
@@ -746,23 +742,31 @@ events settle promptly while invalidating already-settled costs behind them, so 
 in this counter. Their cost is re-cost write amplification, bounded today by cadence and the close
 gate.
 
-### 5.4 The FIFO/LIFO provisional cost leg — decided, pending implementation
+### 5.4 The journal entry of a FIFO or LIFO entry
 
-As built, a FIFO/LIFO hot-path append posts **no** journal row (§3): the aggregate moves, the observed
-cost lands on the line, and recalc posts the only cost legs. That leaves mid-period GL for
-layer-tracked SKUs qty-only, which the document-cost dossier found too thin a substrate for the
-document layer to port against — a consumer reading COGS between closes gets nothing rather than an
-approximation it can label.
+Decided with convergence Q2 (`design-v3.2-backport-document-cost.md` §5.4, option c), built as `acct-zrju.7`. Every FIFO
+and LIFO entry posts to the journal in the same statement that moves the aggregate:
 
-**The decision, ratified with convergence Q2:** the FIFO/LIFO hot path **gains a provisional cost leg
-at observed cost**, in the `wac_periodic` idiom — the leg posts at the running observed number, is
-marked provisional, and recalc's generation-delta trues it to authoritative exactly as it does today.
-Nothing about §5.2 idempotency or the R-1/R-2 replay changes; the leg is an additional write on the
-append path, not a new costing plane.
+- A receipt posts exactly its value (§3.4). One statement serves the receipts of WAC, FIFO and LIFO.
+- An issue posts its quantity at the temporary cost of the pool's basis (§3.2).
+- A transfer receipt posts its share of the shipment's latest value (§5.1d).
 
-Implementation and its measurement — the write-amplification cost of one more journal row per FIFO/LIFO
-append is the open question — ride **`acct-zrju.7`**. Until that ships, the §3 table's `None` is the
-as-built truth and this section is the recorded decision, not a description of behaviour.
+The engine then posts the difference between the final value and the posted value, on the date of the entry (§3a). So the
+first prior value of every issue is the amount in the journal (§5.2). The engine fails if an issue has no journal row.
+
+Example: a pool receives 10 at 100 and 10 at 300. The journal has 4,000 in stock. An issue of 15 leaves at the average
+200, so the journal posts 3,000 to the cost account. Under FIFO the final cost is 2,500. The engine posts 500 back, and
+the stock account has the last 5 units at 1,500.
+
+Each statement posts exactly the amount that it moves in `value_sum`. So the inventory account of a pool is equal to
+`value_sum` at every moment, for WAC, FIFO and LIFO. V2 compares the two.
+
+The residue of a close (§7.1) has a matching journal value. The value that it moves came from an entry that the journal
+already has, for example a receipt that the engine never saw. So the sweep posts it, and the next close after a reopen
+posts the opposite.
+
+The extra journal row adds work to each FIFO and LIFO entry. The size of that cost is not measured. The measurement belongs
+to the baseline of `acct-63qs.6`.
 
 ### 5a. The mid-period valuation read contract
 
@@ -881,8 +885,8 @@ is what repairs it — recorded as an **escalation path** (§7), not an unfinish
 ## 7. Close
 
 `ledger_close_period(period_id, actor, force)` takes two or more calls, and each call is one transaction. The caller calls
-again while the report has the state `closing`. The field `step` names the step that ended a call. Under alt C the mid-period GL
-for FIFO/LIFO pools is qty-only and the engine's authoritative valuation lands continuously, so close
+again while the report has the state `closing`. The field `step` names the step that ended a call. The mid-period
+journal holds estimates for FIFO, LIFO and WAC, and the engine's authoritative valuation lands continuously, so close
 is a **consistency gate plus a finalize stamp** — not an adjustment storm.
 
 The period boundary convention is used identically by the admission guards, the gate, and the sweep: a
@@ -959,7 +963,7 @@ A gate failure returns the per-pool lag plus the G2b gross-value magnitude, so n
 forced close is ever silent about the size of the move it would emit.
 
 **3. Drain and sweep.** **Force never skips the fold** — it pays the remainder synchronously, because
-there is no provisional cost leg to fall back on. It waives only the drain arm's refusal; the
+an estimate must not get into a closed period. It waives only the drain arm's refusal; the
 feed-currency and halt arms stand regardless. Each gate-scoped pool is
 claimed by its queue row (waiting out workers), its aggregate row locked — every hot-path FIFO, LIFO and WAC
 statement touches the aggregate first, so no physical event can commit on a swept pool until this
@@ -1147,8 +1151,8 @@ open write-amplification axis, `acct-m0ab`), and a generation-collision wedge in
 
 ## 9. Bounds and posture
 
-**Q3a — the ratified posture, with bounds.** Alt C is ratified: the hot path records physical events
-only for layer-tracked methods; recalc is the sole costing engine for them; STD and specific remain
+**Q3a — the ratified posture, with bounds.** Alt C is ratified: the hot path never assigns the final cost of a
+layer-tracked method, and posts a temporary cost only (§5.4); recalc is the sole costing engine for them; STD and specific remain
 **final on the hot path** for *cost*; a WAC issue posts an estimate that recalc makes final (owner
 amendment of 2027-01-01, §5.1b); close is a consistency gate plus a finalize stamp; force drains,
 never bypasses. Ratification is **with bounds**, to be specified during hardening (natural home

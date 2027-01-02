@@ -12,10 +12,9 @@
 //!     - WAC — SPIKE-B single-statement commutative CTEs (a depletion takes its
 //!       share of the pool value, and a temporary cost for a shortage, cost
 //!       leg posted). No `pool_lock`, no Rust round-trip.
-//!     - FIFO / LIFO — alt-C appends (design-v3.1 §16): record the physical
-//!       event with an observed cost, fire the commutative aggregate delta
-//!       unconditionally (negative qty allowed, as for WAC and STD), post NO
-//!       cost leg. The recalc engine is their sole costing plane.
+//!     - FIFO / LIFO — the same shape: a receipt posts its value, and a depletion
+//!       posts at the temporary cost of the pool's basis. The recalc engine alone
+//!       knows the layers, and it posts the difference to the final cost.
 //!     - STD / specific — the ledger-core dispatch (stateful / multi-leg):
 //!       pool-row locks, hydrate, `plan_apply`, bulk write.
 //!

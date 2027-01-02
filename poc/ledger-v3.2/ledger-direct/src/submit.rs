@@ -4,10 +4,7 @@
 //! Wire contract (§4): callers send inventory facts only — `(pool_id,
 //! line_type, qty)` per line, and the total `value` of each receipt. The ledger resolves debit/credit (and
 //! the STD variance account) from `posting_account_map`; a touched pool with no
-//! row there fails loud (MissingPostingAccounts) regardless of method — FIFO/
-//! LIFO appends post no journal row on the hot path, but the recalc engine
-//! posts their cost legs later and must find the config then, so the check is
-//! at submit time.
+//! row there fails loud (MissingPostingAccounts) regardless of method.
 //!
 //! Per-submission pipeline:
 //!   0. backpressure admission check (direct path only, recalc-c §5): a
@@ -587,16 +584,16 @@ fn dispatch_cte_line(line: &TrxLineRequest, cfg: &PoolCfg, trx_id: i64, posted_a
     let lt = line.line_type.as_sql();
     let accounts = cfg.accounts.as_ref().expect("validated in apply_submission");
 
-    let receipt_value = || match line.shipment_line_id {
-        Some(_) => next_transfer_share(line, 0),
-        None => line.value,
-    };
+    // The map stores each pair in the receipt direction.
+    let (rcv_debit, rcv_credit) = accounts.pair_for(line.line_type);
 
     match (cfg.method, line.qty > 0) {
-        (PoolMethod::Wac, true) => {
-            let (debit, credit) = accounts.pair_for(line.line_type);
-            let value = receipt_value();
-            let res = cte::wac_receipt(
+        (PoolMethod::Wac | PoolMethod::Fifo | PoolMethod::Lifo, true) => {
+            let value = match line.shipment_line_id {
+                Some(_) => next_transfer_share(line, 0),
+                None => line.value,
+            };
+            let res = cte::receipt(
                 line.pool_id,
                 line.qty,
                 banker_div(value as i128, line.qty),
@@ -606,13 +603,12 @@ fn dispatch_cte_line(line: &TrxLineRequest, cfg: &PoolCfg, trx_id: i64, posted_a
                 lt,
                 line.source_id,
                 posted_at_txt,
-                debit,
-                credit,
+                rcv_debit,
+                rcv_credit,
             );
-            expect_row(res, "wac receipt", line.pool_id);
+            expect_row(res, "receipt", line.pool_id);
         }
         (PoolMethod::Wac, false) => {
-            let (rcv_debit, rcv_credit) = accounts.pair_for(line.line_type);
             let res = cte::wac_deplete(
                 line.pool_id,
                 abs_qty(line),
@@ -627,21 +623,6 @@ fn dispatch_cte_line(line: &TrxLineRequest, cfg: &PoolCfg, trx_id: i64, posted_a
             );
             expect_row(res, "wac depletion", line.pool_id);
         }
-        (PoolMethod::Fifo | PoolMethod::Lifo, true) => {
-            let value = receipt_value();
-            let res = cte::fl_receipt(
-                line.pool_id,
-                line.qty,
-                banker_div(value as i128, line.qty),
-                value,
-                line.shipment_line_id,
-                trx_id,
-                lt,
-                line.source_id,
-                posted_at_txt,
-            );
-            expect_row(res, "fifo/lifo receipt", line.pool_id);
-        }
         (PoolMethod::Fifo | PoolMethod::Lifo, false) => {
             let res = cte::fl_deplete(
                 line.pool_id,
@@ -652,6 +633,8 @@ fn dispatch_cte_line(line: &TrxLineRequest, cfg: &PoolCfg, trx_id: i64, posted_a
                 lt,
                 line.source_id,
                 posted_at_txt,
+                rcv_credit,
+                rcv_debit,
             );
             expect_row(res, "fifo/lifo depletion", line.pool_id);
         }
@@ -713,8 +696,7 @@ fn abs_qty(line: &TrxLineRequest) -> i64 {
     }
 }
 
-/// The unconditional statements (receipts, fifo/lifo depletions) always write
-/// their line; an empty result means a bug, not a business condition.
+/// The statements always write their line; an empty result means a bug, not a business condition.
 fn expect_row(res: Result<Option<i64>, pgrx::spi::Error>, what: &str, pool_id: i64) {
     match res {
         Ok(Some(_)) => {}

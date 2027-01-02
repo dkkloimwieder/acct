@@ -1,6 +1,6 @@
 //! Acceptance tests for `ledger_submit_trx` per-method dispatch (design-v3.2
 //! §3/§4): WAC via the SPIKE-B commutative CTEs (posts GL),
-//! FIFO/LIFO via alt-C appends (no GL), a depletion beyond the stock for each,
+//! FIFO/LIFO at a temporary cost, a depletion beyond the stock for each,
 //! STD/specific via the ledger-core path (variance leg, K=1 layers), plus the
 //! wire-contract failure modes and the multi-line mixed dispatch.
 
@@ -8,6 +8,20 @@ mod common;
 
 use common::*;
 use serde_json::json;
+use sqlx::PgPool;
+
+/// The journal rows of a trx: event, amount, debit and credit.
+async fn journal(pool: &PgPool, trx_id: i64) -> Vec<(String, i64, i64, i64)> {
+    sqlx::query_as(
+        "SELECT p.event_type::text, p.amount, p.debit_account, p.credit_account \
+           FROM posting_line p JOIN trx_line t ON t.id = p.trx_line_id \
+          WHERE t.trx_id = $1 ORDER BY p.id",
+    )
+    .bind(trx_id)
+    .fetch_all(pool)
+    .await
+    .unwrap()
+}
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[ignore = "needs running poc_v3_2 with ledger_direct installed"]
@@ -114,15 +128,16 @@ async fn direct_methods() {
     .await;
     assert_eq!(mismatches, 0, "posted_at denorm");
 
-    // ── FIFO: alt-C append — no GL ──────────────────────────── ─────────
+    // ── FIFO: receipts post their value, issues a temporary cost ─────────
     reset_state(&pool).await;
     let f = seed_fixture(&pool, "fifo", "running_avg").await;
 
-    submit(&pool, "po_receipt", 10, json!([line(f.pool_id, "po_receipt_line", 5, 100)]))
-        .await
-        .expect("fifo receipt");
+    let trx =
+        submit(&pool, "po_receipt", 10, json!([line(f.pool_id, "po_receipt_line", 5, 100)]))
+            .await
+            .expect("fifo receipt");
     assert_eq!(aggregate(&pool, f.pool_id).await, Some((5, 100, 500)));
-    assert_eq!(count(&pool, "SELECT count(*) FROM posting_line").await, 0, "no cost leg (alt C)");
+    assert_eq!(journal(&pool, trx).await, vec![("inventory_receipt".into(), 500, INV_ACCT, AP_ACCT)]);
 
     // Deplete beyond on-hand: SUCCEEDS, aggregate goes negative (flagged, not
     // rejected), average preserved, observed cost = pre-update average.
@@ -142,7 +157,12 @@ async fn direct_methods() {
             .await
             .unwrap();
     assert_eq!(observed, 100, "observed cost = running average");
-    assert_eq!(count(&pool, "SELECT count(*) FROM posting_line").await, 0, "still no cost leg");
+    assert_eq!(
+        journal(&pool, trx_over).await,
+        vec![("inventory_depletion".into(), 800, ADJ_ACCT, INV_ACCT)],
+        "8 at the temporary cost 100"
+    );
+    assert_eq!(inventory_balance(&pool).await, -300, "the account follows the pool");
 
     // Zero-crossing replenishment (§3.6): -300 value catches up through the
     // receipt; the average re-derives from the corrected book value.
@@ -185,6 +205,10 @@ async fn direct_methods() {
     assert_eq!(observed, 70, "standard-basis observed cost");
     // value_sum depletes at the standard basis: 500 - 2*70 = 360.
     assert_eq!(aggregate(&pool, f.pool_id).await, Some((3, 120, 360)), "std-basis value math");
+    assert_eq!(
+        journal(&pool, trx_std).await,
+        vec![("inventory_depletion".into(), 140, ADJ_ACCT, INV_ACCT)]
+    );
 
     // Missing standard_cost on a standard-basis depletion fails loud.
     let f3 = seed_pool(&pool, 3, 3, 3, "fifo", "standard").await;
@@ -430,8 +454,8 @@ async fn direct_methods() {
     assert_eq!(aggregate(&pool, f_std.pool_id).await, Some((10, 50, 500)));
     assert_eq!(aggregate(&pool, f_wac.pool_id).await, Some((4, 25, 100)));
     assert_eq!(aggregate(&pool, f_fifo.pool_id).await, Some((7, 30, 210)));
-    // GL: std main + std variance + wac receipt = 3 postings; fifo posts none.
-    assert_eq!(count(&pool, "SELECT count(*) FROM posting_line").await, 3, "mixed GL legs");
+    // GL: std main + std variance + wac receipt + fifo receipt.
+    assert_eq!(count(&pool, "SELECT count(*) FROM posting_line").await, 4, "mixed GL legs");
 
     // Same-pool line order is preserved: receipt then deplete in one call.
     let trx_seq = submit(

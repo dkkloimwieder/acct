@@ -84,6 +84,8 @@ async fn reopen_repairs_a_period_that_closed_without_an_entry() {
         assert_eq!(close_period(&pool, 1, "first", true).await["closed"], json!(true));
         let second = deplete_at(&pool, f.pool_id, 5, N09, 60).await;
         assert_eq!(close_period(&pool, 2, "first", true).await["closed"], json!(true));
+        let book = aggregate(&pool, f.pool_id).await.unwrap().2;
+        assert_eq!(inventory_balance(&pool).await, book, "the account follows the pool");
         let wrong = authoritative_of(&pool, first).await;
         assert_ne!(variance_balance(&pool).await, 0, "the first close did not know the receipt");
 

@@ -1,7 +1,7 @@
 //! `ledger_close_period` / `ledger_settle_pool` — close-time finalize
 //! (design-v3.2 §7; recalc-e).
 //!
-//! Under alt C the mid-period GL for FIFO/LIFO pools is qty-only; recalc's
+//! The mid-period journal holds estimates for FIFO, LIFO and average cost; recalc's
 //! authoritative valuation lands continuously and close is a consistency gate
 //! plus a finalize stamp, not an adjustment storm (recalc-e §1). Each call of
 //! `ledger_close_period(period_id, actor, force)` is one transaction, and a close
@@ -39,8 +39,8 @@
 //!    ≤ end-of-period. Gate fail without `force` returns the
 //!    per-pool lag + the G2b gross-value magnitude so no forced close is
 //!    silent (recalc-e §6); the caller re-invokes.
-//! 3. **Drain + sweep** (recalc-e §5/§6). Force never SKIPS the fold — there is
-//!    no provisional cost leg to fall back on, so force means the close pays
+//! 3. **Drain + sweep** (recalc-e §5/§6). Force never SKIPS the fold — an
+//!    estimate must not get into a closed period, so force means the close pays
 //!    the remainder synchronously. It waives only the drain arm's refusal; the
 //!    feed-currency and halt arms stand regardless. Every gate-scoped pool is
 //!    swept: claim its queue row (per-pool exclusivity, waiting out workers),

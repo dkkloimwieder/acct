@@ -2,9 +2,9 @@
 //! recalc-a/b/c/d).
 //!
 //! The recalc engine assigns the final cost of every FIFO, LIFO and average cost
-//! depletion. FIFO/LIFO hot-path appends record an observed provisional cost and
-//! post no GL (alt C, design-v3.1 §16). An average cost issue posts an estimate
-//! from the average in arrival order (design-v3.2 §5.1b, §5.1c). Each call to
+//! depletion. The hot path posts each of them at an estimate: FIFO and LIFO at the
+//! temporary cost of the pool's basis (design-v3.2 §3.2), and average cost at the
+//! average in arrival order (§5.1b, §5.1c). Each call to
 //! this function is one worker tick:
 //!
 //! 1. **Claim** ONE dirty pool from `recalc_queue` (`FOR UPDATE SKIP LOCKED`,
@@ -38,7 +38,7 @@
 //!    nothing and do not bump the generation (D6).
 //! 4. **Materialize** the open layers (`pool_state.layer_id > 0`, the next
 //!    pass's checkpoint) and fold the net GL delta into the aggregate row's
-//!    `value_sum` (provisional net → authoritative net, recalc-d §6).
+//!    `value_sum` (estimated net → authoritative net, recalc-d §6).
 //! 5. **Settle**: advance `settled_through_*`, bump the generation iff
 //!    anything was written, and clear the recost floor ONLY if it still equals
 //!    the claimed value — a feed batch may have lowered it mid-pass, and that
@@ -201,8 +201,8 @@ struct Pending {
     inbound: bool,
     line_type: String,
     prior_unit_cost: i64,
-    /// False when no authoritative cost exists yet; the prior is then the
-    /// observed cost.
+    /// False when no authoritative cost exists yet; the prior is then the amount
+    /// that the hot path posted.
     had_settlement: bool,
     prior_value: i128,
     /// Authoritative value − prior value, i128 against overflow.
@@ -353,7 +353,7 @@ pub(crate) fn run_claimed_pass(claim: &Claim) -> PassOutcome {
     let shortage = open_shortage(&costings);
 
     // Generation-delta write set: a depletion writes gen-N rows iff it has no
-    // authoritative record yet (prior = what the hot path posted or observed)
+    // authoritative record yet (prior = what the hot path posted)
     // or its authoritative value moved (prior = the gen-N-1 authoritative).
     // A transfer receipt writes rows only if its value moved.
     let receipts: Vec<DepletionCosting> = scanned
@@ -375,10 +375,14 @@ pub(crate) fn run_claimed_pass(claim: &Claim) -> PassOutcome {
     let mut pending: Vec<Pending> = Vec::new();
     let lines = costings.into_iter().map(|c| (c, false));
     for (c, inbound) in lines.chain(receipts.into_iter().map(|c| (c, true))) {
-        let prior = priors.remove(&c.depletion_trx_line_id).unwrap_or(Prior {
-            unit_cost: c.observed_unit_cost,
-            value: c.observed_unit_cost as i128 * c.qty as i128,
-            settled: false,
+        let prior = priors.remove(&c.depletion_trx_line_id).unwrap_or_else(|| {
+            bail(
+                PgSqlErrorCode::ERRCODE_INTERNAL_ERROR,
+                format!(
+                    "ledger_recalc_step: entry {} has no journal row",
+                    c.depletion_trx_line_id
+                ),
+            )
         });
         let delta = c.authoritative_value - prior.value;
         if delta != 0 || (!prior.settled && !inbound) {
@@ -1301,8 +1305,7 @@ fn scan_events(pool_id: i64, from: &ScanFrom) -> Vec<Scanned> {
 
 /// What the journal carries per depletion or transfer receipt: its
 /// max-generation `cost_settlement` row, else the value of the receipt or the cost
-/// leg of the depletion. A FIFO or LIFO depletion has neither before its first
-/// settlement, and is absent.
+/// leg of the depletion.
 fn load_priors<'a>(costings: impl Iterator<Item = &'a DepletionCosting>) -> HashMap<i64, Prior> {
     let ids: Vec<i64> = costings.map(|c| c.depletion_trx_line_id).collect();
     if ids.is_empty() {
@@ -1312,12 +1315,9 @@ fn load_priors<'a>(costings: impl Iterator<Item = &'a DepletionCosting>) -> Hash
         let mut out = HashMap::new();
         for (sql, settled) in [
             (
-                "SELECT t.id, t.unit_cost, COALESCE(t.value_amount, p.amount) \
-                   FROM trx_line t \
-                   LEFT JOIN posting_line p \
-                     ON p.trx_line_id = t.id AND p.event_type = 'inventory_depletion' \
-                  WHERE t.id = ANY($1::bigint[]) \
-                    AND (t.value_amount IS NOT NULL OR p.id IS NOT NULL)",
+                "SELECT t.id, t.unit_cost, p.amount \
+                   FROM trx_line t JOIN posting_line p ON p.trx_line_id = t.id \
+                  WHERE t.id = ANY($1::bigint[])",
                 false,
             ),
             (
@@ -1624,7 +1624,7 @@ fn materialize_layers(pool_id: i64, layers: &[StrictLayer]) {
 }
 
 /// Fold this pass's net GL delta into the aggregate's `value_sum`
-/// (provisional net → authoritative net, recalc-d §6). Single-statement
+/// (estimated net → authoritative net, recalc-d §6). Single-statement
 /// read-modify-write on the row's own lock — commutative with concurrent
 /// hot-path appends. Mirrors the FL CTE conventions: numeric mid-expression,
 /// derived average preserved while qty <= 0.

@@ -1,7 +1,7 @@
 //! The commutative single-statement CTEs (SPIKE-B shape, design-v3.2 §3).
 //!
-//! Each statement folds the aggregate mutation + trx_line (+ posting_line for
-//! WAC) into ONE kept-plan statement on PG's own tuple lock — no `pool_lock`
+//! Each statement folds the aggregate mutation + trx_line + posting_line into ONE
+//! kept-plan statement on PG's own tuple lock — no `pool_lock`
 //! table, no sorted-acquisition protocol, no Rust round-trip. The derived
 //! running-average unit_cost is computed in-statement via `banker_div`
 //! (migration 0010, byte-faithful to `ledger_core::numeric::banker_div`).
@@ -10,20 +10,20 @@
 //! the `FROM mv` / `FROM ins_tl` chaining makes every downstream write cascade
 //! off the aggregate mutation.
 //!
-//! Five statements:
-//! - WAC receipt / depletion — the cost leg posts. A depletion posts its
-//!   share of the book value (design-v3.2 §3.3), and a temporary cost for the
-//!   quantity that the stock does not cover. Both are estimates, which the
-//!   recalc engine replaces (§5.1b).
-//! - WAC value adjustment — adds a value to the aggregate, with no quantity.
-//! - FIFO/LIFO receipt / depletion — alt-C appends (design-v3.1 §16): no posting_line
-//!   (recalc posts the only cost legs), observed cost recorded on the line
-//!   (running average, or the basis cost passed by the caller). The unit_cost
-//!   derivation preserves the prior average whenever the new qty is <= 0
-//!   (§3.6: no meaningful average into an unreplenished short position); the
+//! Four statements:
+//! - Receipt (WAC, FIFO, LIFO) — posts exactly the value that the caller sends.
+//! - WAC depletion — posts its share of the book value (design-v3.2 §3.3), and a
+//!   temporary cost for the quantity that the stock does not cover.
+//! - FIFO/LIFO depletion — posts the quantity at a temporary cost (§3.2): the
+//!   running average, or the basis cost passed by the caller. The
 //!   missing-aggregate case (depletion before any receipt) upserts the row at
 //!   negative qty, with the standard cost as its average, or 0 if there is no
 //!   standard cost.
+//! - WAC value adjustment — adds a value to the aggregate, with no quantity.
+//!
+//! The amount of a depletion is an estimate, which the recalc engine replaces (§5.1).
+//! Every statement posts exactly the amount that it moves in `value_sum`, so the
+//! inventory account and the pool always agree.
 //!
 //! No statement refuses a quantity. The aggregate can go negative, and the period
 //! close refuses a negative pool (design-v3.2 §7.1).
@@ -42,10 +42,9 @@ type Int8 = i64;
 type Text = String;
 
 thread_local! {
-    static PLAN_WAC_RECEIPT: RefCell<Option<OwnedPreparedStatement>> = const { RefCell::new(None) };
+    static PLAN_RECEIPT: RefCell<Option<OwnedPreparedStatement>> = const { RefCell::new(None) };
     static PLAN_WAC_DEPLETE: RefCell<Option<OwnedPreparedStatement>> = const { RefCell::new(None) };
     static PLAN_WAC_ADJUST: RefCell<Option<OwnedPreparedStatement>> = const { RefCell::new(None) };
-    static PLAN_FL_RECEIPT: RefCell<Option<OwnedPreparedStatement>> = const { RefCell::new(None) };
     static PLAN_FL_DEPLETE: RefCell<Option<OwnedPreparedStatement>> = const { RefCell::new(None) };
 }
 
@@ -54,7 +53,7 @@ thread_local! {
 /// line (NULL unless a transfer receipt). The value is the cost of the receipt,
 /// and the unit cost is its rounded display. A pool that stays short keeps its
 /// last average.
-const WAC_RECEIPT: &str = "\
+const RECEIPT: &str = "\
 WITH mv AS ( \
   INSERT INTO pool_state (pool_id, layer_id, qty, unit_cost, value_sum) \
   VALUES ($1, 0, $2, banker_div($10::numeric, $2), $10) \
@@ -153,39 +152,14 @@ ins_pl AS ( \
 ) \
 SELECT id FROM ins_tl";
 
-/// $1 pool_id, $2 qty(>0), $3 unit_cost, $4 trx_id, $5 line_type, $6 line
-/// source_id, $7 posted_at, $8 shipment line (NULL unless a transfer receipt), $9
-/// value. No posting_line (alt C); the unit_cost derivation
-/// preserves the prior average when the receipt lands on a still-short pool
-/// (new qty <= 0).
-const FL_RECEIPT: &str = "\
-WITH mv AS ( \
-  INSERT INTO pool_state (pool_id, layer_id, qty, unit_cost, value_sum) \
-  VALUES ($1, 0, $2, $3, $9) \
-  ON CONFLICT (pool_id, layer_id) DO UPDATE \
-     SET qty       = pool_state.qty + $2, \
-         value_sum = pool_state.value_sum + $9, \
-         unit_cost = CASE WHEN pool_state.qty + $2 > 0 \
-                          THEN banker_div(pool_state.value_sum::numeric + $9::numeric, \
-                                          pool_state.qty + $2) \
-                          ELSE pool_state.unit_cost END \
-  RETURNING 1 AS ok \
-), \
-ins_tl AS ( \
-  INSERT INTO trx_line (trx_id, pool_id, line_type, source_id, qty, unit_cost, value_amount, shipment_line_id, posted_at) \
-  SELECT $4, $1, $5::line_type, $6, $2, $3, $9, $8, $7::timestamptz FROM mv \
-  RETURNING id \
-) \
-SELECT id FROM ins_tl";
-
 /// $1 pool_id, $2 |qty|(>0), $3 observed cost by the pool's basis (NULL for
 /// the running average), $4 trx_id, $5 line_type, $6 line source_id, $7
-/// posted_at, $8 standard cost (NULL if none). Unconditional: no qty gate — the
+/// posted_at, $8 standard cost (NULL if none), $9 debit (swapped pair), $10
+/// credit. Unconditional: no qty gate — the
 /// aggregate goes negative and is flagged (design-v3.1 §16). A depletion with
 /// no aggregate row yet upserts one at negative qty. There is no average to
 /// observe then (`old` is the NULL row on the insert arm), so $8 stands in, or
-/// 0. The row keeps that cost as its average until stock arrives. No
-/// posting_line.
+/// 0. The row keeps that cost as its average until stock arrives.
 ///
 /// The observed cost clamps at 0 (GREATEST): a short pool replenished with
 /// less value than it shorted can cross back to positive qty with a NEGATIVE
@@ -213,12 +187,18 @@ WITH mv AS ( \
                                           - $2::numeric * GREATEST(COALESCE($3, pool_state.unit_cost), 0)::numeric, \
                                           pool_state.qty - $2) \
                           ELSE pool_state.unit_cost END \
-  RETURNING GREATEST(COALESCE($3, old.unit_cost, $8, 0), 0) AS applied_uc \
+  RETURNING GREATEST(COALESCE($3, old.unit_cost, $8, 0), 0) AS applied_uc, \
+            COALESCE(old.value_sum, 0) - new.value_sum AS amount \
 ), \
 ins_tl AS ( \
   INSERT INTO trx_line (trx_id, pool_id, line_type, source_id, qty, unit_cost, source_trx_line_id, posted_at) \
   SELECT $4, $1, $5::line_type, $6, 0 - $2, mv.applied_uc, NULL::bigint, $7::timestamptz FROM mv \
   RETURNING id \
+), \
+ins_pl AS ( \
+  INSERT INTO posting_line (trx_line_id, event_type, amount, debit_account, credit_account, posted_at) \
+  SELECT ins_tl.id, 'inventory_depletion'::posting_event_type, \
+         mv.amount, $9, $10, $7::timestamptz FROM ins_tl, mv \
 ) \
 SELECT id FROM ins_tl";
 
@@ -247,7 +227,7 @@ fn run_cte(
     })
 }
 
-pub(crate) fn wac_receipt(
+pub(crate) fn receipt(
     pool_id: i64,
     qty: i64,
     unit_cost: i64,
@@ -274,8 +254,8 @@ pub(crate) fn wac_receipt(
         shipment_line_id.into(),
     ];
     run_cte(
-        &PLAN_WAC_RECEIPT,
-        WAC_RECEIPT,
+        &PLAN_RECEIPT,
+        RECEIPT,
         &pgrx::oids_of![Int8, Int8, Int8, Int8, Text, Int8, Text, Int8, Int8, Int8, Int8],
         &args,
     )
@@ -341,36 +321,6 @@ pub(crate) fn wac_adjust(
     )
 }
 
-pub(crate) fn fl_receipt(
-    pool_id: i64,
-    qty: i64,
-    unit_cost: i64,
-    value: i64,
-    shipment_line_id: Option<i64>,
-    trx_id: i64,
-    line_type: &str,
-    line_source_id: Option<i64>,
-    posted_at_rfc3339: &str,
-) -> Result<Option<i64>, pgrx::spi::Error> {
-    let args: [DatumWithOid<'_>; 9] = [
-        pool_id.into(),
-        qty.into(),
-        unit_cost.into(),
-        trx_id.into(),
-        line_type.to_string().into(),
-        line_source_id.into(),
-        posted_at_rfc3339.to_string().into(),
-        shipment_line_id.into(),
-        value.into(),
-    ];
-    run_cte(
-        &PLAN_FL_RECEIPT,
-        FL_RECEIPT,
-        &pgrx::oids_of![Int8, Int8, Int8, Int8, Text, Int8, Text, Int8, Int8],
-        &args,
-    )
-}
-
 pub(crate) fn fl_deplete(
     pool_id: i64,
     abs_qty: i64,
@@ -380,8 +330,10 @@ pub(crate) fn fl_deplete(
     line_type: &str,
     line_source_id: Option<i64>,
     posted_at_rfc3339: &str,
+    debit: i64,
+    credit: i64,
 ) -> Result<Option<i64>, pgrx::spi::Error> {
-    let args: [DatumWithOid<'_>; 8] = [
+    let args: [DatumWithOid<'_>; 10] = [
         pool_id.into(),
         abs_qty.into(),
         basis_cost.into(),
@@ -390,11 +342,13 @@ pub(crate) fn fl_deplete(
         line_source_id.into(),
         posted_at_rfc3339.to_string().into(),
         standard_cost.into(),
+        debit.into(),
+        credit.into(),
     ];
     run_cte(
         &PLAN_FL_DEPLETE,
         FL_DEPLETE,
-        &pgrx::oids_of![Int8, Int8, Int8, Int8, Text, Int8, Text, Int8],
+        &pgrx::oids_of![Int8, Int8, Int8, Int8, Text, Int8, Text, Int8, Int8, Int8],
         &args,
     )
 }

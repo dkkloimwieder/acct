@@ -13,8 +13,8 @@
 //! rlib only carries the shared logic, compiled into each extension's `.so`.
 //!
 //! These primitives serve the ledger-core dispatch path (STD / specific — the
-//! stateful, multi-leg methods). The commutative aggregate paths (WAC and the
-//! alt-C FIFO/LIFO appends) are single CTE statements owned by `ledger-direct`
+//! stateful, multi-leg methods). The commutative aggregate paths (WAC, FIFO and
+//! LIFO) are single CTE statements owned by `ledger-direct`
 //! and never come through here (design-v3.2 §3).
 
 pub mod bulk_write;

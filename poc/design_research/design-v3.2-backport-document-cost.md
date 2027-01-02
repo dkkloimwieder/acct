@@ -125,6 +125,9 @@ already given up final-cost-at-write-time for two others?"**
 
 ### 1.5 The journal is not a complete COGS record for FIFO/LIFO
 
+> **Superseded by `acct-zrju.7` (2027-01-01).** FIFO and LIFO entries now post to the journal when they arrive, so the
+> journal is complete. See design-v3.2 §5.4. This section and §3.2 describe the state before that change.
+
 The structural fact that makes a read model necessary rather than merely convenient.
 
 For a FIFO/LIFO depletion the v3.2 hot path posts **no `posting_line`**

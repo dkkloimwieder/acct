@@ -1,8 +1,7 @@
 //! The v3.2-native conservation sweep + strict-replay oracle equivalence —
-//! the acct-0at4.5 / acct-0at4.7 survivors ported to alt-C semantics (the
-//! frozen v3.1 binaries read a v3.1-shaped dump and check a provisional cost
-//! plane FL no longer has; the invariants below are the same ideas against
-//! this schema).
+//! the acct-0at4.5 / acct-0at4.7 survivors (the frozen v3.1 binaries read a
+//! v3.1-shaped dump; the invariants below are the same ideas against this
+//! schema).
 //!
 //! Whole-run invariants (all methods):
 //!   V1  qty conservation      aggregate qty == Σ trx_line.qty per pool
@@ -10,11 +9,10 @@
 //!                             issue values − the corrections (final value −
 //!                             observed value) − the swept residue (zero-qty
 //!                             adjustment GL).
-//!                             WAC: value_sum == the pool's net amount on the
-//!                             inventory account, corrections included
-//!   V5  structural integrity  every trx has ≥1 line; FL physical lines post
-//!                             no hot-path GL; wac physical lines post
-//!                             exactly one; engine/sweep output
+//!                             FL and WAC: value_sum == the pool's net amount on
+//!                             the inventory account, corrections included
+//!   V5  structural integrity  every trx has ≥1 line; FL and wac physical lines
+//!                             post exactly one; engine/sweep output
 //!                             (cost_adjustment_line) posts exactly one,
 //!                             and a correction has the date of its issue
 //!   V6  intent                acked submissions == recorded trx (no silent
@@ -396,12 +394,14 @@ pub async fn run_verify(
             continue;
         }
 
-        // V2 to V4 for average cost, whose values are exact at every moment.
+        // V2 — the pool and the journal agree at every moment.
+        let posted = journal.get(pid).copied().unwrap_or(0);
+        if agg_value != posted {
+            report.fail(format!("V2 pool {pid} ({method}): value_sum {agg_value}, journal {posted}"));
+        }
+
+        // V3 and V4 for average cost.
         if method == "wac" {
-            let posted = journal.get(pid).copied().unwrap_or(0);
-            if agg_value != posted {
-                report.fail(format!("V2 pool {pid} (wac): value_sum {agg_value}, journal {posted}"));
-            }
             if !expect_settled || events.is_empty() {
                 continue;
             }
@@ -527,27 +527,16 @@ pub async fn run_verify(
     if orphan_trx != 0 {
         report.fail(format!("V5: {orphan_trx} trx rows with no trx_line"));
     }
-    let fl_posted: i64 = sqlx::query_scalar(
+    let physical_bad: i64 = sqlx::query_scalar(
         "SELECT count(*) FROM trx_line tl \
-           JOIN pool p ON p.id = tl.pool_id AND p.method IN ('fifo', 'lifo') \
-          WHERE tl.line_type <> 'cost_adjustment_line' \
-            AND EXISTS (SELECT 1 FROM posting_line pl WHERE pl.trx_line_id = tl.id)",
-    )
-    .fetch_one(pool)
-    .await?;
-    if fl_posted != 0 {
-        report.fail(format!("V5: {fl_posted} FL physical lines with hot-path GL (alt-C violation)"));
-    }
-    let wac_bad: i64 = sqlx::query_scalar(
-        "SELECT count(*) FROM trx_line tl \
-           JOIN pool p ON p.id = tl.pool_id AND p.method = 'wac' \
+           JOIN pool p ON p.id = tl.pool_id AND recalc_owns(p.method) \
           WHERE tl.line_type <> 'cost_adjustment_line' \
             AND (SELECT count(*) FROM posting_line pl WHERE pl.trx_line_id = tl.id) <> 1",
     )
     .fetch_one(pool)
     .await?;
-    if wac_bad != 0 {
-        report.fail(format!("V5: {wac_bad} wac physical lines without exactly one posting"));
+    if physical_bad != 0 {
+        report.fail(format!("V5: {physical_bad} FL or wac physical lines without exactly one posting"));
     }
     let adj_bad: i64 = sqlx::query_scalar(
         "SELECT count(*) FROM trx_line tl \

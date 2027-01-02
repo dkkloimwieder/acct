@@ -7,10 +7,10 @@
 //! No pgrx, no DB — unit-testable in isolation. SPI-side callers feed it a
 //! [`Snapshot`] of the touched pools and apply the returned [`PlanResult`].
 //!
-//! Hot-path entry point: [`plan_apply`], the dispatcher for the methods
-//! that post a cost leg on the hot path: WAC/STD/specific (design-v3.2 §3). FIFO/LIFO never dispatch there — under the
-//! alt-C posture (design-v3.1 §16) their hot path is an insert-only append and
-//! the recalc engine is their sole costing plane; dispatching them raises
+//! Hot-path entry point: [`plan_apply`], the dispatcher for WAC/STD/specific
+//! (design-v3.2 §3). FIFO/LIFO never dispatch there — their hot path posts a
+//! temporary cost in one SQL statement, and only the recalc engine knows their
+//! layers; dispatching them raises
 //! `MethodMismatch`. Their strict layer-walk is [`fifo::strict_fold`] /
 //! [`lifo::strict_fold`] (module `strict`), run only by the recalc engine
 //! (design-v3.2 §5 child (a)).

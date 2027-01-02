@@ -4,7 +4,7 @@ version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
 publish.workspace = true
-description = "ledger-v3.2 hot path: pgrx extension exposing ledger_submit_trx (per-method dispatch: SPIKE-B commutative CTEs for WAC, alt-C appends for FIFO/LIFO, ledger-core for STD/specific) and ledger_staging_drain (SPIKE-A staging-table committer). design-v3.2 §3/§4."
+description = "ledger-v3.2 hot path: pgrx extension exposing ledger_submit_trx (per-method dispatch: SPIKE-B commutative CTEs for WAC, FIFO and LIFO, ledger-core for STD/specific) and ledger_staging_drain (SPIKE-A staging-table committer). design-v3.2 §3/§4."
 
 [lib]
 name = "ledger_direct"

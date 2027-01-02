@@ -1,9 +1,9 @@
 //! FIFO method — strict layer-walk for the recalc engine, plus the hot-path
 //! guard.
 //!
-//! FIFO pools have no hot-path cost dispatch: under the alt-C posture their hot
-//! path is an insert-only append and the recalc engine is the sole costing
-//! plane (design-v3.1 §16 / design-v3.2 §5). [`strict_fold`] is that engine's
+//! FIFO pools have no hot-path dispatch here: their hot path posts a temporary
+//! cost in one SQL statement, and the recalc engine assigns the final cost
+//! (design-v3.2 §3.2, §5). [`strict_fold`] is that engine's
 //! per-pool fold (recalc-a §7): oldest layer first, fed in R-1
 //! `(posted_at, id)` order. The `plan_apply` dispatch entry below stays a
 //! fail-loud guard — reaching it from the hot path is a misroute, surfaced as

@@ -138,7 +138,7 @@ async fn lifo_full_replay_consumes_newest_first() {
 }
 
 /// A depletion whose authoritative cost equals its observed cost writes the
-/// settlement record with NO GL (adjustment_posting_line_id NULL, no trx), and
+/// settlement record with no correction (adjustment_posting_line_id NULL, no trx), and
 /// a re-run pass writes nothing at all and does not bump the generation (D6).
 #[tokio::test]
 #[ignore = "needs running poc_v3_2 with ledger_direct installed"]
@@ -165,7 +165,10 @@ async fn zero_delta_settles_without_gl_and_rerun_is_free() {
     .await
     .unwrap();
     assert_eq!((auth, prior, adj), (100, 100, None));
-    assert_eq!(count(&pool, "SELECT count(*) FROM posting_line").await, 0);
+    assert_eq!(
+        count(&pool, "SELECT count(*) FROM posting_line WHERE event_type = 'cost_adjustment'").await,
+        0
+    );
     assert_eq!(count(&pool, "SELECT count(*) FROM trx WHERE trx_type = 'cost_adjustment'").await, 0);
 
     // Idempotent re-run: same stream, no new generation, nothing written.
@@ -306,7 +309,7 @@ async fn incremental_pass_replays_only_the_tail() {
 }
 
 /// A depletion that no receipt covers yet is costed at its own observed
-/// (recorded) cost — deterministic, no linkage, no GL — and the frontier still
+/// (recorded) cost — deterministic, no linkage, no correction — and the frontier still
 /// advances past it.
 #[tokio::test]
 #[ignore = "needs running poc_v3_2 with ledger_direct installed"]

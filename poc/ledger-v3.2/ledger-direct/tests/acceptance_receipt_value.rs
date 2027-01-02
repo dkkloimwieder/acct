@@ -67,7 +67,6 @@ async fn every_method_keeps_the_exact_value() {
                         .await
                         .unwrap();
                 assert_eq!(issued, VALUE, "{tag}");
-                continue;
             }
             assert_eq!(inventory_balance(&pool).await, 0, "{tag}");
             let paid: i64 = sqlx::query_scalar(

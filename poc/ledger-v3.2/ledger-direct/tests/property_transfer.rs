@@ -223,15 +223,15 @@ async fn quiesce(
             assert_eq!(again["settlements_written"], json!(0), "X3 {tag}: pool {p}");
         }
         if on_circle.is_empty() {
-            assert_in_transit(pool, case.method, tag).await;
+            assert_in_transit(pool, tag).await;
         }
         return on_circle;
     }
     panic!("{tag}: the engine does not come to rest");
 }
 
-/// X6, from the final values. For average cost also from the journal.
-async fn assert_in_transit(pool: &PgPool, method: &str, tag: &str) {
+/// X6, from the journal.
+async fn assert_in_transit(pool: &PgPool, tag: &str) {
     let left: Vec<(i64, i64)> = sqlx::query_as(
         "SELECT s.id, \
                 (SELECT sum(CASE WHEN g.credit_account = $1 THEN g.amount ELSE -g.amount END)::bigint \
@@ -239,11 +239,10 @@ async fn assert_in_transit(pool: &PgPool, method: &str, tag: &str) {
                   WHERE s.id IN (l.id, l.source_trx_line_id, l.shipment_line_id) \
                      OR l.source_trx_line_id IN (SELECT id FROM trx_line WHERE shipment_line_id = s.id)) \
            FROM trx_line s \
-          WHERE s.line_type = 'transfer_shipment_line' AND $2 = 'wac' \
+          WHERE s.line_type = 'transfer_shipment_line' \
             AND -s.qty = (SELECT sum(qty) FROM trx_line WHERE shipment_line_id = s.id)",
     )
     .bind(INV_ACCT)
-    .bind(method)
     .fetch_all(pool)
     .await
     .unwrap();

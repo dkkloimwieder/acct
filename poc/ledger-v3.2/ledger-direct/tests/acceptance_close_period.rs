@@ -213,7 +213,8 @@ async fn sweep_posts_an_unexplained_value() {
     assert_eq!(misdated_corrections(&pool).await, 0);
     let dates = sqlx::query_as::<_, (i64, String)>(
         "SELECT tl.qty, (pl.posted_at AT TIME ZONE 'UTC')::text FROM posting_line pl \
-           JOIN trx_line tl ON tl.id = pl.trx_line_id ORDER BY pl.id",
+           JOIN trx_line tl ON tl.id = pl.trx_line_id \
+          WHERE pl.event_type = 'cost_adjustment' ORDER BY pl.id",
     )
     .fetch_all(&pool)
     .await
@@ -243,7 +244,7 @@ async fn close_dates_next_period_corrections_in_the_next_period() {
     assert_eq!(report["closed"], json!(true));
     let by_day = sqlx::query_as::<_, (String, i64)>(
         "SELECT (pl.posted_at AT TIME ZONE 'UTC')::date::text, count(*) FROM posting_line pl \
-           JOIN trx_line tl ON tl.id = pl.trx_line_id WHERE tl.qty <> 0 GROUP BY 1 ORDER BY 1",
+          WHERE pl.event_type = 'cost_adjustment' GROUP BY 1 ORDER BY 1",
     )
     .fetch_all(&pool)
     .await
@@ -746,7 +747,10 @@ async fn undelivered_backdate_fails_the_gate_then_closes_clean() {
     assert_eq!(forced["gate"]["feed"]["current"], json!(false));
     assert_eq!(period_state(&pool, 1).await.0, "closing");
     // Nothing was swept: no variance misbooking, aggregate untouched.
-    assert_eq!(count(&pool, "SELECT count(*) FROM posting_line").await, 1);
+    assert_eq!(
+        count(&pool, "SELECT count(*) FROM posting_line WHERE event_type = 'cost_adjustment'").await,
+        1
+    );
     assert_eq!(aggregate(&pool, f.pool_id).await.unwrap().2, settled_value + 500);
 
     // The feed catches up: floor drops, the engine re-costs at the TRUE cost

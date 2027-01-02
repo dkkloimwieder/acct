@@ -16,8 +16,8 @@ from design-v3.1 §16 (posture) / §17 (feed) / §18 (gate) / §19 (recalc risk)
   `RETURNING old.unit_cost`) for the aggregate paths + a **staging-table outbox** drained by
   `SELECT … FOR UPDATE SKIP LOCKED` committers (SPIKE-A) where batching/coalescing is wanted. Replaces
   v3.1's §6 shmem router/committer stack wholesale.
-- **Posture** — everything-provisional (alt C, §16): no cost leg on the hot path; append the physical
-  event, optionally fire the commutative qty aggregate; quantity is a **flagged running signal**
+- **Posture** — everything-provisional (alt C, §16): the hot path posts an estimate and never a final FIFO or
+  LIFO cost; it appends the physical event and fires the commutative aggregate; quantity is a **flagged running signal**
   (negative allowed, not rejected).
 - **Feed** — a logical-decoding replication slot (§17), commit-ordered, `confirmed_flush_lsn`-cursored.
 - **Wire contract** (§3.7) — callers send inventory facts only (`pool_id, line_type, qty`, and the total `value` of a receipt);
@@ -76,7 +76,7 @@ per-note and operational.
 `ledger-spi-common` + `ledger-direct`) with `ledger_submit_trx` — inventory-facts-only wire contract
 (§3.7/§4), per-method dispatch: WAC via the SPIKE-B commutative CTEs (running average
 via `RETURNING old`, cost leg posted), FIFO/LIFO via alt-C appends (no gate, flagged negative
-aggregates, observed cost on the line, NO cost leg), STD/specific via ledger-core (`plan_apply` under
+aggregates, observed cost on the line, journal rows since acct-zrju.7), STD/specific via ledger-core (`plan_apply` under
 pool-row locks — the `pool` row is the per-pool mutex; no `pool_lock` table). Mixed-method multi-line
 submissions use a two-tier lock order (core pool-row locks before commutative tuple locks, each tier
 ascending) — deadlock-free by construction. Plus `ledger_staging_drain` (SPIKE-A): `ledger_inbox`
@@ -154,7 +154,7 @@ the engine against the settlement guard), the **recalc-drain gate** (period-scop
 with activity ≤ end-of-period: no unsettled physical event and no recost floor at/below the period end;
 gate-fail without force returns per-pool lag +
 the G2b gross value so no forced close is silent), **drain + sweep** (force = drain synchronously, NEVER
-skip — there is no provisional cost leg to fall back on; every gate-scoped pool is claimed via its queue
+skip — an estimate must not get into a closed period; every gate-scoped pool is claimed via its queue
 row, its aggregate row locked — every hot-path FL statement touches the aggregate first, so no event can
 commit on a swept pool mid-sweep — drained to stream head, then trued: `value_sum := Σ open-layer value`
 in one `RETURNING old` statement whose difference, 0 unless the book value is wrong, posts as a zero-qty `cost_adjustment_line` against `posting_account_map.variance_acct`),
@@ -301,6 +301,12 @@ retried or dismissed with a name and a reason. Migrations `0046` and `0047`. See
 returns the first `trx` and writes nothing, and in the queue the second copy is `done`. A copy with other content fails
 with `EntryConflict:`. So a repeat does not stop a close. See design-v3.2 §3.1. Tests: `acceptance_repeated_entry`, I11
 in `property_ledger_submit_trx`, and E5 in `property_ledger_staging_drain`.
+
+**Journal entries of FIFO and LIFO (acct-zrju.7) SHIPPED**: a receipt posts its value, and an issue posts at the temporary
+cost of the pool. The engine posts only the difference to the final cost. So the inventory account of a pool is equal to
+its `value_sum` at every moment. The cost of the extra journal row is not measured (`acct-63qs.6`). See design-v3.2
+§5.4. Tests: I2, I8 and I10 in `property_ledger_submit_trx`, R3 in `property_recalc_engine`, C2 in
+`property_close_period`, and X6 in `property_transfer`.
 
 ## Stack
 

@@ -19,13 +19,14 @@
 //!       equal the reference walk's final open layers, the recorded shortage
 //!       equals the walk's, and layer quantity less shortage == on-hand
 //!   R3  value reconciliation — aggregate value_sum == the value of the open
-//!       layers less the open shortage, exactly; each depletion's settlements
-//!       are one chain from its observed value to the reference value, with a
-//!       journal row iff a step moved, and the journal rows add up to the chain
+//!       layers less the open shortage, exactly, and the inventory account
+//!       has the same value; each depletion's settlements are one chain from
+//!       its observed value to the reference value, with a correction iff a step
+//!       moved, and all its journal rows add up to the reference value
 //!   R4  bookkeeping at rest — settled_through == the pool's physical stream
 //!       head, no recost floor, empty queue
 //!   R5  idempotency — re-marking every pool dirty produces pure no-op
-//!       passes: nothing written, no generation bump, no GL
+//!       passes: nothing written, no generation bump, no correction
 //!   R6  derivability — every max-generation settlement reproduces its
 //!       authoritative value from its consumption rows + uncovered remainder
 //!       at the depletion's observed cost
