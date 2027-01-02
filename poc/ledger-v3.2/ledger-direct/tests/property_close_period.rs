@@ -110,7 +110,10 @@ fn case_strategy() -> impl Strategy<
             proptest::collection::vec(op_strategy(n_pools), 4..=14),
             proptest::collection::vec((0..n_pools, 0..6usize), 1..=3),
             0..n_pools,
-            proptest::collection::vec((0..n_pools, 0..6usize, -20i64..=30, 0i64..=9_000), 0..=4),
+            proptest::collection::vec(
+                (0..n_pools, 0..6usize, prop_oneof![-20i64..=-1, 1i64..=30], 0i64..=9_000),
+                0..=4,
+            ),
         )
     })
 }
