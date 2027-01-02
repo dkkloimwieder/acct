@@ -22,8 +22,9 @@
 //!    A period weighted average replays from the start of its open range. A
 //!    pool with a recost floor set (a backdated event, R-2), an open shortage
 //!    or an unapplied adjustment (no checkpoint holds them), or no frontier yet
-//!    replays from opening (the oracle-equivalent correctness baseline; no
-//!    historical checkpoints in v3.2 — recalc-c D11). `cost_adjustment_line`
+//!    makes a full replay. It starts at the stock that an earlier full replay
+//!    saved at the closed frontier (`pool_closed_state`, design-v3.2 §5.1f), or
+//!    else at the first entry. `cost_adjustment_line`
 //!    rows are the engine's own output and are never replay input.
 //! 3. **Write generation N** (recalc-d §5, Model 1) in this same transaction:
 //!    a `cost_settlement` + `cost_layer_consumption` row set per depletion
@@ -85,8 +86,8 @@ pub(crate) struct Claim {
     settled: Option<(String, i64)>,
     floor_at: Option<String>,
     floor_id: Option<i64>,
-    /// At `settled_through` the pool had a shortage or an unapplied adjustment,
-    /// which no checkpoint holds.
+    /// At `settled_through`, or at the start of its last range, the pool had a
+    /// shortage or an unapplied adjustment, which no checkpoint holds.
     incomplete: bool,
     /// An average cost pool's stock at `settled_through`.
     stock: AverageStock,
@@ -99,6 +100,23 @@ pub(crate) struct Claim {
 /// list is `recalc_owns(pool_method)` (migration 0034).
 pub(crate) fn recalculated(method: &str) -> bool {
     matches!(method, "fifo" | "lifo" | "wac")
+}
+
+/// The stock of a pool at one position in its stream, without a shortage or an
+/// unapplied adjustment.
+#[derive(Clone)]
+enum PoolStock {
+    /// FIFO/LIFO: the open layers, oldest first.
+    Layers(Vec<StrictLayer>),
+    Average(AverageStock),
+}
+
+/// Where a full replay starts, and the closed frontier that it can pass.
+struct Baseline {
+    /// The saved stock and its time. None = at the first entry.
+    saved: Option<(String, PoolStock)>,
+    /// The first instant after the closed periods. None = no closed period.
+    closed_before: Option<String>,
 }
 
 /// What a pass leaves behind for the next incremental pass.
@@ -115,6 +133,20 @@ struct AverageCheckpoint {
     stock: AverageStock,
     resume: Option<(String, AverageStock)>,
     unapplied: Option<Unapplied>,
+}
+
+impl Checkpoint {
+    /// The stock that this fold ended with, if a stock can express it.
+    fn stock(&self, costings: &[DepletionCosting]) -> Option<PoolStock> {
+        if open_shortage(costings).0 != 0 {
+            return None;
+        }
+        match self {
+            Checkpoint::Layers(layers) => Some(PoolStock::Layers(layers.clone())),
+            Checkpoint::Average(a) if a.unapplied.is_none() => Some(PoolStock::Average(a.stock)),
+            Checkpoint::Average(_) => None,
+        }
+    }
 }
 
 /// Where a pass starts to read the pool's stream.
@@ -137,6 +169,8 @@ struct Prior {
 /// shared with the targeted-drain callers (close / settle_pool).
 pub(crate) struct PassOutcome {
     pub(crate) full_replay: bool,
+    /// The full replay started at the saved stock of the closed frontier.
+    pub(crate) from_closed_state: bool,
     pub(crate) events: usize,
     pub(crate) settlements: usize,
     pub(crate) adjustments: usize,
@@ -191,6 +225,8 @@ struct Scanned {
     /// A transfer receipt. The line records the value at submission, and `value` is
     /// its share of the shipment's latest cost.
     transfer_receipt: bool,
+    /// A full replay: the entry is before the closed frontier.
+    closed: bool,
     /// `average_range_start` of an average cost entry.
     range: Option<String>,
 }
@@ -245,6 +281,7 @@ fn ledger_recalc_step() -> pgrx::JsonB {
         "pool_id": claim.pool_id,
         "method": claim.method,
         "full_replay": out.full_replay,
+        "from_closed_state": out.from_closed_state,
         "events": out.events,
         "settlements_written": out.settlements,
         "adjustments_posted": out.adjustments,
@@ -277,19 +314,31 @@ pub(crate) fn circle_json(circle: &TransferCircle) -> serde_json::Value {
 /// The caller holds the pool's `recalc_queue` row lock (the per-pool
 /// exclusivity) for the rest of its transaction.
 pub(crate) fn run_claimed_pass(claim: &Claim) -> PassOutcome {
-    // R-2: any floor forces full-opening replay (the one live checkpoint sits
+    // R-2: any floor forces a full replay (the live checkpoint sits
     // at settled_through, which is always ABOVE the floor — recalc-b D4). A
-    // pool that was short at the checkpoint also replays from opening, because
+    // pool that was short at the checkpoint also makes a full replay, because
     // the next receipt re-costs depletions below the frontier.
     let settled =
         claim.settled.clone().filter(|_| claim.floor_at.is_none() && !claim.incomplete);
     let full_replay = settled.is_none();
-    let (scan_from, opening_stock) = match (settled, &claim.resume) {
-        (None, _) => (ScanFrom::Opening, AverageStock::default()),
-        (Some(_), Some((at, stock))) => (ScanFrom::At(at.clone()), *stock),
-        (Some((at, id)), None) => (ScanFrom::After(at, id), claim.stock),
+    let baseline = full_replay.then(|| read_baseline(claim));
+    let from_closed_state = baseline.as_ref().is_some_and(|b| b.saved.is_some());
+    let closed_before = baseline.as_ref().and_then(|b| b.closed_before.clone());
+    let (scan_from, opening) = match (settled, &claim.resume) {
+        (None, _) => match baseline.and_then(|b| b.saved) {
+            // Every entry id is greater than 0.
+            Some((at, stock)) => (ScanFrom::After(at, 0), stock),
+            None => (ScanFrom::Opening, empty_stock(&claim.method)),
+        },
+        (Some(_), Some((at, stock))) => (ScanFrom::At(at.clone()), PoolStock::Average(*stock)),
+        (Some((at, id)), None) if claim.method == "wac" => {
+            (ScanFrom::After(at, id), PoolStock::Average(claim.stock))
+        }
+        (Some((at, id)), None) => {
+            (ScanFrom::After(at, id), PoolStock::Layers(hydrate_layers(claim.pool_id)))
+        }
     };
-    let scanned = scan_events(claim.pool_id, &scan_from);
+    let scanned = scan_events(claim.pool_id, &scan_from, closed_before.as_deref());
 
     // Only a new transfer receipt or a full replay can find a new circle or the
     // end of an old one.
@@ -298,6 +347,7 @@ pub(crate) fn run_claimed_pass(claim: &Claim) -> PassOutcome {
         if let Some(circle) = stop_at_circle(claim) {
             return PassOutcome {
                 full_replay,
+                from_closed_state,
                 events: scanned.len(),
                 settlements: 0,
                 adjustments: 0,
@@ -310,40 +360,21 @@ pub(crate) fn run_claimed_pass(claim: &Claim) -> PassOutcome {
         }
     }
 
-    let (costings, checkpoint) = if claim.method == "wac" {
-        let events: Vec<AverageEvent> = scanned
-            .iter()
-            .map(|s| AverageEvent {
-                trx_line_id: s.id,
-                qty: s.qty,
-                unit_cost: if s.qty < 0 { s.unit_cost } else { 0 },
-                value: s.value,
-                range: s.range.as_deref(),
-            })
-            .collect();
-        let fold = average_fold(opening_stock, &events);
-        let resume = match fold.resume {
-            Resume::Frontier => None,
-            Resume::Range(start, stock) => Some((start.to_string(), stock)),
-            Resume::Opening => Some(("-infinity".to_string(), AverageStock::default())),
-        };
-        let checkpoint =
-            AverageCheckpoint { stock: fold.stock, resume, unapplied: fold.unapplied };
-        (fold.costings, Checkpoint::Average(checkpoint))
-    } else {
-        let events: Vec<StrictEvent> = scanned
-            .iter()
-            .map(|s| StrictEvent {
-                trx_line_id: s.id,
-                qty: s.qty,
-                unit_cost: if s.qty < 0 { s.unit_cost } else { 0 },
-                value: s.value,
-            })
-            .collect();
-        let opening = if full_replay { Vec::new() } else { hydrate_layers(claim.pool_id) };
-        let fold = strict_fold(claim.method == "lifo", opening, &events);
-        (fold.costings, Checkpoint::Layers(fold.layers))
-    };
+    // A full replay that passes the closed frontier folds the two parts one after
+    // the other, and the stock between them is what the next one can start with.
+    let closed = scanned.partition_point(|s| s.closed);
+    let (mut costings, mut checkpoint) = fold(&claim.method, opening.clone(), &scanned[..closed]);
+    let closed_stock = if closed > 0 { checkpoint.stock(&costings) } else { None };
+    if closed < scanned.len() {
+        let start = if closed > 0 { closed_stock.clone() } else { Some(opening.clone()) };
+        if let Some(start) = start {
+            let (open_costings, open_checkpoint) = fold(&claim.method, start, &scanned[closed..]);
+            costings.extend(open_costings);
+            checkpoint = open_checkpoint;
+        } else {
+            (costings, checkpoint) = fold(&claim.method, opening, &scanned);
+        }
+    }
 
     let shortage = open_shortage(&costings);
 
@@ -416,6 +447,7 @@ pub(crate) fn run_claimed_pass(claim: &Claim) -> PassOutcome {
         record_escalation(&esc);
         return PassOutcome {
             full_replay,
+            from_closed_state,
             events: scanned.len(),
             settlements: 0,
             adjustments: 0,
@@ -427,6 +459,12 @@ pub(crate) fn run_claimed_pass(claim: &Claim) -> PassOutcome {
             escalated: Some(esc),
             circle: None,
         };
+    }
+
+    // Only after that check: every closed cost is equal to this replay, so a later
+    // pass does not have to read it.
+    if let (Some(at), Some(stock)) = (&closed_before, &closed_stock) {
+        save_closed_state(claim.pool_id, at, stock);
     }
 
     let wrote = !pending.is_empty();
@@ -487,12 +525,19 @@ pub(crate) fn run_claimed_pass(claim: &Claim) -> PassOutcome {
     // committed new frontier. Together with
     // the feed's floors-before-marks apply order this closes every
     // stranded-pool interleaving.
-    let scan_from = if full_replay { None } else { claim.settled.clone() };
+    let scan_from = match scan_from {
+        ScanFrom::Opening => None,
+        ScanFrom::After(at, id) => Some((at, id)),
+        // The entries between the start of the range and the old frontier are the
+        // feed's.
+        ScanFrom::At(_) => claim.settled.clone(),
+    };
     let scanned_ids: Vec<i64> = scanned.iter().map(|s| s.id).collect();
     let requeued = decide_queue(claim.pool_id, &scan_from, &frontier, &scanned_ids, floor_pending);
 
     PassOutcome {
         full_replay,
+        from_closed_state,
         events: scanned.len(),
         settlements: pending.len(),
         adjustments,
@@ -502,6 +547,140 @@ pub(crate) fn run_claimed_pass(claim: &Claim) -> PassOutcome {
         escalated: None,
         circle: None,
     }
+}
+
+fn empty_stock(method: &str) -> PoolStock {
+    match method {
+        "wac" => PoolStock::Average(AverageStock::default()),
+        _ => PoolStock::Layers(Vec::new()),
+    }
+}
+
+/// Cost a part of the pool's stream, from the stock before it.
+fn fold(
+    method: &str,
+    opening: PoolStock,
+    scanned: &[Scanned],
+) -> (Vec<DepletionCosting>, Checkpoint) {
+    match opening {
+        PoolStock::Average(stock) => {
+            let events: Vec<AverageEvent> = scanned
+                .iter()
+                .map(|s| AverageEvent {
+                    trx_line_id: s.id,
+                    qty: s.qty,
+                    unit_cost: if s.qty < 0 { s.unit_cost } else { 0 },
+                    value: s.value,
+                    range: s.range.as_deref(),
+                })
+                .collect();
+            let fold = average_fold(stock, &events);
+            let resume = match fold.resume {
+                Resume::Frontier => None,
+                Resume::Range(start, stock) => Some((start.to_string(), stock)),
+                // `read_claim` turns this into a full replay.
+                Resume::Opening => Some(("-infinity".to_string(), AverageStock::default())),
+            };
+            let checkpoint =
+                AverageCheckpoint { stock: fold.stock, resume, unapplied: fold.unapplied };
+            (fold.costings, Checkpoint::Average(checkpoint))
+        }
+        PoolStock::Layers(layers) => {
+            let events: Vec<StrictEvent> = scanned
+                .iter()
+                .map(|s| StrictEvent {
+                    trx_line_id: s.id,
+                    qty: s.qty,
+                    unit_cost: if s.qty < 0 { s.unit_cost } else { 0 },
+                    value: s.value,
+                })
+                .collect();
+            let fold = strict_fold(method == "lifo", layers, &events);
+            (fold.costings, Checkpoint::Layers(fold.layers))
+        }
+    }
+}
+
+/// Where a full replay of the claimed pool starts. A recost floor before the saved
+/// stock asks for the closed entries too, so the replay then starts at the first
+/// entry. The closed frontier cannot move during a pass: a close and a reopen hold
+/// `lock_all_items`.
+fn read_baseline(claim: &Claim) -> Baseline {
+    Spi::connect_mut(|client| -> Result<Baseline, pgrx::spi::Error> {
+        let row = client
+            .update(
+                "SELECT f.at::text, c.closed_before::text, c.layer_ids, c.qtys, c.layer_values \
+                   FROM (SELECT (max(end_date) + 1)::timestamp AT TIME ZONE 'UTC' AS at \
+                           FROM accounting_period WHERE state = 'closed') f \
+                   LEFT JOIN pool_closed_state c \
+                     ON c.pool_id = $1 \
+                    AND ($2::timestamptz IS NULL OR $2::timestamptz >= c.closed_before)",
+                None,
+                &[claim.pool_id.into(), claim.floor_at.clone().into()],
+            )?
+            .first();
+        let saved = match row.get::<String>(2)? {
+            None => None,
+            Some(at) => {
+                let ids = row.get::<Vec<i64>>(3)?.expect("layer_ids NOT NULL");
+                let qtys = row.get::<Vec<i64>>(4)?.expect("qtys NOT NULL");
+                let values = row.get::<Vec<i64>>(5)?.expect("layer_values NOT NULL");
+                let mut layers = ids.into_iter().zip(qtys).zip(values).map(
+                    |((layer_id, qty), value)| StrictLayer { layer_id, qty, value: value.into() },
+                );
+                let stock = if claim.method == "wac" {
+                    let l = layers.next().expect("an average cost stock is one element");
+                    PoolStock::Average(AverageStock { qty: l.qty, value: l.value })
+                } else {
+                    PoolStock::Layers(layers.collect())
+                };
+                Some((at, stock))
+            }
+        };
+        Ok(Baseline { saved, closed_before: row.get(1)? })
+    })
+    .unwrap_or_else(|e| {
+        bail(
+            PgSqlErrorCode::ERRCODE_INTERNAL_ERROR,
+            format!("ledger_recalc_step: read of the closed state failed: {e}"),
+        )
+    })
+}
+
+/// Save the stock before the closed frontier `closed_before`. One row for each pool.
+fn save_closed_state(pool_id: i64, closed_before: &str, stock: &PoolStock) {
+    let layers = match stock {
+        PoolStock::Layers(layers) => layers.clone(),
+        PoolStock::Average(s) => vec![StrictLayer { layer_id: 0, qty: s.qty, value: s.value }],
+    };
+    let ids: Vec<i64> = layers.iter().map(|l| l.layer_id).collect();
+    let qtys: Vec<i64> = layers.iter().map(|l| l.qty).collect();
+    let values: Vec<i64> = layers.iter().map(|l| value_i64(l.value, pool_id)).collect();
+    Spi::connect_mut(|client| -> Result<(), pgrx::spi::Error> {
+        client.update(
+            "INSERT INTO pool_closed_state \
+                    (pool_id, closed_before, layer_ids, qtys, layer_values) \
+             VALUES ($1, $2::timestamptz, $3, $4, $5) \
+             ON CONFLICT (pool_id) DO UPDATE \
+                SET closed_before = EXCLUDED.closed_before, layer_ids = EXCLUDED.layer_ids, \
+                    qtys = EXCLUDED.qtys, layer_values = EXCLUDED.layer_values",
+            None,
+            &[
+                pool_id.into(),
+                closed_before.to_string().into(),
+                ids.into(),
+                qtys.into(),
+                values.into(),
+            ],
+        )?;
+        Ok(())
+    })
+    .unwrap_or_else(|e| {
+        bail(
+            PgSqlErrorCode::ERRCODE_INTERNAL_ERROR,
+            format!("ledger_recalc_step: save of the closed state failed: {e}"),
+        )
+    })
 }
 
 /// Look for a circle of transfers that the pool's cost depends on. If there is
@@ -1163,7 +1342,8 @@ fn read_claim(
                 COALESCE(ps.recalc_generation, 0), \
                 ps.settled_through_posted_at::text, ps.settled_through_id, \
                 ps.recost_floor_posted_at::text, ps.recost_floor_id, \
-                COALESCE(ps.short_qty, 0) > 0 OR ps.unapplied_trx_line_id IS NOT NULL, \
+                COALESCE(ps.short_qty, 0) > 0 OR ps.unapplied_trx_line_id IS NOT NULL \
+                    OR COALESCE(ps.resume_at = '-infinity', false), \
                 COALESCE(ps.settled_qty, 0), COALESCE(ps.settled_value, 0), \
                 ps.resume_at::text, ps.resume_qty, ps.resume_value, p.sku_id \
            FROM pool p \
@@ -1254,8 +1434,8 @@ fn hydrate_layers(pool_id: i64) -> Vec<StrictLayer> {
 }
 
 /// R-1 ordered scan of the pool's physical events — index range scan on
-/// `(pool_id, posted_at, id)`.
-fn scan_events(pool_id: i64, from: &ScanFrom) -> Vec<Scanned> {
+/// `(pool_id, posted_at, id)`. An entry before `closed_before` is marked `closed`.
+fn scan_events(pool_id: i64, from: &ScanFrom, closed_before: Option<&str>) -> Vec<Scanned> {
     let (after_at, after_id, at) = match from {
         ScanFrom::Opening => (None, None, None),
         ScanFrom::After(at, id) => (Some(at.clone()), Some(*id), None),
@@ -1270,7 +1450,8 @@ fn scan_events(pool_id: i64, from: &ScanFrom) -> Vec<Scanned> {
                          ELSE COALESCE(t.value_amount, 0) END, \
                     CASE WHEN r.sku_id IS NOT NULL \
                          THEN average_range_start(r.sku_id, t.posted_at)::text END, \
-                    t.shipment_line_id IS NOT NULL \
+                    t.shipment_line_id IS NOT NULL, \
+                    COALESCE(t.posted_at < $5::timestamptz, false) \
                FROM trx_line t \
                LEFT JOIN (SELECT p.sku_id FROM pool p \
                            WHERE p.id = $1 AND p.method = 'wac' \
@@ -1282,7 +1463,13 @@ fn scan_events(pool_id: i64, from: &ScanFrom) -> Vec<Scanned> {
                 AND ($4::timestamptz IS NULL OR t.posted_at >= $4::timestamptz) \
               ORDER BY t.posted_at, t.id",
             None,
-            &[pool_id.into(), after_at.into(), after_id.into(), at.into()],
+            &[
+                pool_id.into(),
+                after_at.into(),
+                after_id.into(),
+                at.into(),
+                closed_before.map(str::to_string).into(),
+            ],
         )?;
         let mut out = Vec::new();
         while let Some(row) = t.next() {
@@ -1295,6 +1482,7 @@ fn scan_events(pool_id: i64, from: &ScanFrom) -> Vec<Scanned> {
                 value: row.get::<i64>(6)?.expect("value NOT NULL") as i128,
                 transfer_receipt: row.get::<bool>(8)?.expect("IS NOT NULL is NOT NULL"),
                 range: row.get::<String>(7)?,
+                closed: row.get::<bool>(9)?.expect("COALESCE is NOT NULL"),
             });
         }
         Ok(out)

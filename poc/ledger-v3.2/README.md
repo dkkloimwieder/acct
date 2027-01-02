@@ -113,8 +113,8 @@ over-depletion is costed at the depletion's own observed cost until later receip
 `ledger_recalc_step()` (ledger_direct) is one claim-driven worker tick (recalc-b D9): claims ONE dirty
 pool from `recalc_queue` FOR UPDATE SKIP LOCKED (per-pool exclusivity = the claim lock), replays the
 physical stream in R-1 `(pool_id, posted_at, id)` order — incremental from the persisted layer
-checkpoint at `settled_through` (D2/D4), full-opening on a recost floor (R-2; no historical checkpoints,
-D11) — and writes generation N in the same transaction (recalc-d §5 Model 1): `cost_layer_consumption` +
+checkpoint at `settled_through` (D2/D4), a full replay on a recost floor (R-2, from the saved stock of design-v3.2 §5.1f
+or the first entry) — and writes generation N in the same transaction (recalc-d §5 Model 1): `cost_layer_consumption` +
 `cost_settlement` per newly-costed or changed depletion, ONE `cost_adjustment` trx wrapping a
 `cost_adjustment_line` + `posting_line` per nonzero delta (routed through the depletion's own
 operation pair from `posting_account_map`, swapped to depletion direction; negative delta reverses),
@@ -323,6 +323,11 @@ entries write one correction for each issue. `recalc_config.late_entry_wait` set
 `ledger_settle_pool()` never wait. The view `recalc_waiting` shows the pools that wait, and `recalc_corrections` shows the
 corrections of the last 24 hours. A pass also writes only the layer rows that changed. Migrations `0050` and `0051`. See
 design-v3.2 §5.3a. Tests: `acceptance_late_entry_wait`, R13 in `property_recalc_engine`, and `property_transfer`.
+
+**Saved stock at the closed periods (acct-m0ab.3) SHIPPED**: a late entry made the engine read a pool from its first entry
+ever. Now the first such pass after a close saves the stock at the end of the closed periods, and each later pass starts
+there. A reopen deletes the saved stock. A reseed still reads everything. The costs do not change. Migration `0052`. See
+design-v3.2 §5.1f. Tests: `acceptance_closed_state`, and C14 in `property_close_period`.
 
 **Cleanup (acct-zrju.12) SHIPPED**: the crate `ledger-spi-common` is part of `ledger-direct`. `ledger-core` has no average
 cost planning any more, because one SQL statement posts each WAC line. One function (`accounts::read`) reads the account

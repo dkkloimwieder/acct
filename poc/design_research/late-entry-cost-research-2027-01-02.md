@@ -192,3 +192,7 @@ The repeat of the load test stays open in `acct-63qs.6`.
 
 The owner decided on 2027-01-02: build option 1. The length of the wait is a configuration value for the whole system,
 and its default is one hour.
+
+The owner also decided to build option 2, with one change. The close saves nothing. The first late entry after a close
+still reads everything since the last saved stock, and then saves the stock at the closed date. So the close stays as
+fast as before, and a pool without late entries needs no saved stock. See design-v3.2 §5.1f.

@@ -42,6 +42,10 @@
 //!       them can close
 //!   C13 queue — every entry that waited in ledger_inbox for the period is posted or
 //!       dismissed when the period closes, and the next period's entries stay
+//!   C14 saved stock — an item at two locations, with transfers, over four periods.
+//!       After any sequence of entries, closes, reopens and reseeds, the costs and
+//!       the stock that a pass saves at the closed frontier equal an independent
+//!       calculation from the first entry
 
 mod common;
 
@@ -562,4 +566,167 @@ async fn no_sequence_of_period_changes_blocks_the_next_close() {
             assert_eq!(blocked, 0, "C12 a period before the frontier after {op:?}");
         }
     }
+}
+
+#[derive(Clone, Debug)]
+enum SpanOp {
+    /// `day` counts from the first day that is not closed.
+    Receipt { pool: i64, day: i64, hour: i64, qty: i64, value: i64 },
+    Issue { pool: i64, day: i64, hour: i64, qty: i64 },
+    Adjust { pool: i64, day: i64, value: i64 },
+    /// From location 1 to location 2, so that no circle can exist.
+    Transfer { day: i64, later: i64, qty: i64 },
+    Step,
+    Rest,
+    Close,
+    Reopen,
+    Reseed,
+}
+
+fn span_strategy() -> impl Strategy<Value = (&'static str, &'static str, Vec<SpanOp>)> {
+    let op = prop_oneof![
+        6 => (1i64..=2, 0i64..5, 0i64..20, 1i64..=30, 0i64..=9_000)
+            .prop_map(|(pool, day, hour, qty, value)| SpanOp::Receipt { pool, day, hour, qty, value }),
+        6 => (1i64..=2, 0i64..5, 0i64..20, 1i64..=20)
+            .prop_map(|(pool, day, hour, qty)| SpanOp::Issue { pool, day, hour, qty }),
+        1 => (1i64..=2, 0i64..5, -300i64..=900)
+            .prop_map(|(pool, day, value)| SpanOp::Adjust { pool, day, value }),
+        2 => (0i64..4, 0i64..3, 1i64..=15)
+            .prop_map(|(day, later, qty)| SpanOp::Transfer { day, later, qty }),
+        3 => Just(SpanOp::Step),
+        4 => Just(SpanOp::Rest),
+        3 => Just(SpanOp::Close),
+        1 => Just(SpanOp::Reopen),
+        1 => Just(SpanOp::Reseed),
+    ];
+    (
+        proptest::sample::select(&["fifo", "lifo", "wac", "wac"][..]),
+        proptest::sample::select(&AVERAGE_RANGES[..]),
+        proptest::collection::vec(op, 12..=40),
+    )
+}
+
+/// Bring the engine to rest, compare both pools, and count the full replays that
+/// started at a saved stock.
+async fn rest_and_check(pool: &PgPool, feed: &ledger_feed::FeedConsumer, method: &str) -> usize {
+    let mut from_saved = 0;
+    for _ in 0..3 {
+        ingest_all(feed).await;
+        for report in drain_recalc(pool).await {
+            assert_eq!(report["escalated"], Value::Null, "C14 a healthy pool never halts: {report}");
+            from_saved += usize::from(report["from_closed_state"] == json!(true));
+        }
+    }
+    for pid in 1..=2 {
+        if method == "wac" {
+            assert_average_settled(pool, pid, "C14").await;
+        } else {
+            let entries = average_entries(pool, pid).await;
+            assert_strict_settled(pool, pid, method == "lifo", &entries, "C14").await;
+        }
+        assert_closed_state(pool, pid, "C14").await;
+    }
+    from_saved
+}
+
+/// C14. Period n has the days 2n-1 and 2n of July.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "needs running poc_v3_2 with ledger_direct installed"]
+async fn a_saved_stock_never_changes_a_cost() {
+    let cases: u32 =
+        std::env::var("PROPTEST_CASES").ok().and_then(|s| s.parse().ok()).unwrap_or(100);
+    let pool = connect_pool().await;
+    let mut runner = TestRunner::default();
+    let strategy = span_strategy();
+    let (mut from_saved, mut closes, mut reopens) = (0, 0, 0);
+
+    for case_no in 0..cases {
+        let (method, range, ops) = strategy.new_tree(&mut runner).expect("generate case").current();
+        println!("saved stock case {case_no}: {method} {range} {ops:?}");
+        reset_state(&pool).await;
+        let feed = reset_feed(&pool).await;
+        for id in 1..=2 {
+            seed_pool(&pool, id, 1, id, method, "running_avg").await;
+        }
+        if method == "wac" {
+            set_average_range(&pool, 1, "-infinity", range).await.unwrap();
+        }
+        for n in 1..=4 {
+            let day = |d: i64| format!("2026-07-{d:02}");
+            create_period(&pool, n, &day(2 * n - 1), &day(2 * n)).await;
+        }
+        let mut closed = 0i64;
+        for (i, op) in ops.iter().enumerate() {
+            let id = 1000 + 10 * i as i64;
+            let at = |day: i64, hour: i64| {
+                format!("2026-07-{:02}T{hour:02}:00:00+00:00", 2 * closed + 1 + day)
+            };
+            match *op {
+                SpanOp::Receipt { pool: p, day, hour, qty, value } => {
+                    let line = value_line(p, "po_receipt_line", qty, value);
+                    submit_at(&pool, "po_receipt", id, &at(day, hour), json!([line])).await;
+                }
+                SpanOp::Issue { pool: p, day, hour, qty } => {
+                    deplete_at(&pool, p, id, &at(day, hour), qty).await;
+                }
+                SpanOp::Adjust { pool: p, day, value } => {
+                    // Only a range of days takes an adjustment.
+                    let moving = method != "wac" || range == "moving";
+                    let result = adjust_at(&pool, p, id, &at(day, 12), value).await;
+                    assert!(value == 0 || result.is_err() == moving, "C14 {op:?}: {result:?}");
+                }
+                SpanOp::Transfer { day, later, qty } => {
+                    let shipment = ship_at(&pool, 1, id, &at(day, 10), qty).await.unwrap();
+                    arrive_at(&pool, 2, id + 1, &at(day + later, 15), shipment, qty).await.unwrap();
+                }
+                SpanOp::Step => {
+                    feed.ingest_once(10_000).await.expect("feed ingest");
+                    recalc_step(&pool).await;
+                }
+                SpanOp::Rest => from_saved += rest_and_check(&pool, &feed, method).await,
+                SpanOp::Close if closed < 4 => {
+                    let period = closed + 1;
+                    let short: Vec<(i64, i64)> = sqlx::query_as(
+                        "SELECT pool_id, sum(qty)::bigint FROM trx_line \
+                          WHERE line_type <> 'cost_adjustment_line' AND posted_at < $1::timestamptz \
+                          GROUP BY pool_id HAVING sum(qty) < 0",
+                    )
+                    .bind(at(2, 0))
+                    .fetch_all(&pool)
+                    .await
+                    .unwrap();
+                    for (p, qty) in short {
+                        receipt_at(&pool, p, id + p, &at(1, 23), -qty, 77).await;
+                    }
+                    let report = close_with_feed(&pool, &feed, period, true).await;
+                    if report["closed"] == json!(true) {
+                        closed += 1;
+                        closes += 1;
+                    } else {
+                        let error = report["error"].as_str().unwrap_or_default();
+                        assert!(error.contains("UnappliedAdjustment"), "C14 {report}");
+                    }
+                }
+                SpanOp::Reopen if closed > 0 => {
+                    let report: Value =
+                        sqlx::query_scalar("SELECT ledger_reopen_period($1, 'prop', 'C14')")
+                            .bind(closed)
+                            .fetch_one(&pool)
+                            .await
+                            .unwrap();
+                    assert_eq!(report["reopened"], json!(true), "C14 {report}");
+                    closed -= 1;
+                    reopens += 1;
+                }
+                SpanOp::Reseed => {
+                    sqlx::query("SELECT ledger_feed_reseed()").execute(&pool).await.unwrap();
+                }
+                SpanOp::Close | SpanOp::Reopen => {}
+            }
+        }
+        from_saved += rest_and_check(&pool, &feed, method).await;
+    }
+    println!("replays from a saved stock: {from_saved}, closes: {closes}, reopens: {reopens}");
+    assert!(cases < 10 || (from_saved > 0 && reopens > 0), "the cases are too simple");
+    drop_feed_slot(&pool).await;
 }

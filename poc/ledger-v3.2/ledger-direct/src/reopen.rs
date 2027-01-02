@@ -57,6 +57,16 @@ fn ledger_reopen_period(
             None,
             &[period_id.into()],
         )?;
+        // A saved stock holds only for the periods that are still closed.
+        client.update(
+            "DELETE FROM pool_closed_state \
+              WHERE closed_before > COALESCE( \
+                        (SELECT max(end_date) + 1 FROM accounting_period \
+                          WHERE state = 'closed')::timestamp AT TIME ZONE 'UTC', \
+                        '-infinity')",
+            None,
+            &[],
+        )?;
         // A pool whose divergence is in an earlier closed period stays halted. Its
         // queue row and its recost floor are still there, so a worker claims a
         // resumed pool and replays it from the start.

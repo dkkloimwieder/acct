@@ -1,7 +1,7 @@
 # design-v3.2: cost-ledger spec-of-record — the surviving architecture
 
 > **Status: spec-of-record.** This describes the v3.2 costing plane **as built** on `main` through
-> migration `0051` (see §2 for the migration high-water mark) and the `acct-1vur` hardening lane. It is
+> migration `0052` (see §2 for the migration high-water mark) and the `acct-1vur` hardening lane. It is
 > the authoritative description of the costing plane; the code is the implementation of this document,
 > not the other way round. Authoring work item: `acct-476a.1`.
 >
@@ -120,6 +120,7 @@ as new migrations, never as edits.
 | `0049` | New snapshots | More rules that search after a lock refuse an old snapshot. See §7.2 |
 | `0050` | Late entry wait | `recalc_config.late_entry_wait`: how long a pool waits after a late entry, default one hour. `pool_settlement.recost_wait_from`: when the wait started. `recalc_waiting`: the pools that wait. `recalc_queue_depth` shows their number and leaves them out of the oldest mark. See §5.3a |
 | `0051` | Correction gauge | `recalc_corrections`: the corrections and the entries of each pool in the last 24 hours. See §5.3a |
+| `0052` | Saved stock | `pool_closed_state`: the stock of a pool at the end of the closed periods, as a start for a full replay. See §5.1f |
 
 Two schema properties are load-bearing rather than incidental:
 
@@ -488,19 +489,14 @@ authoritative cost is needed — not merely when a correction lands.
 2. **Replay** the pool's physical events in R-1 `(posted_at, id)` order through
    `ledger_core::strict_fold` or `ledger_core::average_fold`. A clean pool replays **incrementally** from the persisted
    layer state at `settled_through` (the live checkpoint — **D11** — O(new events), the steady state);
-   a pool with a recost floor set, with an open shortage, or with no frontier yet, replays **from
-   opening** (the
-   oracle-equivalent correctness baseline). `cost_adjustment_line` rows are engine output and are
+   a pool with a recost floor set, with an open shortage, or with no frontier yet, makes a **full
+   replay**, from the saved stock of §5.1f or from the first entry. `cost_adjustment_line` rows are engine output and are
    never replay input.
-   > **D11 — one live checkpoint, no historical retention.** The persisted layers at `settled_through`
-   > are the only checkpoint; a pool with a floor replays from opening, O(depth). Historical
-   > checkpoints keyed to prior period boundaries would only pay off for a backdate into an already-
-   > closed period. Admission refuses that outright (§7.2's monotonic frontier), and after Q8 the one
-   > path that reaches it — reopen (§7.5) — is a rare, audited, operator-initiated act, not a
-   > steady-state shape. So the benefit stays unreachable in the steady state and the storage +
-   > invalidation machinery is not warranted; revisit only if reopen-driven deep replay shows up on the
-   > G2 gauges. Correctness is unaffected either way — full-opening replay is always correct, just
-   > O(depth).
+   > **D11 — one saved stock at the closed frontier.** A replay from the first entry is always correct, and it is the
+   > baseline of every test. But its cost grows with the whole history of the pool. So the engine keeps one more stock
+   > for a pool: the stock at the end of the closed periods (§5.1f). It is a cache, and a full replay can start there.
+   > The first version of D11 had no such stock. It assumed that a saved stock helps only for an entry in a closed
+   > period. But each late entry in an open period replays the closed periods too, and no entry can change them.
 
 3. **Write generation N** in the same transaction: a `cost_settlement` + `cost_layer_consumption` row
    set per depletion newly costed or whose authoritative cost changed, and one `cost_adjustment` trx
@@ -545,7 +541,7 @@ always the on-hand quantity. If a fill leaves the value of the issue unchanged, 
 generation, so that fill has no consumption row.
 
 The checkpoint layers cannot express a shortage. `pool_settlement.short_qty` records that the pool was
-short at the frontier, and the next pass then replays from opening. The pool returns to incremental
+short at the frontier, and the next pass is then a full replay (§5.1f). The pool returns to incremental
 replay after the shortage is filled.
 
 ### 5.1b Moving weighted average
@@ -728,6 +724,39 @@ submission does, and the shipments in its range, as a transfer receipt does. A r
 gets a correction. A later receipt reads the new cost. A transfer receipt and an issue in one submission can form a
 deadlock with a change, and Postgres then aborts one of them. The caller repeats it.
 
+### 5.1f Where a full replay starts
+
+Owner decision, `acct-m0ab.3`. Research: `late-entry-cost-research-2027-01-02.md`, option 2.
+
+A late entry, an open shortage or a reseed makes the engine replay a pool. No entry can change a closed period (§7.2),
+so the stock at the end of the closed periods is final. `pool_closed_state` holds that stock for a pool: the open
+layers of a FIFO or LIFO pool, or the quantity and the value of an average cost pool.
+
+- **The first full replay after a close saves the stock.** It reads the entries after the older saved stock, or from
+  the first entry ever if there is none. When it passes the end of the closed periods, it saves the stock there. Each
+  later full replay starts at that stock and reads only the entries after it.
+- **The close saves nothing.** A close reads only the entries without a final cost. To save the stock, it must read
+  all entries of the period again, and new entries of those pools wait during that time. A pool without late entries
+  needs no saved stock.
+- **Each closed entry is compared once more.** The replay that saves the stock first compares the closed costs with
+  its own. If they differ, the pool halts (§7.3) and the replay saves nothing. So a saved stock means that the closed
+  costs before it are right.
+- **A floor before the saved stock asks for everything.** A reseed (§6.1) sets the floor at the first entry, and a new
+  average range (§5.1c) sets it at `-infinity`. Both replay from the first entry.
+- **A reopen deletes the saved stock** of each pool, if its time is after the periods that stay closed.
+
+The table is a cache. Without a row, the engine gets the same costs from the first entry. A closed period has no open
+shortage and no unapplied adjustment, because the close refuses both, so a stock without them is complete. A range of
+§5.1c never crosses a period end, so the stock is never in the middle of a range.
+
+The report of a pass has `full_replay`, and `from_closed_state` if the replay started at the saved stock.
+
+`acceptance_closed_state` counts the entries that each pass reads. C14 compares the costs and the saved stock with an
+independent calculation, after random entries, transfers, closes, reopens and reseeds.
+
+The engine holds the entries of one replay in memory. There is no limit for this size. After the first replay, it holds
+only the entries after the last close.
+
 ### 5.2 Idempotency (generation-delta, Model 1)
 
 The authoritative cost of a depletion is its **max-generation `cost_settlement` row**;
@@ -774,7 +803,7 @@ in this counter. Their cost is re-cost write amplification. The wait of §5.3a b
 Owner decision, `acct-m0ab.1`. Research: `late-entry-cost-research-2027-01-02.md`.
 
 A late entry has a date before entries of its pool that already have a final cost. Each pass for a late entry reads the
-pool from its first entry and can correct every later issue. Ten late entries in ten passes can write ten corrections
+pool again (§5.1f) and can correct every later issue. Ten late entries in ten passes can write ten corrections
 for one issue. So the pool waits after its first late entry, and one pass handles everything that came until then.
 
 - `recalc_config.late_entry_wait` is the length of the wait for the whole system. The default is one hour. The value 0
@@ -917,10 +946,10 @@ the alarm only fires if the event is eventually delivered.
   future pass. The consumer records the debt in `feed_reseed_pending` before it creates the slot and
   clears it in the reseed transaction, so a failed reseed runs again on the next start. The flag holds
   no stream position.
-- **A floor marks "must re-fold"; it does not bound the replay.** Say this plainly, because the
-  obvious reading is wrong: the engine reads `recost_floor_posted_at` as a **boolean**
-  (`full_replay = floor_at.is_some()`), then replays the pool's whole stream from opening. The floor's
-  *value* never bounds the replay or the write set. No choice of floor can therefore protect a closed
+- **A floor marks "must re-fold"; the replay does not start at the floor.** A floor makes a full replay, from the
+  first entry or from the saved stock at the closed frontier (§5.1f). The engine compares the floor only with the time
+  of that stock: an earlier floor makes the replay start at the first entry. The reseed sets the floor at the first
+  entry, so it always compares the closed costs. A floor does not protect a closed
   period; that protection comes from the settlement guard plus the escalation contract in §7.3.
 
 **Ordering and prerequisites.** Start the feed **before** load: a logical slot only decodes WAL
@@ -1175,6 +1204,7 @@ cases. A late discovery changes the cost of a closed period (§7.3), or a docume
   this close, and only for the latest closed period. So a direct `UPDATE` fails.
 - **Halted pools restart.** The reopen resolves each escalation whose named issue is now after the frontier. An
   escalation from an earlier closed period stays, and the report lists it in `halted`.
+- **The saved stock goes.** The reopen deletes each saved stock (§5.1f) from after the periods that stay closed.
 - **No cost changes in the reopen itself.** The engine recalculates the pools, and the next close runs all its gates
   again. If the first close posted a residue because an entry was missing, the next close posts the opposite amount.
   A reopened period accepts new entries like any open period.
@@ -1185,15 +1215,15 @@ passes, because a pass that still sees the closed period can halt its pool. Abov
 
 ## 8. Testing estate
 
-Twenty-nine test binaries, all against `poc_v3_2`. **One test run in flight at a time** — they share the
+Thirty test binaries, all against `poc_v3_2`. **One test run in flight at a time** — they share the
 database.
 
 | Layer | Coverage |
 |---|---|
-| Acceptance — core (`ledger-direct`) | `acceptance_direct_methods`, `acceptance_staging_drain`, `acceptance_recalc_engine` (14 cases), `acceptance_recalc_stale_claim` (two deterministic multi-session interleavings), `acceptance_recalc_backpressure` (7 cases), `acceptance_close_period` (20 cases), `acceptance_average_range` (9 cases), `acceptance_transfer` (11 cases), `acceptance_standard_cost` (11 cases), `acceptance_receipt_value` (4 cases), `acceptance_reopen_period` (5 cases), `acceptance_repeated_entry` (5 cases), `acceptance_late_entry_wait` (9 cases) |
+| Acceptance — core (`ledger-direct`) | `acceptance_direct_methods`, `acceptance_staging_drain`, `acceptance_recalc_engine` (14 cases), `acceptance_recalc_stale_claim` (two deterministic multi-session interleavings), `acceptance_recalc_backpressure` (7 cases), `acceptance_close_period` (20 cases), `acceptance_average_range` (9 cases), `acceptance_transfer` (11 cases), `acceptance_standard_cost` (11 cases), `acceptance_receipt_value` (4 cases), `acceptance_reopen_period` (5 cases), `acceptance_repeated_entry` (5 cases), `acceptance_late_entry_wait` (9 cases), `acceptance_closed_state` (6 cases) |
 | Acceptance — hardening (`ledger-direct`) | `acceptance_period_admission` (11 cases: overlap/inversion rejected, no new period at or before the frontier, gaps allowed, both uncovered-date holes closed, the frontier tracking the greatest closed `end_date`, and a two-session interleaving pinning the sentinel interlock), `acceptance_append_only` (6), `acceptance_timezone_independence`, `acceptance_posted_at_contract` (5), `acceptance_slot_recovery` |
 | Acceptance (`ledger-feed`) | `acceptance_feed_ingest` (10 cases) |
-| Property | `property_ledger_submit_trx`, `property_ledger_staging_drain` (100-case drain-vs-direct equivalence), `property_recalc_engine` (**R1–R13**), `property_close_period` (**C1–C13**), `property_average_range` (**A1–A4**), `property_transfer` (**X1–X6**), `property_standard_cost` (**S1–S4**), `property_backpressure`, `property_feed_ingest` |
+| Property | `property_ledger_submit_trx`, `property_ledger_staging_drain` (100-case drain-vs-direct equivalence), `property_recalc_engine` (**R1–R13**), `property_close_period` (**C1–C14**), `property_average_range` (**A1–A4**), `property_transfer` (**X1–X6**), `property_standard_cost` (**S1–S4**), `property_backpressure`, `property_feed_ingest` |
 | At scale | `ledger-bench soak` (whole architecture concurrently, then quiesce → verify → close → immutability probes), `ledger-bench verify` (**V1–V7** conservation + at-quiesce oracle equivalence + the drift distribution), `scripts/soak.sh`, `scripts/slo-sweep.sh` |
 
 **The correctness anchor** is unchanged from the PoC line: the engine's output is validated equal to a

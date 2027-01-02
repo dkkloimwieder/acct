@@ -1305,6 +1305,42 @@ pub async fn assert_average_settled(pool: &PgPool, pool_id: i64, tag: &str) {
     assert_eq!(layer_value(pool, pool_id).await, 0, "{tag}: no layers, pool {pool_id}");
 }
 
+/// The stock that the engine saved at the closed frontier, if there is one, is the
+/// stock of an independent calculation of the entries before it.
+pub async fn assert_closed_state(pool: &PgPool, pool_id: i64, tag: &str) {
+    let row: Option<(i64, bool, Vec<i64>, Vec<i64>, Vec<i64>)> = sqlx::query_as(
+        "SELECT (SELECT count(*) FROM trx_line t \
+                  WHERE t.pool_id = c.pool_id AND t.posted_at < c.closed_before \
+                    AND t.line_type <> 'cost_adjustment_line'), \
+                closed_before <= (SELECT (max(end_date) + 1)::timestamp AT TIME ZONE 'UTC' \
+                                    FROM accounting_period WHERE state = 'closed'), \
+                layer_ids, qtys, layer_values \
+           FROM pool_closed_state c WHERE pool_id = $1",
+    )
+    .bind(pool_id)
+    .fetch_optional(pool)
+    .await
+    .unwrap();
+    let Some((before, closed, ids, qtys, values)) = row else { return };
+    assert!(closed, "{tag}: saved stock of an open period, pool {pool_id}");
+    let method: String = sqlx::query_scalar("SELECT method::text FROM pool WHERE id = $1")
+        .bind(pool_id)
+        .fetch_one(pool)
+        .await
+        .unwrap();
+    let entries = average_entries(pool, pool_id).await;
+    let entries = &entries[..before as usize];
+    let expected = if method == "wac" {
+        let stock = reference_average(entries).stock;
+        vec![(0, stock.0, stock.1)]
+    } else {
+        reference_walk(method == "lifo", &strict_events(entries)).layers
+    };
+    let saved: Vec<(i64, i64, i64)> =
+        ids.into_iter().zip(qtys).zip(values).map(|((id, qty), value)| (id, qty, value)).collect();
+    assert_eq!(saved, expected, "{tag}: saved stock, pool {pool_id}");
+}
+
 /// Seed `METHODS`-style pools 1..=n. A std pool gets a standard cost.
 pub async fn seed_method_pools(pool: &PgPool, methods: &[&str]) {
     for (i, method) in methods.iter().enumerate() {
