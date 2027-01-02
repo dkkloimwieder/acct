@@ -312,6 +312,11 @@ its `value_sum` at every moment. The cost of the extra journal row is not measur
 nothing. The method of a pool cannot change after its first entry. Migration `0048`. See design-v3.2 §3.5. Tests:
 `acceptance_receipt_value`, and E6 in `property_ledger_staging_drain`.
 
+**Old snapshots (acct-4q3u) SHIPPED**: a transaction above READ COMMITTED does not see what other sessions committed after
+its start. So it got around rules that search for entries: the stock unit, the deletion of an item, the average cost
+range, the deletion of a period, and the new try of a queue entry. The database now refuses these changes there
+(`IsolationLevel:`). Migration `0049`. See design-v3.2 §7.2. Test: `acceptance_period_admission`.
+
 **Cleanup (acct-zrju.12) SHIPPED**: the crate `ledger-spi-common` is part of `ledger-direct`. `ledger-core` has no average
 cost planning any more, because one SQL statement posts each WAC line. One function (`accounts::read`) reads the account
 setup for every caller. A failed or empty read is now an error and never the number 0.

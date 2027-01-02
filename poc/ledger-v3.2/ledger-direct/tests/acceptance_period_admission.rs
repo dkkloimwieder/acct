@@ -455,6 +455,52 @@ async fn stale_snapshot_isolation_levels_are_refused() {
     assert_eq!(sqlstate(&err), "0A000", "{err}");
 }
 
+/// The rules below also search after a lock. A snapshot from before the search misses
+/// the first entry of an item, or a pending close. So each change is refused.
+#[tokio::test]
+#[ignore = "needs running poc_v3_2 with ledger_direct installed"]
+async fn a_change_with_an_old_snapshot_is_refused() {
+    let mut accepted = Vec::new();
+    for change in [
+        "UPDATE sku SET stock_unit = 'g' WHERE id = 1",
+        "DELETE FROM sku WHERE id = 1",
+        "INSERT INTO average_cost_range VALUES (1, '-infinity', 'period')",
+        "UPDATE average_cost_range SET average_range = 'moving' WHERE sku_id = 2",
+        "DELETE FROM average_cost_range WHERE sku_id = 2",
+        "DELETE FROM accounting_period WHERE id = 2",
+        "SELECT ledger_inbox_retry(1)",
+    ] {
+        let pool = connect_pool().await;
+        reset_state(&pool).await;
+        create_period(&pool, 1, "2026-07-01", "2026-07-31").await;
+        create_period(&pool, 2, "2026-08-01", "2026-08-31").await;
+        for id in [1, 2] {
+            seed_pool(&pool, id, id, id, "wac", "running_avg").await;
+        }
+        sqlx::query("INSERT INTO average_cost_range VALUES (2, '-infinity', 'period')")
+            .execute(&pool)
+            .await
+            .unwrap();
+        enqueue(&pool, "po_receipt", 9, json!([line(99, "po_receipt_line", 1, 10)])).await;
+        drain(&pool, 10).await;
+
+        let (mut old, _) = session().await;
+        sqlx::query("BEGIN ISOLATION LEVEL REPEATABLE READ").execute(&mut old).await.unwrap();
+        sqlx::query("SELECT count(*) FROM trx").execute(&mut old).await.unwrap();
+        for id in [1, 2] {
+            receipt_at(&pool, id, id, "2026-08-05T09:00:00+00:00", 10, 100).await;
+        }
+        close_step(&pool, 1, "tester", false).await;
+        assert_eq!(period_state(&pool, 1).await.0, "closing");
+
+        match sqlx::query(change).execute(&mut old).await {
+            Ok(_) => accepted.push(change),
+            Err(e) => assert_eq!(sqlstate(&e), "0A000", "{change}: {e}"),
+        }
+    }
+    assert!(accepted.is_empty(), "accepted with an old snapshot: {accepted:#?}");
+}
+
 /// 0043: no new period at or before the frontier, in any state. Without the rule
 /// the new period makes every later close fail. After a reopen it is legal.
 #[tokio::test]

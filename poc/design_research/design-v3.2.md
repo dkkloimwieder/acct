@@ -1,7 +1,7 @@
 # design-v3.2: cost-ledger spec-of-record — the surviving architecture
 
 > **Status: spec-of-record.** This describes the v3.2 costing plane **as built** on `main` through
-> migration `0048` (see §2 for the migration high-water mark) and the `acct-1vur` hardening lane. It is
+> migration `0049` (see §2 for the migration high-water mark) and the `acct-1vur` hardening lane. It is
 > the authoritative description of the costing plane; the code is the implementation of this document,
 > not the other way round. Authoring work item: `acct-476a.1`.
 >
@@ -117,6 +117,7 @@ as new migrations, never as edits.
 | `0046` | Pending close | A period in state `closing` takes no new entry, and it can go back to `open`. `ledger_cancel_close()`. See §7.1 |
 | `0047` | Entries that cannot post | `ledger_inbox_retry()`, `ledger_inbox_dismiss()` and the status `dismissed`. See §3.1 |
 | `0048` | Pool method | The method, item, location and identity key of a pool cannot change after its first entry. See §3.5 |
+| `0049` | New snapshots | More rules that search after a lock refuse an old snapshot. See §7.2 |
 
 Two schema properties are load-bearing rather than incidental:
 
@@ -1047,7 +1048,9 @@ plus two table constraints (`0021`), rather than checks in the entry points:
   first (§7.5).
 - **Isolation (`0030`).** The guards take the sentinel lock and then read `accounting_period`, which
   needs a snapshot taken after the lock. Inserts, recalc passes and closes above READ COMMITTED are
-  rejected, because their snapshot can predate a close.
+  rejected, because their snapshot can predate a close. The same applies to every other rule that searches after
+  a lock (`0048`, `0049`): a change of a pool, of a stock unit, of an average cost range or of a period, the
+  deletion of an item, and a queue entry that is tried again.
 - **Correction dates (`0033`).** No journal row of a cost correction may be dated at or before the
   frontier. See §3a.
 - **Append-only (`0023`).** `UPDATE`/`DELETE` are rejected on `trx_line`, `posting_line`,
