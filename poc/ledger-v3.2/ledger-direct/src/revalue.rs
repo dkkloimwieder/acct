@@ -97,7 +97,8 @@ fn change(
         return Ok(id);
     }
 
-    let trx_id = bulk_write::insert_trx("revaluation_run", id, start_at)?;
+    let trx_id = bulk_write::insert_trx("revaluation_run", id, start_at)?
+        .expect("a new standard_cost row has a new id");
     let delta = unit_cost - old;
     let shipments = ids(
         "SELECT id FROM trx_line \

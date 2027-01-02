@@ -379,7 +379,7 @@ async fn direct_methods() {
 
     // ── wire-contract failure modes ─────────────────────────────────────
     reset_state(&pool).await;
-    let f = seed_fixture(&pool, "wac", "running_avg").await;
+    seed_fixture(&pool, "wac", "running_avg").await;
 
     // Unknown pool.
     let err = submit(&pool, "po_receipt", 50, json!([line(999, "po_receipt_line", 1, 10)]))
@@ -400,15 +400,6 @@ async fn direct_methods() {
         .await
         .expect_err("missing posting_account_map must raise");
     assert_eq!(sqlstate(&err), "22000", "MissingPostingAccounts SQLSTATE");
-
-    // Idempotency: duplicate (trx_type, source_id) raises unique violation.
-    submit(&pool, "po_receipt", 52, json!([line(f.pool_id, "po_receipt_line", 1, 10)]))
-        .await
-        .expect("first submission");
-    let err = submit(&pool, "po_receipt", 52, json!([line(f.pool_id, "po_receipt_line", 1, 10)]))
-        .await
-        .expect_err("duplicate source_id must raise");
-    assert_eq!(sqlstate(&err), "23505", "idempotency key SQLSTATE");
 
     // ── multi-line mixed submission: one trx, per-method dispatch ──────
     reset_state(&pool).await;

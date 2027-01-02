@@ -253,6 +253,40 @@ pub async fn drain(pool: &PgPool, limit: i32) -> i64 {
         .expect("ledger_staging_drain")
 }
 
+/// Wait until a statement that contains `text` waits for a lock.
+pub async fn wait_until_blocked(pool: &PgPool, text: &str) {
+    for _ in 0..400 {
+        let blocked: bool = sqlx::query_scalar(
+            "SELECT EXISTS (SELECT 1 FROM pg_stat_activity \
+              WHERE datname = current_database() AND wait_event_type = 'Lock' \
+                AND pid <> pg_backend_pid() AND position($1 IN query) > 0)",
+        )
+        .bind(text)
+        .fetch_one(pool)
+        .await
+        .unwrap();
+        if blocked {
+            return;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    }
+    panic!("{text} never waited for a lock");
+}
+
+/// Every row that an entry can write, as text. Two equal results mean that nothing
+/// was written in between.
+pub async fn ledger_rows(pool: &PgPool) -> Vec<String> {
+    sqlx::query_scalar(
+        "SELECT r FROM (SELECT 'trx ' || t AS r FROM trx t \
+                        UNION ALL SELECT 'trx_line ' || t FROM trx_line t \
+                        UNION ALL SELECT 'posting_line ' || t FROM posting_line t \
+                        UNION ALL SELECT 'pool_state ' || t FROM pool_state t) rows ORDER BY r",
+    )
+    .fetch_all(pool)
+    .await
+    .expect("ledger rows")
+}
+
 /// The aggregate row (qty, unit_cost, value_sum) for a pool; None when absent.
 pub async fn aggregate(pool: &PgPool, pool_id: i64) -> Option<(i64, i64, i64)> {
     sqlx::query_as::<_, (i64, i64, i64)>(

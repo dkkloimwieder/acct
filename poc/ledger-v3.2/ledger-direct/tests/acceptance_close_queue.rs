@@ -53,26 +53,6 @@ async fn statuses(pool: &PgPool) -> Vec<(i64, String)> {
         .unwrap()
 }
 
-/// Wait until a statement that contains `text` waits for a lock.
-async fn wait_until_blocked(pool: &PgPool, text: &str) {
-    for _ in 0..400 {
-        let blocked: bool = sqlx::query_scalar(
-            "SELECT EXISTS (SELECT 1 FROM pg_stat_activity \
-              WHERE datname = current_database() AND wait_event_type = 'Lock' \
-                AND pid <> pg_backend_pid() AND position($1 IN query) > 0)",
-        )
-        .bind(text)
-        .fetch_one(pool)
-        .await
-        .unwrap();
-        if blocked {
-            return;
-        }
-        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
-    }
-    panic!("{text} never waited for a lock");
-}
-
 /// From the first call on, no entry of the period or of an earlier date comes in, on
 /// any path. The next period takes entries. A stopped close takes them all again.
 #[tokio::test]

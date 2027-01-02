@@ -17,6 +17,8 @@
 //!   E3  identical posting_line multiset (event, amount, debit, credit)
 //!   E4  drain 'failed' rows == direct-path errors, and every inbox row ends
 //!       done or failed (none stuck pending)
+//!   E5  PASS B also holds second copies of random ops at random later places, and
+//!       they change none of the above
 //!
 //! This pins the transport-equivalence claim: staging changes WHERE the work
 //! runs (committer loop, batched commit, subtransaction isolation), never WHAT
@@ -42,7 +44,9 @@ struct OpSpec {
     value: i64,
 }
 
-fn case_strategy() -> impl Strategy<Value = (Vec<usize>, Vec<OpSpec>, u8)> {
+type Copies = Vec<(prop::sample::Index, prop::sample::Index)>;
+
+fn case_strategy() -> impl Strategy<Value = (Vec<usize>, Vec<OpSpec>, u8, Copies)> {
     (
         proptest::collection::vec(0usize..METHODS.len(), 3), // per-pool method pick
         proptest::collection::vec(
@@ -55,6 +59,7 @@ fn case_strategy() -> impl Strategy<Value = (Vec<usize>, Vec<OpSpec>, u8)> {
                 .collect()
         }),
         2u8..=5, // drain batch size
+        proptest::collection::vec(any::<(prop::sample::Index, prop::sample::Index)>(), 0..=4),
     )
 }
 
@@ -113,7 +118,13 @@ async fn snapshot(pool: &PgPool) -> StateSnapshot {
     StateSnapshot { pool_state, trx_lines, postings }
 }
 
-async fn run_case(pool: &PgPool, method_picks: &[usize], ops: &[OpSpec], batch: u8) {
+async fn run_case(
+    pool: &PgPool,
+    method_picks: &[usize],
+    ops: &[OpSpec],
+    batch: u8,
+    copies: &Copies,
+) {
     // ── PASS A: direct ──────────────────────────────────────────────────
     let fixtures = seed_case(pool, method_picks).await;
     let mut direct_errors = 0i64;
@@ -127,8 +138,14 @@ async fn run_case(pool: &PgPool, method_picks: &[usize], ops: &[OpSpec], batch: 
 
     // ── PASS B: staged ──────────────────────────────────────────────────
     let fixtures = seed_case(pool, method_picks).await;
-    for (i, op) in ops.iter().enumerate() {
-        let (trx_type, payload) = op_payload(&fixtures, op);
+    let mut queue: Vec<usize> = (0..ops.len()).collect();
+    for (which, place) in copies {
+        let op = which.index(ops.len());
+        let after = queue.iter().position(|&i| i == op).expect("every op is queued") + 1;
+        queue.insert(after + place.index(queue.len() - after + 1), op);
+    }
+    for i in queue {
+        let (trx_type, payload) = op_payload(&fixtures, &ops[i]);
         enqueue(pool, trx_type, 1000 + i as i64, payload).await;
     }
     loop {
@@ -169,12 +186,12 @@ async fn drain_is_equivalent_to_direct() {
     let strategy = case_strategy();
 
     for case_no in 0..cases {
-        let (method_picks, ops, batch) =
+        let (method_picks, ops, batch, copies) =
             strategy.new_tree(&mut runner).expect("generate case").current();
         println!(
-            "case {case_no}: methods={:?} batch={batch} ops={ops:?}",
+            "case {case_no}: methods={:?} batch={batch} ops={ops:?} copies={copies:?}",
             method_picks.iter().map(|&m| METHODS[m]).collect::<Vec<_>>()
         );
-        run_case(&pool, &method_picks, &ops, batch).await;
+        run_case(&pool, &method_picks, &ops, batch, &copies).await;
     }
 }

@@ -163,12 +163,11 @@ async fn engage_at_bound_rejects_both_paths_per_pool() {
         enqueue_expect_err(&pool, 109, json!([line(f1.pool_id, "po_receipt_line", 5, 100)])).await;
     assert_eq!(sqlstate(&err), "53400");
 
-    // The admission check runs before ANY write: replaying an existing
-    // (trx_type, source_id) into the throttled pool raises the throttle code,
-    // not the idempotency backstop's 23505.
+    // The admission check runs before ANY write, so a repeat of an entry also gets
+    // the throttle code. Its sender tries again later, and then gets the first trx.
     let err = submit(&pool, "po_receipt", 101, json!([line(f1.pool_id, "po_receipt_line", 5, 100)]))
         .await
-        .expect_err("duplicate source into a throttled pool still rejects");
+        .expect_err("a repeat into a throttled pool still rejects");
     assert_eq!(sqlstate(&err), "53400", "gate precedes the trx insert");
 
     // Per-pool granularity: the sibling pool flows on both paths.

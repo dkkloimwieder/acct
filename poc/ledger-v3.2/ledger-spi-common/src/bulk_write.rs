@@ -77,15 +77,15 @@ fn run_prepared<R>(
     })
 }
 
-/// 1 — INSERT INTO trx. Returns the new trx.id.
+/// 1 — INSERT INTO trx. Returns the new trx.id, or None if the ledger already has
+/// this `(trx_type, source_id)`.
 ///
-/// A duplicate `(trx_type, source_id)` violates the table's UNIQUE constraint
-/// and raises here, aborting the caller's tx — the idempotency backstop (§2.2).
+/// It waits for another transaction that inserts the same pair at this moment.
 pub fn insert_trx(
     trx_type: &str,
     source_id: i64,
     posted_at: DateTime<Utc>,
-) -> Result<i64, pgrx::spi::Error> {
+) -> Result<Option<i64>, pgrx::spi::Error> {
     let args: [DatumWithOid<'_>; 3] = [
         trx_type.to_string().into(),
         source_id.into(),
@@ -95,14 +95,13 @@ pub fn insert_trx(
         &PLAN_INSERT_TRX,
         "INSERT INTO trx (trx_type, source_id, posted_at) \
          VALUES ($1::text::trx_type, $2, $3::text::timestamptz) \
+         ON CONFLICT (trx_type, source_id) DO NOTHING \
          RETURNING id",
         &pgrx::oids_of![Text, Int8, Text],
         &args,
-        |mut table| {
-            Ok(match table.next() {
-                Some(row) => row.get::<i64>(1)?.unwrap_or_default(),
-                None => 0,
-            })
+        |mut table| match table.next() {
+            Some(row) => row.get::<i64>(1),
+            None => Ok(None),
         },
     )
 }

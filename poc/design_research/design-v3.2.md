@@ -123,8 +123,8 @@ Two schema properties are load-bearing rather than incidental:
   running signal that is never refused (§9, Q3b): a depletion beyond the stock drives the aggregate
   negative, and the view `negative_pools` shows it. `value_sum` is the net posted book value, and the running
   average is *derived* as `banker_div(value_sum, qty)` — never re-rounded incrementally.
-- **`trx.UNIQUE (trx_type, source_id)` is the ledger idempotency key.** Re-submitting a pair raises a
-  constraint violation rather than duplicating. Engine-generated adjustment transactions satisfy it
+- **`trx.UNIQUE (trx_type, source_id)` is the ledger idempotency key.** A pair posts once. A second copy returns the
+  first `trx`, or fails if its content is different (§3.1). Engine-generated adjustment transactions satisfy it
   via `cost_adjustment_id_seq`.
 
 ## 3. Hot path
@@ -168,6 +168,7 @@ be used, because pgrx re-reports any SQLSTATE outside its enum as `XX000`.
 | `IsolationLevel` | `0A000` | A write, recalc or close call above READ COMMITTED (§7.2) |
 | `LineValue` | `22023` | A receipt without a total value, a negative value, or a value on a line that takes none (§3.4) |
 | `StockUnit` | `55000` | A change of the stock unit, or a deletion, of an item with entries (§3.4) |
+| `EntryConflict` | `23505` | The ledger already has this `(trx_type, source_id)` with another date or other lines |
 | `UnknownPool` | `42704` | A line references a `pool_id` with no `pool` row — the most caller-facing of the set |
 | `MethodMismatch` | `22000` | A FIFO/LIFO pool reached `plan_apply` — a dispatch bug; their costing is the engine's |
 | `MissingStandardCost` | `22000` | STD pool (or standard-basis FIFO/LIFO depletion) with no `standard_cost` row |
@@ -197,6 +198,20 @@ pause is the age of the entry, from one second up to one minute. Other entries c
 queue after a correction of its cause. `ledger_inbox_dismiss(id, actor, reason)` gives up an entry that failed or waits.
 The row stays, with the name and the reason. An entry with a closed date never gets into the queue, so its sender sees
 the error at once. An entry that is not posted stops the close of its period (§7.1).
+
+**An entry that arrives twice posts once** (`acct-zrju.4`). A sender that gets no answer cannot know if the ledger has its
+entry, so it sends the entry again. The direct path then writes nothing and returns the id of the first `trx`. In the
+queue, the second copy becomes `done`. If the copy has another date or other lines, it fails with `EntryConflict:`,
+because one document number then has two contents. The comparison covers the date and, for each line, the pool, the line type,
+the source id, the quantity, the value and the shipment. The order of the lines counts only within one pool. The ledger
+keeps all these values, so it compares them directly and stores no hash.
+
+The `INSERT` of the `trx` row comes before the checks that read the ledger, because the first copy can make them fail for
+the second one. Example: the first copy receives all the units of a shipment, and no unit is left for a second
+receipt. Two copies at the same moment do not both post: the second one waits for the first one. A repeat on the direct
+path also gets its answer after the period is closed. Two refusals come earlier. A throttled pool refuses a repeat too
+(`53400`), and the sender tries again later. `ledger_inbox` refuses each entry with a closed date, also a repeat, so its
+sender calls `ledger_submit_trx` with the same content or looks for the pair in `trx`.
 
 **The order in which workers apply entries does not matter.** Two workers can apply the entries of one pool in any
 order, and goods can leave before someone records their receipt. FIFO, LIFO and WAC get their final cost from the
@@ -372,7 +387,7 @@ has a signed `value` and `qty` 0 (§5.1c). A transfer receipt has `shipment_line
 has no `value`. A line with an unknown field fails, so an old `unit_cost` cannot pass unseen.
 
 - `ledger_submit_trx(trx_type, source_id, posted_at, lines) → trx_id` — the direct path. `posted_at`
-  is RFC3339 text and is bound by §3a.
+  is RFC3339 text and is bound by §3a. The same call again returns the same `trx_id` (§3.1).
 - `ledger_staging_drain(limit)` — claims and applies pending `ledger_inbox` rows.
 - `ledger_recalc_step()` — one claim-driven recalc worker tick (§5).
 - `ledger_settle_pool(pool_id)` — on-demand: drain one pool to its stream head synchronously.
@@ -1108,7 +1123,7 @@ database.
 
 | Layer | Coverage |
 |---|---|
-| Acceptance — core (`ledger-direct`) | `acceptance_direct_methods`, `acceptance_staging_drain`, `acceptance_recalc_engine` (14 cases), `acceptance_recalc_stale_claim` (two deterministic multi-session interleavings), `acceptance_recalc_backpressure` (7 cases), `acceptance_close_period` (20 cases), `acceptance_average_range` (9 cases), `acceptance_transfer` (11 cases), `acceptance_standard_cost` (11 cases), `acceptance_receipt_value` (4 cases), `acceptance_reopen_period` (5 cases) |
+| Acceptance — core (`ledger-direct`) | `acceptance_direct_methods`, `acceptance_staging_drain`, `acceptance_recalc_engine` (14 cases), `acceptance_recalc_stale_claim` (two deterministic multi-session interleavings), `acceptance_recalc_backpressure` (7 cases), `acceptance_close_period` (20 cases), `acceptance_average_range` (9 cases), `acceptance_transfer` (11 cases), `acceptance_standard_cost` (11 cases), `acceptance_receipt_value` (4 cases), `acceptance_reopen_period` (5 cases), `acceptance_repeated_entry` (5 cases) |
 | Acceptance — hardening (`ledger-direct`) | `acceptance_period_admission` (11 cases: overlap/inversion rejected, no new period at or before the frontier, gaps allowed, both uncovered-date holes closed, the frontier tracking the greatest closed `end_date`, and a two-session interleaving pinning the sentinel interlock), `acceptance_append_only` (6), `acceptance_timezone_independence`, `acceptance_posted_at_contract` (5), `acceptance_slot_recovery` |
 | Acceptance (`ledger-feed`) | `acceptance_feed_ingest` (10 cases) |
 | Property | `property_ledger_submit_trx`, `property_ledger_staging_drain` (100-case drain-vs-direct equivalence), `property_recalc_engine` (**R1–R12**), `property_close_period` (**C1–C13**), `property_average_range` (**A1–A4**), `property_transfer` (**X1–X6**), `property_standard_cost` (**S1–S4**), `property_backpressure`, `property_feed_ingest` |

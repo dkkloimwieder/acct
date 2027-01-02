@@ -231,8 +231,8 @@ same pre-existing exposure class as its `pool_settlement` holds), and the standa
 an errored tick instead of dying (deadlock-victim resilience). Gauges: the soak sampler carries
 `bp_throttled_pools` / `bp_max_backlog`, and both load paths classify 53400 as an expected reject
 (`rejected_backpressure`). Tests: `acceptance_recalc_backpressure` (7 cases: engage exactly at the
-bound + both-path rejects with atomic multi-line rejection, gate-before-write precedence on duplicate
-sources, and per-pool granularity; pre-admitted envelopes apply during throttle; settle releases at
+bound + both-path rejects with atomic multi-line rejection, gate-before-write precedence on a repeated
+entry, and per-pool granularity; pre-admitted envelopes apply during throttle; settle releases at
 low-water; a two-legged parked-pass interleaving pinning the hysteresis band AND the ≤-boundary
 release with the exact-tail reset; recalculated-pool scoping + adjustment-loopback exclusion; the engine
 engaging on its own at-bound reset in the feed-lag window; and the late-delivery healing interleaving,
@@ -296,6 +296,11 @@ it takes no new entry, and waits for the entries that are being saved. The next 
 period. Then the period closes. If a person must correct something, the period opens again. An entry that cannot post is
 retried or dismissed with a name and a reason. Migrations `0046` and `0047`. See design-v3.2 §7.1. Tests:
 `acceptance_close_queue`, and C13 in `property_close_period`.
+
+**An entry that arrives twice (acct-zrju.4) SHIPPED**: a sender that gets no answer sends its entry again. The ledger
+returns the first `trx` and writes nothing, and in the queue the second copy is `done`. A copy with other content fails
+with `EntryConflict:`. So a repeat does not stop a close. See design-v3.2 §3.1. Tests: `acceptance_repeated_entry`, I11
+in `property_ledger_submit_trx`, and E5 in `property_ledger_staging_drain`.
 
 ## Stack
 

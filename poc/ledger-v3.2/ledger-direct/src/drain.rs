@@ -9,9 +9,10 @@
 //! is the staging path's structural win.
 //!
 //! Failure isolation: each submission applies inside a subtransaction
-//! (`PgTryBuilder`). A failing submission — duplicate
-//! (trx_type, source_id), bad payload — rolls back only its own writes and
-//! marks its row 'failed' with the error text; the rest of the batch proceeds.
+//! (`PgTryBuilder`). A failing submission — an unknown pool, a bad payload — rolls
+//! back only its own writes and marks its row 'failed' with the error text; the rest
+//! of the batch proceeds. A second copy of an entry that the ledger already has is
+//! 'done', and it writes nothing. If its content is different, it fails.
 //! An entry for a specific unit that is not ready (the unit has no receipt yet, or
 //! it is still in stock) waits: its row stays pending, with the reason in `error`,
 //! and a later call claims it after `retry_at`.

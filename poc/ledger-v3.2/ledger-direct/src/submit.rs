@@ -13,11 +13,12 @@
 //!   0. backpressure admission check (direct path only, recalc-c §5): a
 //!      submission touching a throttled pool is rejected with SQLSTATE 53400
 //!      before any write — one empty-index probe in the common case
-//!   1. one UNLOCKED reference-data read resolves every touched pool's method,
+//!   1. INSERT trx. If the ledger already has this `(trx_type, source_id)`, the
+//!      submission is a repeat: with the same content it returns the id of the
+//!      first trx and ends here, with other content it raises `EntryConflict:`
+//!   2. one UNLOCKED reference-data read resolves every touched pool's method,
 //!      basis, posting accounts, and standard cost (not the contended hot
 //!      state — legitimately outside any critical section)
-//!   2. INSERT trx (the `(trx_type, source_id)` idempotency backstop raises
-//!      here on a duplicate)
 //!   3. ledger-core phase — STD / specific lines, in original submission
 //!      order: pool-row locks (ascending), hydrate, `plan_apply`, bulk write
 //!   4. commutative phase — WAC / FIFO / LIFO lines, sorted by (pool_id,
@@ -97,8 +98,9 @@ struct PoolCfg {
 /// has its total `value`. A manual average cost adjustment has a `value` and `qty` 0.
 /// A transfer receipt has `shipment_line_id` and no `value`.
 ///
-/// Returns the new trx.id. Raises ereport!(ERROR, ...) on any failure; the
-/// caller's user-tx then aborts.
+/// Returns the trx.id. A caller that did not get the answer sends the same call
+/// again, and gets the id of the first trx, also after the period is closed. Raises
+/// ereport!(ERROR, ...) on any failure; the caller's user-tx then aborts.
 #[pg_extern]
 fn ledger_submit_trx(trx_type: &str, source_id: i64, posted_at: &str, lines: pgrx::JsonB) -> i64 {
     let posted_at: DateTime<Utc> = match DateTime::parse_from_rfc3339(posted_at) {
@@ -115,9 +117,7 @@ fn ledger_submit_trx(trx_type: &str, source_id: i64, posted_at: &str, lines: pgr
             format!("ledger_submit_trx: lines JSONB decode failed: {e}"),
         ),
     };
-    let trx_id = apply_submission(trx_type, source_id, posted_at, &line_jsons, true);
-    refuse_closed_date(posted_at);
-    trx_id
+    apply_submission(trx_type, source_id, posted_at, &line_jsons, true)
 }
 
 /// Fail if the period of this date is closed or pending close (0046). The drain does
@@ -141,16 +141,16 @@ fn refuse_closed_date(posted_at: DateTime<Utc>) {
 /// The full submission pipeline (shared by `ledger_submit_trx` and the staging
 /// drain). Raises ereport!(ERROR, ...) on any failure.
 ///
-/// `enforce_backpressure` gates the recalc-c §5 admission check: true on the
-/// direct path; false from the staging drain, whose envelopes were gated by
-/// the `ledger_inbox` trigger at enqueue time — admitted work is applied, never
+/// `direct` turns on the two admission checks, of the backpressure (recalc-c §5) and
+/// of the period. The staging drain sets it to false, because the triggers of
+/// `ledger_inbox` made both checks at enqueue time — admitted work is applied, never
 /// retroactively failed.
 pub(crate) fn apply_submission(
     trx_type: &str,
     source_id: i64,
     posted_at: DateTime<Utc>,
     line_jsons: &[LineJson],
-    enforce_backpressure: bool,
+    direct: bool,
 ) -> i64 {
     if trx_type == "revaluation_run" || line_jsons.iter().any(|l| l.line_type == "revaluation_line")
     {
@@ -212,13 +212,26 @@ pub(crate) fn apply_submission(
         });
     }
 
-    // 1. Unlocked reference-data read for every touched pool. Fails loud on an
-    //    unknown pool or a missing posting_account_map row (§4).
     let touched: Vec<i64> =
         lines.iter().map(|l| l.pool_id).collect::<BTreeSet<i64>>().into_iter().collect();
-    if enforce_backpressure {
+    if direct {
         check_backpressure(&touched);
     }
+
+    // 1. The trx row, shared by both phases. It is the first write, because a repeat
+    //    must not reach the checks below: its own first copy can make them fail, for
+    //    example when that copy received all the units of a shipment.
+    let trx_id = match bulk_write::insert_trx(trx_type, source_id, posted_at) {
+        Ok(Some(id)) => id,
+        Ok(None) => return first_trx(trx_type, source_id, posted_at, &lines),
+        Err(e) => bail(
+            PgSqlErrorCode::ERRCODE_INTERNAL_ERROR,
+            format!("ledger_submit_trx: trx insert failed: {e}"),
+        ),
+    };
+
+    // 2. Unlocked reference-data read for every touched pool. Fails loud on an
+    //    unknown pool or a missing posting_account_map row (§4).
     let cfgs = resolve_cfgs(&touched, posted_at);
     for pid in &touched {
         let cfg = match cfgs.get(pid) {
@@ -246,16 +259,6 @@ pub(crate) fn apply_submission(
     }
 
     require_shipments(&lines, &cfgs, posted_at);
-
-    // 2. The trx row, shared by both phases. A duplicate (trx_type, source_id)
-    //    raises 23505 here — the idempotency backstop.
-    let trx_id = match bulk_write::insert_trx(trx_type, source_id, posted_at) {
-        Ok(id) => id,
-        Err(e) => bail(
-            PgSqlErrorCode::ERRCODE_INTERNAL_ERROR,
-            format!("ledger_submit_trx: trx insert failed: {e}"),
-        ),
-    };
 
     let is_core = |pid: i64| {
         matches!(
@@ -335,6 +338,88 @@ pub(crate) fn apply_submission(
         }
     }
 
+    if direct {
+        refuse_closed_date(posted_at);
+    }
+    trx_id
+}
+
+/// What a caller sends for one line: pool, line type, source id, quantity, value and
+/// shipment. The value is 0 for a line that sends none.
+type SentLine = (i64, String, Option<i64>, i64, i64, Option<i64>);
+
+/// The id of the trx that the ledger already has for this `(trx_type, source_id)`.
+/// Raises `EntryConflict:` if that trx has another date or other lines.
+///
+/// The ledger keeps everything that a caller sends, so this compares the values
+/// themselves. The order of the lines counts only within one pool.
+fn first_trx(
+    trx_type: &str,
+    source_id: i64,
+    posted_at: DateTime<Utc>,
+    lines: &[TrxLineRequest],
+) -> i64 {
+    let (trx_id, same_date, first) =
+        Spi::connect_mut(|client| -> Result<(i64, bool, Vec<SentLine>), pgrx::spi::Error> {
+            let trx = client
+                .update(
+                    "SELECT id, posted_at = $3::timestamptz FROM trx \
+                      WHERE trx_type = $1::trx_type AND source_id = $2",
+                    None,
+                    &[trx_type.into(), source_id.into(), posted_at.to_rfc3339().into()],
+                )?
+                .first();
+            let trx_id = trx.get::<i64>(1)?.expect("trx.id NOT NULL");
+            let same_date = trx.get::<bool>(2)?.expect("trx.posted_at NOT NULL");
+            // The ledger computes the value of a transfer receipt.
+            let mut table = client.update(
+                "SELECT pool_id, line_type::text, source_id, qty, \
+                        CASE WHEN shipment_line_id IS NULL THEN COALESCE(value_amount, 0) \
+                             ELSE 0 END, \
+                        shipment_line_id \
+                   FROM trx_line WHERE trx_id = $1 ORDER BY pool_id, id",
+                None,
+                &[trx_id.into()],
+            )?;
+            let mut first = Vec::new();
+            while let Some(row) = table.next() {
+                first.push((
+                    row.get(1)?.expect("trx_line.pool_id NOT NULL"),
+                    row.get(2)?.expect("trx_line.line_type NOT NULL"),
+                    row.get(3)?,
+                    row.get(4)?.expect("trx_line.qty NOT NULL"),
+                    row.get(5)?.expect("COALESCE is NOT NULL"),
+                    row.get(6)?,
+                ));
+            }
+            Ok((trx_id, same_date, first))
+        })
+        .unwrap_or_else(|e| {
+            bail(
+                PgSqlErrorCode::ERRCODE_INTERNAL_ERROR,
+                format!("ledger_submit_trx: read of {trx_type} {source_id} failed: {e}"),
+            )
+        });
+
+    let mut sent: Vec<SentLine> = lines
+        .iter()
+        .map(|l| {
+            let line_type = l.line_type.as_sql().to_string();
+            (l.pool_id, line_type, l.source_id, l.qty, l.value, l.shipment_line_id)
+        })
+        .collect();
+    sent.sort_by_key(|l| l.0);
+
+    if !same_date || sent != first {
+        let other = if same_date { "other lines" } else { "another date" };
+        bail(
+            PgSqlErrorCode::ERRCODE_UNIQUE_VIOLATION,
+            format!(
+                "EntryConflict: {trx_type} {source_id} is already in the ledger as trx {trx_id}, \
+                 with {other}"
+            ),
+        );
+    }
     trx_id
 }
 

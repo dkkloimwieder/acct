@@ -24,6 +24,11 @@
 //!   I10 wac/std: the inventory account balance == value_sum, so an
 //!       empty pool leaves no value in the account
 //!
+//! A second net sends entries with several lines again (design-v3.2 §3.1):
+//!
+//!   I11 a repeat, also with the pools in another order, returns the first trx and
+//!       writes nothing, and a copy with one change raises 23505 and writes nothing
+//!
 //! The random method × op mix is the class-confusion catch-net: a depletion
 //! priced off the wrong basis, a cost leg on the alt-C path, or a lost aggregate
 //! update all surface here.
@@ -241,6 +246,80 @@ async fn run_case(pool: &PgPool, method: &str, basis: &str, ops: &[Op]) {
         0,
         "I9 unit_cost == banker_div(value_sum, qty)"
     );
+}
+
+const METHODS: [&str; 4] = ["wac", "fifo", "lifo", "std"];
+
+/// One line: pool index, quantity, value and source id.
+type Line = (usize, i64, i64, i64);
+
+fn payload(lines: &[Line]) -> serde_json::Value {
+    lines
+        .iter()
+        .map(|&(p, qty, value, source)| {
+            let mut l = value_line(p as i64 + 1, "inv_adjustment_line", qty, value);
+            l["source_id"] = json!(source);
+            l
+        })
+        .collect()
+}
+
+/// Entries, each with the field that its changed copy changes.
+fn repeat_strategy() -> impl Strategy<Value = Vec<(Vec<Line>, prop::sample::Index, u8)>> {
+    let qty = prop_oneof![1i64..=9, -9i64..=-1];
+    let lines = prop::collection::vec((0..METHODS.len(), qty, 0i64..=99, 1i64..=3), 1..=5);
+    prop::collection::vec((lines, any::<prop::sample::Index>(), 0u8..5), 1..=5)
+}
+
+/// I11. Every entry goes in first, so later entries stand between the two copies.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "needs running poc_v3_2 with ledger_direct installed"]
+async fn a_repeat_posts_once() {
+    let cases: u32 =
+        std::env::var("PROPTEST_CASES").ok().and_then(|s| s.parse().ok()).unwrap_or(100);
+    let pool = connect_pool().await;
+    let mut runner = TestRunner::default();
+    let strategy = repeat_strategy();
+
+    for case_no in 0..cases {
+        let entries = strategy.new_tree(&mut runner).expect("generate case").current();
+        println!("repeat case {case_no}: {entries:?}");
+        reset_state(&pool).await;
+        seed_method_pools(&pool, &METHODS).await;
+        let mut first = Vec::new();
+        for (i, (lines, _, _)) in entries.iter().enumerate() {
+            let sent = submit(&pool, "inv_adjustment", i as i64, payload(lines)).await;
+            first.push(sent.expect("first copy"));
+        }
+
+        let before = ledger_rows(&pool).await;
+        for (i, (lines, which, field)) in entries.iter().enumerate() {
+            let mut by_pool = lines.clone();
+            by_pool.sort_by_key(|l| std::cmp::Reverse(l.0));
+            for copy in [lines, &by_pool] {
+                let sent = submit(&pool, "inv_adjustment", i as i64, payload(copy)).await;
+                assert_eq!(sent.expect("I11 repeat"), first[i], "I11 entry {i}");
+            }
+
+            let mut changed = lines.clone();
+            let at = which.index(changed.len());
+            let line = &mut changed[at];
+            match field {
+                0 => line.0 = (line.0 + 1) % METHODS.len(),
+                1 => line.1 += line.1.signum(),
+                // An issue has no value, so change its direction.
+                2 if line.1 < 0 => line.1 = -line.1,
+                2 => line.2 += 1,
+                3 => line.3 += 1,
+                _ => drop(changed.remove(at)),
+            }
+            let err = submit(&pool, "inv_adjustment", i as i64, payload(&changed))
+                .await
+                .expect_err("I11 changed copy");
+            assert_eq!(sqlstate(&err), "23505", "I11 entry {i}: {err}");
+        }
+        assert_eq!(ledger_rows(&pool).await, before, "I11 nothing written");
+    }
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

@@ -72,16 +72,16 @@ async fn staging_drain() {
     assert_eq!(aggregate(&pool, f.pool_id).await, Some((3, 100, 300)), "isolated failure");
     assert_eq!(count(&pool, "SELECT count(*) FROM trx").await, 2, "failed trx rolled back");
 
-    // Duplicate (trx_type, source_id) inside the queue: second marks failed.
+    // Two copies of one entry in the queue: both are done, and one posts.
     reset_state(&pool).await;
     let f = seed_fixture(&pool, "fifo", "running_avg").await;
     enqueue(&pool, "po_receipt", 20, json!([line(f.pool_id, "po_receipt_line", 1, 10)])).await;
     enqueue(&pool, "po_receipt", 20, json!([line(f.pool_id, "po_receipt_line", 1, 10)])).await;
     assert_eq!(drain(&pool, 10).await, 2);
     assert_eq!(
-        count(&pool, "SELECT count(*) FROM ledger_inbox WHERE status = 'failed'").await,
-        1,
-        "duplicate idempotency-key row failed"
+        count(&pool, "SELECT count(*) FROM ledger_inbox WHERE status = 'done'").await,
+        2,
+        "the second copy is done"
     );
     assert_eq!(count(&pool, "SELECT count(*) FROM trx").await, 1, "applied exactly once");
 
