@@ -546,3 +546,89 @@ async fn repeated_pool_lines_in_one_submission() {
     .expect("deplete then receive on one specific pool");
     assert_eq!(aggregate(&pool, f.pool_id).await, Some((1, 800, 800)));
 }
+
+/// Each line type posts to its own pair of `posting_account_map`, in a planned
+/// method, in a method with its own statement, and in a correction of the engine.
+#[tokio::test]
+#[ignore = "needs running poc_v3_2 with ledger_direct installed"]
+async fn each_line_type_posts_to_its_own_accounts() {
+    let pool = connect_pool().await;
+    let lines = || {
+        json!([
+            line(1, "po_receipt_line", 10, 12),
+            line(1, "wo_output", 10, 10),
+            line(1, "wo_backflush", -1, 0),
+            line(1, "wo_scrap", -1, 0),
+            line(1, "inv_adjustment_line", -1, 0),
+            line(1, "transfer_shipment_line", -1, 0),
+        ])
+    };
+    // (line type, debit, credit) of the lines above, in their order.
+    let pairs: Vec<(String, i64, i64)> = [
+        ("po_receipt_line", 1001, 1002),
+        ("wo_output", 1005, 1006),
+        ("wo_backflush", 1006, 1005),
+        ("wo_scrap", 1008, 1007),
+        ("inv_adjustment_line", 1010, 1009),
+        ("transfer_shipment_line", 1004, 1003),
+    ]
+    .map(|(line_type, debit, credit)| (line_type.to_string(), debit, credit))
+    .to_vec();
+
+    for method in ["std", "wac", "fifo"] {
+        reset_state(&pool).await;
+        let f = seed_fixture(&pool, method, "running_avg").await;
+        sqlx::query(
+            "INSERT INTO account (id, code, name, type) \
+             SELECT g, 'A' || g, 'A' || g, 'expense' FROM generate_series(1001, 1013) g",
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+        sqlx::query(
+            "UPDATE posting_account_map SET (receipt_debit, receipt_credit, transfer_debit, \
+                    transfer_credit, build_debit, build_credit, scrap_debit, scrap_credit, \
+                    adjustment_debit, adjustment_credit, revaluation_debit, revaluation_credit, \
+                    variance_acct) = (1001, 1002, 1003, 1004, 1005, 1006, 1007, 1008, 1009, \
+                    1010, 1011, 1012, 1013)",
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+        if method == "std" {
+            set_standard_cost(&pool, &f, 10).await;
+            change_standard_cost(&pool, f.sku_id, f.loc_id, 11, T14).await.expect("new cost");
+        }
+        submit(&pool, "manual_adjustment", 1, lines()).await.expect("all line types");
+
+        let posted = |event: &'static str| {
+            let pool = pool.clone();
+            async move {
+                sqlx::query_as::<_, (String, i64, i64)>(
+                    "SELECT COALESCE(s.line_type, t.line_type)::text, p.debit_account, \
+                            p.credit_account \
+                       FROM posting_line p JOIN trx_line t ON t.id = p.trx_line_id \
+                       LEFT JOIN trx_line s ON s.id = t.source_trx_line_id \
+                      WHERE p.event_type::text LIKE $1 ORDER BY COALESCE(s.id, t.id)",
+                )
+                .bind(event)
+                .fetch_all(&pool)
+                .await
+                .unwrap()
+            }
+        };
+        assert_eq!(posted("inventory_%").await, pairs, "{method}");
+
+        if method == "std" {
+            assert_eq!(posted("variance").await, [("po_receipt_line".to_string(), 1013, 1002)]);
+            let revalued: Vec<(i64, i64)> =
+                posted("revaluation").await.into_iter().map(|(_, d, c)| (d, c)).collect();
+            assert_eq!(revalued, [[(1011, 1012); 2].as_slice(), &[(1012, 1011); 4]].concat());
+            continue;
+        }
+        // An earlier receipt at a high cost makes every issue more expensive.
+        receipt_at(&pool, f.pool_id, 2, T09, 100, 90).await;
+        settle_pool(&pool, f.pool_id).await;
+        assert_eq!(posted("cost_adjustment").await, pairs[2..], "{method} corrections");
+    }
+}

@@ -1,7 +1,7 @@
 # design-v3.2: cost-ledger spec-of-record — the surviving architecture
 
 > **Status: spec-of-record.** This describes the v3.2 costing plane **as built** on `main` through
-> migration `0047` (see §2 for the migration high-water mark) and the `acct-1vur` hardening lane. It is
+> migration `0048` (see §2 for the migration high-water mark) and the `acct-1vur` hardening lane. It is
 > the authoritative description of the costing plane; the code is the implementation of this document,
 > not the other way round. Authoring work item: `acct-476a.1`.
 >
@@ -174,7 +174,7 @@ be used, because pgrx re-reports any SQLSTATE outside its enum as `XX000`.
 | `PoolMethod` | `55000` | A change of the method, item, location or identity key of a pool with entries (§3.5) |
 | `EntryConflict` | `23505` | The ledger already has this `(trx_type, source_id)` with another date or other lines |
 | `UnknownPool` | `42704` | A line references a `pool_id` with no `pool` row — the most caller-facing of the set |
-| `MethodMismatch` | `22000` | A FIFO/LIFO pool reached `plan_apply` — a dispatch bug; their costing is the engine's |
+| `MethodMismatch` | `22000` | A FIFO, LIFO or WAC pool reached `plan_apply`, which plans only STD and specific: a dispatch bug |
 | `MissingStandardCost` | `22000` | STD pool (or standard-basis FIFO/LIFO depletion) with no `standard_cost` row |
 | `MissingPostingAccounts` | `22000` | Touched pool's `(sku_id, location_id)` has no `posting_account_map` row |
 | `MissingVarianceAccount` | `22000` | See §4 — two distinct call sites, one of them close-time |
@@ -482,7 +482,7 @@ authoritative cost is needed — not merely when a correction lands.
    queue-row lock *is* the per-pool exclusivity the serial fold requires. STD and specific pools drain as
    free no-ops — the feed is method-agnostic, and the engine decides per pool what a pass means.
 2. **Replay** the pool's physical events in R-1 `(posted_at, id)` order through
-   `ledger_core::{fifo,lifo}::strict_fold` or `ledger_core::average_fold`. A clean pool replays **incrementally** from the persisted
+   `ledger_core::strict_fold` or `ledger_core::average_fold`. A clean pool replays **incrementally** from the persisted
    layer state at `settled_through` (the live checkpoint — **D11** — O(new events), the steady state);
    a pool with a recost floor set, with an open shortage, or with no frontier yet, replays **from
    opening** (the

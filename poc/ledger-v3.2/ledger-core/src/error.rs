@@ -10,15 +10,10 @@ pub enum LedgerError {
     #[error("specific pool {pool_id} holds no unit: requested={requested}")]
     SpecificUnitMissing { pool_id: i64, requested: i64 },
 
-    /// A method was dispatched to the wrong handler. Surfaces when something
-    /// routes a FIFO/LIFO pool to `plan_apply` — their costing belongs to the
-    /// recalc engine (design-v3.2 §5), not the hot-path dispatcher.
-    #[error("method mismatch: pool={pool_id} expected={expected:?} got={got:?}")]
-    MethodMismatch {
-        pool_id: i64,
-        expected: PoolMethod,
-        got: PoolMethod,
-    },
+    /// A FIFO, LIFO or WAC pool reached `plan_apply`, which plans only STD and
+    /// specific pools (design-v3.2 §3).
+    #[error("method mismatch: pool={pool_id} method={method:?} is not planned here")]
+    MethodMismatch { pool_id: i64, method: PoolMethod },
 
     /// The submission referenced a pool not present in the snapshot.
     #[error("snapshot missing pool_id={0}")]

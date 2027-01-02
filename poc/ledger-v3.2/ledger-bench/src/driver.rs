@@ -112,7 +112,7 @@ impl CallerTally {
     }
 }
 
-fn sqlstate(err: &sqlx::Error) -> String {
+pub fn sqlstate(err: &sqlx::Error) -> String {
     match err {
         sqlx::Error::Database(db) => db.code().map(|c| c.to_string()).unwrap_or_default(),
         _ => String::new(),

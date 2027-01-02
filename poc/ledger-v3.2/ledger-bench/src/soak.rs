@@ -84,10 +84,14 @@ pub struct SoakReport {
     pub passed: bool,
 }
 
-fn sqlstate(err: &sqlx::Error) -> String {
-    match err {
-        sqlx::Error::Database(db) => db.code().map(|c| c.to_string()).unwrap_or_default(),
-        _ => String::new(),
+/// Deliver everything that is committed, and move the slot to the end.
+async fn catch_up(feed: &ledger_feed::FeedConsumer) -> Result<(), String> {
+    loop {
+        let report =
+            feed.ingest_once(10_000).await.map_err(|e| format!("pre-close feed catch-up: {e}"))?;
+        if report.messages == 0 {
+            return Ok(());
+        }
     }
 }
 
@@ -414,15 +418,7 @@ pub async fn run_soak(cfg: SoakCfg) -> Result<SoakReport, String> {
     // anchor, not real backlog.
     let closing_consumer =
         ledger_feed::FeedConsumer::new(pool.clone(), "ledger_feed", "ledger_feed");
-    loop {
-        let report = closing_consumer
-            .ingest_once(10_000)
-            .await
-            .map_err(|e| format!("pre-close feed catch-up: {e}"))?;
-        if report.messages == 0 {
-            break;
-        }
-    }
+    catch_up(&closing_consumer).await?;
 
     for (pool_id, _) in &negative {
         sqlx::query("SELECT ledger_settle_pool($1)")
@@ -437,15 +433,7 @@ pub async fn run_soak(cfg: SoakCfg) -> Result<SoakReport, String> {
     // entries ends there. The feed must deliver both before the next call.
     let mut close_report = Value::Null;
     for _ in 0..10 {
-        loop {
-            let report = closing_consumer
-                .ingest_once(10_000)
-                .await
-                .map_err(|e| format!("pre-close feed catch-up: {e}"))?;
-            if report.messages == 0 {
-                break;
-            }
-        }
+        catch_up(&closing_consumer).await?;
         close_report = sqlx::query_scalar("SELECT ledger_close_period($1, 'ledger-bench', false)")
             .bind(PERIOD_ID)
             .fetch_one(&pool)
@@ -472,7 +460,7 @@ pub async fn run_soak(cfg: SoakCfg) -> Result<SoakReport, String> {
         .await;
     let immutability_probe_sqlstate = match in_period {
         Ok(_) => "NONE".to_string(),
-        Err(e) => sqlstate(&e),
+        Err(e) => driver::sqlstate(&e),
     };
     let next_day = (chrono::Utc::now() + chrono::Duration::days(1)).to_rfc3339();
     let next_period_flows =

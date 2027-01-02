@@ -24,10 +24,10 @@
 
 use chrono::{DateTime, Utc};
 use ledger_core::LedgerError;
-use ledger_spi_common::bulk_write;
 use pgrx::datum::DatumWithOid;
 use pgrx::prelude::*;
 
+use crate::bulk_write;
 use crate::ledger_error_map::raise_ledger_error;
 use crate::submit::{bail, require_read_committed};
 

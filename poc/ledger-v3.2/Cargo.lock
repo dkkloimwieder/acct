@@ -994,7 +994,6 @@ dependencies = [
  "chrono",
  "ledger-core",
  "ledger-feed",
- "ledger-spi-common",
  "pgrx",
  "proptest",
  "serde",
@@ -1013,15 +1012,6 @@ dependencies = [
  "sqlx",
  "thiserror",
  "tokio",
-]
-
-[[package]]
-name = "ledger-spi-common"
-version = "0.0.1"
-dependencies = [
- "chrono",
- "ledger-core",
- "pgrx",
 ]
 
 [[package]]

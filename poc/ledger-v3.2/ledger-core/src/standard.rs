@@ -16,13 +16,11 @@
 use chrono::{DateTime, Utc};
 
 use crate::error::LedgerError;
-use crate::method::PoolMethod;
 use crate::plan::{
     PlanResult, PoolStateMutation, PostingEventType, PostingLineRequest, TrxLineOutput,
     TrxLineRequest,
 };
 use crate::snapshot::Snapshot;
-use crate::wac::expect_method;
 
 /// Resolve `C_std` for a pool, or `MissingStandardCost` (with sku/location for
 /// the message).
@@ -44,12 +42,11 @@ pub(crate) fn apply_std(
     result: &mut PlanResult,
     posted_at: DateTime<Utc>,
 ) -> Result<(), LedgerError> {
-    expect_method(snapshot, line.pool_id, PoolMethod::Std)?;
     if line.qty == 0 {
         return Ok(());
     }
     let c_std = resolve_standard_cost(snapshot, line.pool_id)?;
-    let (old_qty, _old_uc, _old_vs, _existed) = snapshot.read_aggregate(line.pool_id);
+    let (old_qty, _, _) = snapshot.read_aggregate(line.pool_id);
 
     let trx_line_idx = result.trx_lines.len();
     let new_qty = if line.qty > 0 {

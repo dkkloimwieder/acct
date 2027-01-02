@@ -1,9 +1,4 @@
-//! PoolMethod, ProvisionalBasis, and the `plan_apply` dispatcher.
-//!
-//! `plan_apply` runs WAC/STD/specific (design-v3.2 §3). FIFO/LIFO hit
-//! MethodMismatch stubs: their costing is the recalc engine's job (design-v3.2
-//! §5), so a FIFO/LIFO pool reaching this dispatcher is a misroute that fails
-//! loud.
+//! PoolMethod and the `plan_apply` dispatcher.
 
 use chrono::{DateTime, Utc};
 
@@ -31,25 +26,23 @@ impl PoolMethod {
             PoolMethod::Specific => "specific",
         }
     }
+
+    /// The inverse of [`as_sql`](Self::as_sql). None for any other text.
+    pub fn from_sql(text: &str) -> Option<Self> {
+        Some(match text {
+            "fifo" => PoolMethod::Fifo,
+            "lifo" => PoolMethod::Lifo,
+            "wac" => PoolMethod::Wac,
+            "std" => PoolMethod::Std,
+            "specific" => PoolMethod::Specific,
+            _ => return None,
+        })
+    }
 }
 
-/// Mirror of the SQL `pool_provisional_basis` enum (`pool.provisional_basis`).
-/// Selects the observed-cost basis a FIFO/LIFO depletion append records on its
-/// `trx_line.unit_cost` and posts. It is a temporary cost (design-v3.2 §3.2): recalc
-/// assigns the authoritative cost regardless of what was observed.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
-pub enum ProvisionalBasis {
-    /// Use the aggregate row's running average unit_cost (default).
-    #[default]
-    RunningAvg,
-    /// Use `standard_cost.unit_cost` for the pool's (sku_id, location_id).
-    Standard,
-    /// Use the unit cost of the pool's latest purchase receipt.
-    LastPurchase,
-}
-
-/// The dispatcher. WAC/STD/specific run real logic; FIFO/LIFO fail loud
-/// (their strict layer math belongs to the recalc engine, design-v3.2 §5).
+/// Plan the lines of STD and specific pools (design-v3.2 §3). A FIFO, LIFO or WAC
+/// pool here is a dispatch bug and fails: one SQL statement posts its line, and the
+/// recalc engine assigns its final cost (§5).
 ///
 /// `snapshot` is mutated in place so later lines see earlier lines' effects.
 pub fn plan_apply(
@@ -65,15 +58,15 @@ pub fn plan_apply(
             .copied()
             .ok_or(LedgerError::UnknownPool(line.pool_id))?;
         match method {
-            PoolMethod::Wac => crate::wac::apply_wac(snapshot, line, &mut result, posted_at)?,
             PoolMethod::Std => {
                 crate::standard::apply_std(snapshot, line, &mut result, posted_at)?
             }
             PoolMethod::Specific => {
                 crate::specific::apply_specific(snapshot, line, &mut result, posted_at)?
             }
-            PoolMethod::Fifo => crate::fifo::apply_fifo(snapshot, line, &mut result, posted_at)?,
-            PoolMethod::Lifo => crate::lifo::apply_lifo(snapshot, line, &mut result, posted_at)?,
+            PoolMethod::Fifo | PoolMethod::Lifo | PoolMethod::Wac => {
+                return Err(LedgerError::MethodMismatch { pool_id: line.pool_id, method })
+            }
         }
     }
     Ok(result)

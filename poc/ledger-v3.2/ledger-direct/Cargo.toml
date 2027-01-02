@@ -12,12 +12,11 @@ crate-type = ["cdylib", "rlib"]
 
 [features]
 default = ["pg19"]
-pg19 = ["pgrx/pg19", "ledger-spi-common/pg19"]
+pg19 = ["pgrx/pg19"]
 
 [dependencies]
-pgrx              = { workspace = true }
-ledger-core       = { path = "../ledger-core" }
-ledger-spi-common = { path = "../ledger-spi-common", default-features = false }
+pgrx        = { workspace = true }
+ledger-core = { path = "../ledger-core" }
 serde       = { workspace = true }
 serde_json  = { workspace = true }
 chrono      = { workspace = true }

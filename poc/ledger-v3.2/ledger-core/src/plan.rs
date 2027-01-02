@@ -8,12 +8,13 @@
 //! recalc engine orders by business time `(pool_id, posted_at, id)` (R-1).
 //! design-v3.1 §2.2 / design-v3.2 §2.
 
+use std::collections::HashSet;
+
 use chrono::{DateTime, Utc};
 
 /// Mirror of the hot-path subset of the SQL `line_type` enum (design-v3.1 §2.1).
-/// The SQL enum also carries `cost_adjustment_line` (migration 0008, recalc-d
-/// §2), written only by the recalc engine — the Rust-side variant and its GL
-/// routing land with that engine (design-v3.2 §5).
+/// The SQL enum also has `cost_adjustment_line`, which only the recalc engine, the
+/// close and a standard cost change write, each in its own SQL.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum LineType {
     PoReceiptLine,
@@ -43,20 +44,30 @@ impl LineType {
             LineType::RevaluationLine => "revaluation_line",
         }
     }
+
+    /// The inverse of [`as_sql`](Self::as_sql). None for any other text.
+    pub fn from_sql(text: &str) -> Option<Self> {
+        Some(match text {
+            "po_receipt_line" => LineType::PoReceiptLine,
+            "wo_output" => LineType::WoOutput,
+            "wo_backflush" => LineType::WoBackflush,
+            "wo_scrap" => LineType::WoScrap,
+            "inv_adjustment_line" => LineType::InvAdjustmentLine,
+            "transfer_shipment_line" => LineType::TransferShipmentLine,
+            "transfer_receipt_line" => LineType::TransferReceiptLine,
+            "manual_adjustment_line" => LineType::ManualAdjustmentLine,
+            "revaluation_line" => LineType::RevaluationLine,
+            _ => return None,
+        })
+    }
 }
 
-/// Mirror of the hot-path subset of the SQL `posting_event_type` enum
-/// (design-v3.1 §2.1). The SQL enum also carries `cost_adjustment` (migration
-/// 0008, recalc-d §2), written only by the recalc engine — the Rust-side
-/// variant lands with that engine (design-v3.2 §5).
+/// The labels of the SQL `posting_event_type` enum that `plan_apply` posts.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum PostingEventType {
     InventoryReceipt,
     InventoryDepletion,
-    WipMovement,
     Variance,
-    Scrap,
-    Adjustment,
     Revaluation,
 }
 
@@ -67,10 +78,7 @@ impl PostingEventType {
         match self {
             PostingEventType::InventoryReceipt => "inventory_receipt",
             PostingEventType::InventoryDepletion => "inventory_depletion",
-            PostingEventType::WipMovement => "wip_movement",
             PostingEventType::Variance => "variance",
-            PostingEventType::Scrap => "scrap",
-            PostingEventType::Adjustment => "adjustment",
             PostingEventType::Revaluation => "revaluation",
         }
     }
@@ -102,15 +110,14 @@ pub struct TrxLineOutput {
     pub pool_id: i64,
     /// Signed (positive receipt / negative depletion).
     pub qty: i64,
-    /// Recorded cost: value divided by quantity for receipts; the running average
-    /// for WAC depletions; standard for STD; the layer's cost for specific.
+    /// Recorded cost: the standard cost for STD. For specific, value divided by
+    /// quantity on a receipt, and the layer's cost on a depletion.
     pub unit_cost: i64,
     /// The total value of a receipt. None on a depletion.
     pub value: Option<i64>,
     /// Set only for depletions against a specific receipt layer (specific-id):
     /// the originating receipt's trx_line.id (= the layer's `layer_id`). NULL for
-    /// WAC/STD; FIFO/LIFO per-layer linkage is the recalc engine's
-    /// `cost_layer_consumption` table (recalc-d §4), not this column.
+    /// STD.
     pub source_trx_line_id: Option<i64>,
     pub line_type: LineType,
     pub source_id: Option<i64>,
@@ -120,7 +127,7 @@ pub struct TrxLineOutput {
 /// A mutation to apply to pool_state after the trx_line INSERTs.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum PoolStateMutation {
-    /// Aggregate row (`layer_id = 0`): WAC and STD.
+    /// Aggregate row (`layer_id = 0`).
     /// `INSERT ... ON CONFLICT (pool_id, layer_id) DO UPDATE SET qty, unit_cost,
     /// value_sum`. `unit_cost` is the derived running average `value_sum/qty`;
     /// `value_sum` is the authoritative cumulative book value (acct-0qps).
@@ -172,9 +179,7 @@ pub struct PlanResult {
 impl PlanResult {
     /// Collapse `UpsertAggregate` mutations to at most one per pool, keeping the
     /// LAST. Each `UpsertAggregate` carries the full post-line aggregate state
-    /// (`wac::aggregate_receipt` / `aggregate_deplete` push the new total qty and
-    /// running-average cost, not a delta), and lines mutate the snapshot in place,
-    /// so the last mutation for a pool already reflects every earlier line on it.
+    /// (totals, not a delta), and lines mutate the snapshot in place, so the last mutation for a pool already reflects every earlier line on it.
     /// `InsertLayer` / `DeleteLayer` (specific, `layer_id != 0`) are kept in order.
     ///
     /// Without this, a single submission with two lines on the same pool emits
@@ -183,35 +188,41 @@ impl PlanResult {
     /// the batch ("ON CONFLICT DO UPDATE command cannot affect row a second
     /// time"). SPI callers that bulk-apply mutations call this first.
     pub fn coalesce_aggregates(&mut self) {
-        use std::collections::HashMap;
-        let mut last_idx: HashMap<i64, usize> = HashMap::new();
-        for (i, m) in self.pool_state_mutations.iter().enumerate() {
-            if let PoolStateMutation::UpsertAggregate { pool_id, .. } = m {
-                last_idx.insert(*pool_id, i);
-            }
-        }
-        if last_idx.len() == self.pool_state_mutations.len()
-            && self
-                .pool_state_mutations
-                .iter()
-                .all(|m| matches!(m, PoolStateMutation::UpsertAggregate { .. }))
-        {
-            return; // already one aggregate per pool, no layer ops — nothing to do
-        }
-        let mut kept = Vec::with_capacity(self.pool_state_mutations.len());
-        for (i, m) in std::mem::take(&mut self.pool_state_mutations)
+        let mut seen = HashSet::new();
+        let mut kept: Vec<PoolStateMutation> = std::mem::take(&mut self.pool_state_mutations)
             .into_iter()
-            .enumerate()
-        {
-            match &m {
-                PoolStateMutation::UpsertAggregate { pool_id, .. } => {
-                    if last_idx.get(pool_id) == Some(&i) {
-                        kept.push(m);
-                    }
-                }
-                _ => kept.push(m),
-            }
-        }
+            .rev()
+            .filter(|m| match m {
+                PoolStateMutation::UpsertAggregate { pool_id, .. } => seen.insert(*pool_id),
+                _ => true,
+            })
+            .collect();
+        kept.reverse();
         self.pool_state_mutations = kept;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn line_type_text_goes_both_ways() {
+        for text in [
+            "po_receipt_line",
+            "wo_output",
+            "wo_backflush",
+            "wo_scrap",
+            "inv_adjustment_line",
+            "transfer_shipment_line",
+            "transfer_receipt_line",
+            "manual_adjustment_line",
+            "revaluation_line",
+        ] {
+            assert_eq!(LineType::from_sql(text).map(LineType::as_sql), Some(text));
+        }
+        for text in ["", "PO_RECEIPT_LINE", "cost_adjustment_line"] {
+            assert_eq!(LineType::from_sql(text), None);
+        }
     }
 }

@@ -128,13 +128,14 @@
 //! (`ledger_recalc_step` loops), on-demand (`ledger_settle_pool`), periodic
 //! (`ledger_close_period`).
 
+use ledger_core::LedgerError;
 use pgrx::prelude::*;
 use serde_json::{json, Value};
 
 use crate::drain::{
     is_transient, post_entries_through, report_of, subtx_begin, subtx_release, subtx_rollback,
 };
-use crate::ledger_error_map;
+use crate::ledger_error_map::raise_ledger_error;
 use crate::recalc::{
     circle_json, claim_pool, drain_pool_to_head, escalated_pools, lock_all_items, lock_item,
     recalculated, resolve_accounts, DrainOutcome, DrainStats, REOPEN_REMEDY,
@@ -554,7 +555,7 @@ fn open_transfer_receipts(period_end: &str) -> usize {
             None,
             &[period_end.to_string().into()],
         )?;
-        Ok(t.next().and_then(|row| row.get::<i64>(1).ok().flatten()).unwrap_or(0))
+        Ok(t.next().expect("one row").get::<i64>(1)?.expect("count is NOT NULL"))
     })
     .unwrap_or_else(|e| {
         bail(
@@ -643,7 +644,7 @@ fn ledger_settle_pool(pool_id: i64) -> pgrx::JsonB {
 fn feed_lag_bytes() -> Option<i64> {
     Spi::connect_mut(|client| -> Result<Option<i64>, pgrx::spi::Error> {
         let mut t = client.update("SELECT lag_bytes FROM feed_lag", None, &[])?;
-        Ok(t.next().and_then(|row| row.get::<i64>(1).ok().flatten()))
+        t.next().map_or(Ok(None), |row| row.get::<i64>(1))
     })
     .unwrap_or_else(|e| {
         bail(PgSqlErrorCode::ERRCODE_INTERNAL_ERROR, format!("ledger_close_period: feed gauge failed: {e}"))
@@ -652,12 +653,10 @@ fn feed_lag_bytes() -> Option<i64> {
 
 /// The WAL position every already-committed event sits at or below.
 ///
-/// This MUST be the same pointer the feed anchors to (`pg_current_wal_lsn()`,
-/// consumer.rs `ingest_once`), not `pg_current_wal_insert_lsn()`. The insert
-/// pointer runs ahead of the write pointer by any WAL still in buffers, and
-/// the feed's empty-tick anchor can never reach it — demanding it makes the
-/// currency leg permanently unsatisfiable (measured: a slot freshly caught up
-/// still reads tens of bytes "behind").
+/// This is the write position, and not `pg_current_wal_insert_lsn()`. On an empty
+/// tick the feed moves the slot to the flush position (consumer.rs `ingest_once`),
+/// which soon reaches the write position. The insert position also counts WAL that
+/// is still in buffers, so a slot without new events stays tens of bytes behind it.
 ///
 /// Soundness rests on `synchronous_commit = on` (the configured default):
 /// a commit record is flushed before the committing backend returns, so the
@@ -667,7 +666,7 @@ fn feed_lag_bytes() -> Option<i64> {
 fn current_wal_lsn() -> String {
     Spi::connect_mut(|client| -> Result<Option<String>, pgrx::spi::Error> {
         let mut t = client.update("SELECT pg_current_wal_lsn()::text", None, &[])?;
-        Ok(t.next().and_then(|row| row.get::<String>(1).ok().flatten()))
+        t.next().map_or(Ok(None), |row| row.get::<String>(1))
     })
     .unwrap_or_else(|e| {
         bail(PgSqlErrorCode::ERRCODE_INTERNAL_ERROR, format!("ledger_close_period: wal lsn read failed: {e}"))
@@ -707,9 +706,9 @@ fn feed_currency(gate_lsn: &str) -> Option<String> {
     Spi::connect_mut(|client| -> Result<Option<String>, pgrx::spi::Error> {
         let required = client
             .update("SELECT feed_required FROM close_gate_config", None, &[])?
-            .next()
-            .and_then(|row| row.get::<bool>(1).ok().flatten())
-            .unwrap_or(true);
+            .first()
+            .get::<bool>(1)?
+            .expect("close_gate_config.feed_required NOT NULL");
         if !required {
             return Ok(None);
         }
@@ -728,15 +727,15 @@ fn feed_currency(gate_lsn: &str) -> Option<String> {
         let Some(row) = t.next() else {
             return Ok(Some("slot_absent".to_string()));
         };
-        let wal_status = row.get::<String>(1)?.unwrap_or_default();
+        let wal_status = row.get::<String>(1)?;
         let invalidation = row.get::<String>(2)?;
-        let no_cursor = row.get::<bool>(3)?.unwrap_or(true);
-        let current = row.get::<bool>(4)?.unwrap_or(false);
-        let behind = row.get::<i64>(5)?.unwrap_or(0);
+        let no_cursor = row.get::<bool>(3)?.expect("IS NULL is never NULL");
+        let current = row.get::<bool>(4)?.expect("COALESCE is NOT NULL");
+        let behind = row.get::<i64>(5)?.expect("COALESCE is NOT NULL");
         if let Some(reason) = invalidation {
             return Ok(Some(format!("slot_invalidated: {reason}")));
         }
-        if wal_status == "lost" {
+        if wal_status.as_deref() == Some("lost") {
             return Ok(Some("slot_invalidated: wal_status=lost".to_string()));
         }
         if no_cursor {
@@ -771,7 +770,7 @@ fn in_period_event_count(end_date: &str) -> i64 {
             None,
             &[end_date.to_string().into()],
         )?;
-        Ok(t.next().and_then(|row| row.get::<i64>(1).ok().flatten()).unwrap_or(0))
+        Ok(t.next().expect("one row").get::<i64>(1)?.expect("count is NOT NULL"))
     })
     .unwrap_or_else(|e| {
         bail(
@@ -854,11 +853,12 @@ pub(crate) fn load_period(period_id: i64) -> Period {
             None,
             &[period_id.into()],
         )?;
-        Ok(t.next().map(|row| Period {
-            end: row.get::<String>(1).ok().flatten().expect("end_date NOT NULL"),
-            state: row.get::<String>(2).ok().flatten().expect("state NOT NULL"),
-            closed_at: row.get::<String>(3).ok().flatten(),
-            closed_by: row.get::<String>(4).ok().flatten(),
+        let Some(row) = t.next() else { return Ok(None) };
+        Ok(Some(Period {
+            end: row.get(1)?.expect("end_date NOT NULL"),
+            state: row.get(2)?.expect("state NOT NULL"),
+            closed_at: row.get(3)?,
+            closed_by: row.get(4)?,
         }))
     })
     .unwrap_or_else(|e| {
@@ -884,7 +884,7 @@ fn reject_out_of_order(period_id: i64) {
             None,
             &[period_id.into()],
         )?;
-        Ok(t.next().and_then(|row| row.get::<i64>(1).ok().flatten()))
+        t.next().map_or(Ok(None), |row| row.get::<i64>(1))
     })
     .unwrap_or_else(|e| {
         bail(PgSqlErrorCode::ERRCODE_INTERNAL_ERROR, format!("ledger_close_period: order check failed: {e}"))
@@ -939,11 +939,11 @@ fn gate_pools(end_date: &str) -> Vec<GatePool> {
         while let Some(row) = t.next() {
             out.push(GatePool {
                 pool_id: row.get::<i64>(1)?.expect("pool.id NOT NULL"),
-                unsettled_events: row.get::<i64>(2)?.unwrap_or(0),
-                unsettled_gross: row.get::<i64>(3)?.unwrap_or(0),
-                floor_pending: row.get::<bool>(4)?.unwrap_or(false),
-                circle: row.get::<bool>(5)?.unwrap_or(false),
-                queued: row.get::<bool>(6)?.unwrap_or(false),
+                unsettled_events: row.get(2)?.expect("count is NOT NULL"),
+                unsettled_gross: row.get(3)?.expect("COALESCE is NOT NULL"),
+                floor_pending: row.get(4)?.expect("a NULL floor gives false"),
+                circle: row.get(5)?.expect("IS NOT NULL is never NULL"),
+                queued: row.get(6)?.expect("EXISTS is NOT NULL"),
             });
         }
         Ok(out)
@@ -989,7 +989,7 @@ fn stamp_closed(period_id: i64, actor: &str) -> String {
             None,
             &[period_id.into(), actor.to_string().into()],
         )?;
-        Ok(t.next().and_then(|row| row.get::<String>(1).ok().flatten()))
+        t.next().map_or(Ok(None), |row| row.get::<String>(1))
     })
     .unwrap_or_else(|e| {
         bail(PgSqlErrorCode::ERRCODE_INTERNAL_ERROR, format!("ledger_close_period: stamp failed: {e}"))
@@ -1197,7 +1197,10 @@ fn apply_residue(pool_id: i64) -> i64 {
             None,
             &[pool_id.into()],
         )?;
-        Ok(t.next().and_then(|row| row.get::<i64>(1).ok().flatten()).unwrap_or(0))
+        match t.next() {
+            Some(row) => Ok(row.get::<i64>(1)?.expect("value_sum NOT NULL")),
+            None => Ok(0),
+        }
     })
     .unwrap_or_else(|e| {
         bail(PgSqlErrorCode::ERRCODE_INTERNAL_ERROR, format!("ledger_close_period: residue update failed: {e}"))
@@ -1219,10 +1222,7 @@ fn post_residue_gl(
 ) -> i64 {
     let accounts = resolve_accounts(pool_id);
     let Some(variance) = accounts.variance else {
-        ledger_error_map::raise_ledger_error(ledger_core::LedgerError::MissingVarianceAccount {
-            pool_id,
-        });
-        unreachable!()
+        raise_ledger_error(LedgerError::MissingVarianceAccount { pool_id })
     };
     let inventory = accounts.receipt.0;
     let (debit, credit) = if residue > 0 { (variance, inventory) } else { (inventory, variance) };

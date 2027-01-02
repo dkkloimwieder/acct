@@ -55,8 +55,8 @@ pub enum FeedError {
     /// which `max_slot_wal_keep_size` deliberately permits). WAL the slot
     /// never delivered has been discarded, so retrying the peek can only spin.
     #[error("feed slot '{slot}' is unusable ({reason}); retrying cannot recover events \
-             whose WAL was discarded — re-create the slot and re-fold the affected pools \
-             (recovery routine: acct-1vur.2b)")]
+             whose WAL was discarded — drop the slot and start the feed again, which \
+             re-creates the slot and re-folds the pools")]
     SlotLost { slot: String, reason: String },
 }
 
@@ -124,8 +124,8 @@ impl FeedConsumer {
     /// Creating a slot puts its cursor at the CURRENT WAL position, so every
     /// event decodable before this moment is skipped. That is harmless on a
     /// virgin database and silently destructive on one that already holds
-    /// data — which is exactly what a lost slot looks like. Callers that care
-    /// callers should therefore use [`FeedConsumer::ensure_slot_with_recovery`].
+    /// data — which is exactly what a lost slot looks like. The feed
+    /// uses [`FeedConsumer::ensure_slot_with_recovery`].
     pub async fn ensure_slot(&self) -> Result<bool, FeedError> {
         let created: Option<String> = sqlx::query_scalar(
             "SELECT (pg_create_logical_replication_slot($1, 'pgoutput')).lsn::text \

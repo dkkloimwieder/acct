@@ -72,8 +72,8 @@ separate `(pool_id, id)` index (the R-1 composite subsumes it), **D7** distinct 
 posting_event_type. **D6** rides with the recalc engine phase. Remaining residual decisions D8–D14 are
 per-note and operational.
 
-**Phase 2 (hot path, acct-qm7o.2) SHIPPED**: the `ledger_direct` pgrx extension (crates
-`ledger-spi-common` + `ledger-direct`) with `ledger_submit_trx` — inventory-facts-only wire contract
+**Phase 2 (hot path, acct-qm7o.2) SHIPPED**: the `ledger_direct` pgrx extension (crate
+`ledger-direct`) with `ledger_submit_trx` — inventory-facts-only wire contract
 (§3.7/§4), per-method dispatch: WAC via the SPIKE-B commutative CTEs (running average
 via `RETURNING old`, cost leg posted), FIFO/LIFO via alt-C appends (no gate, flagged negative
 aggregates, observed cost on the line, journal rows since acct-zrju.7), STD/specific via ledger-core (`plan_apply` under
@@ -104,12 +104,12 @@ enqueued_at)`; the recost floor lives solely on `pool_settlement`), 0013 (`ledge
 slot pinning WAL. Tests: 1 acceptance + 1 property binary (floor convergence independent of batch
 boundaries / crash-redelivery interleaving).
 
-**Phase 4 (recalc engine, acct-qm7o.4) SHIPPED**: the hard core. `ledger_core::{fifo,lifo}::strict_fold`
+**Phase 4 (recalc engine, acct-qm7o.4) SHIPPED**: the hard core. `ledger_core::strict_fold`
 (module `strict`) replaces the MethodMismatch-only stubs — the oracle-equivalent strict layer-walk
 (recalc-a §2/§7): per-depletion authoritative cost = banker-rounded weighted average of consumed layers,
 per-consumed-layer draws, final open-layer state; the short remainder of an
 over-depletion is costed at the depletion's own observed cost until later receipts fill it (design-v3.2 §5.1a). The
-`plan_apply` FIFO/LIFO guards still raise MethodMismatch — the hot path never runs strict math.
+`plan_apply` raises MethodMismatch for FIFO, LIFO and WAC — the hot path never runs strict math.
 `ledger_recalc_step()` (ledger_direct) is one claim-driven worker tick (recalc-b D9): claims ONE dirty
 pool from `recalc_queue` FOR UPDATE SKIP LOCKED (per-pool exclusivity = the claim lock), replays the
 physical stream in R-1 `(pool_id, posted_at, id)` order — incremental from the persisted layer
@@ -311,6 +311,10 @@ its `value_sum` at every moment. The cost of the extra journal row is not measur
 **Bad input (acct-zrju.5) SHIPPED**: an entry without lines, or of a type that belongs to the ledger, fails and writes
 nothing. The method of a pool cannot change after its first entry. Migration `0048`. See design-v3.2 §3.5. Tests:
 `acceptance_receipt_value`, and E6 in `property_ledger_staging_drain`.
+
+**Cleanup (acct-zrju.12) SHIPPED**: the crate `ledger-spi-common` is part of `ledger-direct`. `ledger-core` has no average
+cost planning any more, because one SQL statement posts each WAC line. One function (`accounts::read`) reads the account
+setup for every caller. A failed or empty read is now an error and never the number 0.
 
 ## Stack
 

@@ -1,9 +1,8 @@
 //! Snapshot: pre-apply state for the pools touched by a submission.
 //!
-//! Built by the SPI caller under PG row locks on the touched `pool_state` rows
-//! (SPIKE-B shape — no advisory lock table; design-v3.2 §3), then passed to
-//! `plan_apply`, which mutates it in place as it walks lines, so later lines in
-//! the same submission see earlier lines' effects.
+//! Built by the SPI caller under locks on the `pool` rows of the touched pools
+//! (design-v3.2 §3), then passed to `plan_apply`, which mutates it in place as it
+//! walks lines, so later lines in the same submission see earlier lines' effects.
 
 use std::collections::HashMap;
 
@@ -50,7 +49,7 @@ impl PostingAccounts {
 /// One row from `pool_state` (design-v3.1 §2.2 / §3.0):
 ///  - `layer_id = 0` aggregate: `qty` = total on-hand, `value_sum` = cumulative
 ///    book value, `unit_cost` = the derived running average `value_sum/qty`
-///    (banker-rounded). WAC and the Path C provisional basis for FIFO/LIFO.
+///    (banker-rounded).
 ///  - `layer_id > 0` materialized layer (specific pools only): `qty` = layer qty
 ///    (1 for specific), `unit_cost` = the layer's immutable per-unit cost,
 ///    `value_sum` = the value of the receipt. `layer_id` equals the receipt trx_line.id
@@ -75,15 +74,15 @@ pub struct StandardCost {
 /// Snapshot of the pools touched by a submission.
 ///
 /// Caller responsibilities:
-///  - Hold PG row locks (FOR UPDATE) on every touched pool's `pool_state` rows
-///    before reading.
+///  - Hold a row lock (FOR UPDATE) on the `pool` row of every touched pool before
+///    reading.
 ///  - Populate `method_of` from `pool.method`.
 ///  - For STD pools, resolve the standard cost on the date of the submission into
 ///    `standard_cost_of`, and the later ones into `later_standards_of`; populate `sku_location_of` so a missing standard
 ///    surfaces sku/location in the error.
 #[derive(Debug, Clone, Default)]
 pub struct Snapshot {
-    /// Per-pool rows. WAC/STD: at most one row at `layer_id = 0`. Specific:
+    /// Per-pool rows. STD: at most one row at `layer_id = 0`. Specific:
     /// aggregate at 0 plus one layer row.
     pub pools: HashMap<i64, Vec<PoolStateRow>>,
 
@@ -117,13 +116,10 @@ impl Snapshot {
             .and_then(|rows| rows.iter().find(|r| r.layer_id == 0))
     }
 
-    /// `(qty, unit_cost, value_sum, existed)` for the aggregate row;
-    /// `(0, 0, 0, false)` when the pool has no aggregate yet (first receipt).
-    pub(crate) fn read_aggregate(&self, pool_id: i64) -> (i64, i64, i64, bool) {
-        match self.aggregate(pool_id) {
-            Some(r) => (r.qty, r.unit_cost, r.value_sum, true),
-            None => (0, 0, 0, false),
-        }
+    /// `(qty, unit_cost, value_sum)` of the aggregate row, or zeros when the pool has
+    /// no aggregate yet.
+    pub(crate) fn read_aggregate(&self, pool_id: i64) -> (i64, i64, i64) {
+        self.aggregate(pool_id).map_or((0, 0, 0), |r| (r.qty, r.unit_cost, r.value_sum))
     }
 
     /// The posting accounts for a pool, or `MissingPostingAccounts` (carrying

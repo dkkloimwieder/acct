@@ -44,15 +44,14 @@ use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 use chrono::{DateTime, Utc};
 use ledger_core::{
-    banker_div, plan_apply, LineType, PoolMethod, PostingAccounts, ProvisionalBasis, TrxLineRequest,
+    banker_div, plan_apply, LedgerError, LineType, PoolMethod, PostingAccounts, Snapshot,
+    TrxLineRequest,
 };
 use pgrx::prelude::*;
 use serde::Deserialize;
 
-use crate::cte;
-use crate::ledger_error_map;
-use ledger_spi_common::line_type::decode_line_type;
-use ledger_spi_common::{bulk_write, hydration, pool_row_lock};
+use crate::ledger_error_map::raise_ledger_error;
+use crate::{accounts, bulk_write, cte, hydration};
 
 /// JSONB element shape for `lines[]` (and `ledger_inbox.lines`). Posting
 /// accounts are NOT on the line (§3.7/§4). An unknown field is an error, so a
@@ -75,13 +74,35 @@ pub(crate) struct LineJson {
     pub shipment_line_id: Option<i64>,
 }
 
-/// Per-pool config resolved by the unlocked reference-data read.
+/// `pool.provisional_basis`: the temporary cost of a quantity without stock
+/// (design-v3.2 §3.2).
+enum ProvisionalBasis {
+    /// The running average of the pool.
+    RunningAvg,
+    /// The standard cost of the item at the location.
+    Standard,
+    /// The unit cost of the latest purchase receipt of the pool.
+    LastPurchase,
+}
+
+impl ProvisionalBasis {
+    fn from_sql(text: &str) -> Option<Self> {
+        Some(match text {
+            "running_avg" => ProvisionalBasis::RunningAvg,
+            "standard" => ProvisionalBasis::Standard,
+            "last_purchase" => ProvisionalBasis::LastPurchase,
+            _ => return None,
+        })
+    }
+}
+
+/// Per-pool configuration, from the unlocked read of `resolve_cfgs`.
 struct PoolCfg {
     method: PoolMethod,
     basis: ProvisionalBasis,
     sku_id: i64,
     location_id: i64,
-    accounts: Option<PostingAccounts>,
+    accounts: PostingAccounts,
     standard_cost: Option<i64>,
 }
 
@@ -180,12 +201,11 @@ pub(crate) fn apply_submission(
         if l.qty == 0 && l.value.unwrap_or(0) == 0 {
             continue;
         }
-        let lt = match decode_line_type(&l.line_type) {
-            Some(t) => t,
-            None => bail(
+        let Some(lt) = LineType::from_sql(&l.line_type) else {
+            bail(
                 PgSqlErrorCode::ERRCODE_INVALID_PARAMETER_VALUE,
                 format!("ledger_submit_trx: unknown line_type '{}'", l.line_type),
-            ),
+            )
         };
         let is_transfer_receipt = lt == LineType::TransferReceiptLine;
         if is_transfer_receipt != l.shipment_line_id.is_some()
@@ -253,28 +273,8 @@ pub(crate) fn apply_submission(
         ),
     };
 
-    // 2. Unlocked reference-data read for every touched pool. Fails loud on an
-    //    unknown pool or a missing posting_account_map row (§4).
+    // 2. Unlocked reference-data read for every touched pool.
     let cfgs = resolve_cfgs(&touched, posted_at);
-    for pid in &touched {
-        let cfg = match cfgs.get(pid) {
-            Some(c) => c,
-            None => {
-                ledger_error_map::raise_ledger_error(ledger_core::LedgerError::UnknownPool(*pid));
-                unreachable!()
-            }
-        };
-        if cfg.accounts.is_none() {
-            ledger_error_map::raise_ledger_error(
-                ledger_core::LedgerError::MissingPostingAccounts {
-                    sku_id: cfg.sku_id,
-                    location_id: cfg.location_id,
-                },
-            );
-            unreachable!()
-        }
-    }
-
     for line in &lines {
         if line.qty == 0 {
             require_period_average(line.pool_id, &cfgs[&line.pool_id], posted_at);
@@ -283,12 +283,8 @@ pub(crate) fn apply_submission(
 
     require_shipments(&lines, &cfgs, posted_at);
 
-    let is_core = |pid: i64| {
-        matches!(
-            cfgs.get(&pid).map(|c| c.method),
-            Some(PoolMethod::Std) | Some(PoolMethod::Specific)
-        )
-    };
+    let is_core =
+        |pid: i64| matches!(cfgs[&pid].method, PoolMethod::Std | PoolMethod::Specific);
 
     // 3. Ledger-core phase (STD / specific), original submission order.
     // The units of each shipment that earlier lines of this batch receive.
@@ -316,26 +312,29 @@ pub(crate) fn apply_submission(
             .collect::<BTreeSet<i64>>()
             .into_iter()
             .collect();
-        if let Err(e) = pool_row_lock::lock_pool_rows(&core_pools) {
+        if let Err(e) = hydration::lock_pool_rows(&core_pools) {
             bail(
                 PgSqlErrorCode::ERRCODE_INTERNAL_ERROR,
                 format!("ledger_submit_trx: pool-row lock acquisition failed: {e}"),
             );
         }
-        let mut snapshot = match hydration::hydrate_snapshot(&core_pools, posted_at) {
-            Ok(s) => s,
-            Err(e) => bail(
+        // The method and the place of a pool cannot change now: 0048 makes such a
+        // change wait for this entry, and then refuses it.
+        let mut snapshot = Snapshot::default();
+        for pid in core_pools {
+            let cfg = &cfgs[&pid];
+            snapshot.method_of.insert(pid, cfg.method);
+            snapshot.sku_location_of.insert(pid, (cfg.sku_id, cfg.location_id));
+            snapshot.posting_accounts_of.insert(pid, cfg.accounts);
+        }
+        if let Err(e) = hydration::read_locked_state(&mut snapshot, posted_at) {
+            bail(
                 PgSqlErrorCode::ERRCODE_INTERNAL_ERROR,
-                format!("ledger_submit_trx: snapshot hydration failed: {e}"),
-            ),
-        };
-        let mut plan = match plan_apply(&mut snapshot, &core_lines, posted_at) {
-            Ok(p) => p,
-            Err(err) => {
-                ledger_error_map::raise_ledger_error(err);
-                unreachable!()
-            }
-        };
+                format!("ledger_submit_trx: read of the pool state failed: {e}"),
+            );
+        }
+        let mut plan = plan_apply(&mut snapshot, &core_lines, posted_at)
+            .unwrap_or_else(|e| raise_ledger_error(e));
         plan.coalesce_aggregates();
         if let Err(e) = bulk_write::apply_plan_result(trx_id, posted_at, &plan) {
             bail(
@@ -353,7 +352,7 @@ pub(crate) fn apply_submission(
 
     let posted_at_txt = posted_at.to_rfc3339();
     for line in cte_lines {
-        let cfg = cfgs.get(&line.pool_id).expect("validated above");
+        let cfg = &cfgs[&line.pool_id];
         if line.qty == 0 {
             dispatch_adjustment(line, cfg, trx_id, &posted_at_txt);
         } else {
@@ -460,7 +459,7 @@ fn require_period_average(pool_id: i64, cfg: &PoolCfg, posted_at: DateTime<Utc>)
                 format!("ledger_submit_trx: average range read failed on pool {pool_id}: {e}"),
             )
         })
-        .unwrap_or(false);
+        .expect("IS NOT NULL is never NULL");
     if !has_range {
         bail(
             PgSqlErrorCode::ERRCODE_INVALID_PARAMETER_VALUE,
@@ -587,8 +586,7 @@ fn dispatch_adjustment(
     trx_id: i64,
     posted_at_txt: &str,
 ) {
-    let accounts = cfg.accounts.as_ref().expect("validated in apply_submission");
-    let (rcv_debit, rcv_credit) = accounts.pair_for(line.line_type);
+    let (rcv_debit, rcv_credit) = cfg.accounts.pair_for(line.line_type);
     let (debit, credit) = if line.value > 0 { (rcv_debit, rcv_credit) } else { (rcv_credit, rcv_debit) };
     let res = cte::wac_adjust(
         line.pool_id,
@@ -608,10 +606,9 @@ fn dispatch_adjustment(
 /// uniform direction rule).
 fn dispatch_cte_line(line: &TrxLineRequest, cfg: &PoolCfg, trx_id: i64, posted_at_txt: &str) {
     let lt = line.line_type.as_sql();
-    let accounts = cfg.accounts.as_ref().expect("validated in apply_submission");
 
     // The map stores each pair in the receipt direction.
-    let (rcv_debit, rcv_credit) = accounts.pair_for(line.line_type);
+    let (rcv_debit, rcv_credit) = cfg.accounts.pair_for(line.line_type);
 
     match (cfg.method, line.qty > 0) {
         (PoolMethod::Wac | PoolMethod::Fifo | PoolMethod::Lifo, true) => {
@@ -677,13 +674,10 @@ fn basis_cost(pool_id: i64, cfg: &PoolCfg) -> Option<i64> {
         ProvisionalBasis::LastPurchase => last_purchase_cost(pool_id),
         ProvisionalBasis::Standard => match cfg.standard_cost {
             Some(c) => Some(c),
-            None => {
-                ledger_error_map::raise_ledger_error(ledger_core::LedgerError::MissingStandardCost {
-                    sku_id: cfg.sku_id,
-                    location_id: cfg.location_id,
-                });
-                unreachable!()
-            }
+            None => raise_ledger_error(LedgerError::MissingStandardCost {
+                sku_id: cfg.sku_id,
+                location_id: cfg.location_id,
+            }),
         },
     }
 }
@@ -744,17 +738,13 @@ fn expect_row(res: Result<Option<i64>, pgrx::spi::Error>, what: &str, pool_id: i
 /// an engaged pool makes it a consult. No-op lines were dropped before
 /// `touched` was built, matching the `ledger_inbox` trigger's gate.
 fn check_backpressure(touched: &[i64]) {
-    if touched.is_empty() {
-        return;
-    }
-    let ids: Vec<i64> = touched.to_vec();
     let hit = Spi::connect(|client| -> Result<Option<(i64, i64)>, pgrx::spi::Error> {
         let mut t = client.select(
             "SELECT pool_id, engage_events FROM recalc_backpressure \
               WHERE pool_id = ANY($1::bigint[]) \
               ORDER BY pool_id LIMIT 1",
             None,
-            &[ids.into()],
+            &[touched.to_vec().into()],
         )?;
         Ok(match t.next() {
             Some(row) => Some((
@@ -781,96 +771,73 @@ fn check_backpressure(touched: &[i64]) {
     }
 }
 
-/// Resolve method / basis / posting accounts / standard cost for every touched
-/// pool in one UNLOCKED reference-data read (static config, not the contended
-/// hot state). A pool absent from `pool` is absent from the map (UnknownPool);
-/// a pool with no posting_account_map row gets `accounts: None`
-/// (MissingPostingAccounts — checked for every touched pool, §4). The standard
-/// cost is the one on the date of the submission.
+/// Read the configuration of every touched pool, without a lock, because it is not
+/// the contended state. The standard cost is the one on the date of the submission.
+/// Fails on an unknown pool and on a pool without a `posting_account_map` row (§4).
 fn resolve_cfgs(pool_ids: &[i64], posted_at: DateTime<Utc>) -> HashMap<i64, PoolCfg> {
-    if pool_ids.is_empty() {
-        return HashMap::new();
-    }
-    let ids: Vec<i64> = pool_ids.to_vec();
-    Spi::connect(|client| -> Result<HashMap<i64, PoolCfg>, pgrx::spi::Error> {
+    let sql = format!(
+        "SELECT p.id, p.method::text, p.provisional_basis::text, p.sku_id, p.location_id, \
+                standard_cost_at(p.sku_id, p.location_id, $2::timestamptz), {} \
+           FROM pool p \
+           LEFT JOIN posting_account_map m \
+             ON m.sku_id = p.sku_id AND m.location_id = p.location_id \
+          WHERE p.id = ANY($1::bigint[]) ORDER BY p.id",
+        accounts::COLUMNS
+    );
+    let cfgs = Spi::connect(|client| -> Result<HashMap<i64, PoolCfg>, pgrx::spi::Error> {
         let mut out = HashMap::new();
-        let mut t = client.select(
-            "SELECT p.id, p.method::text, p.provisional_basis::text, p.sku_id, p.location_id, \
-                    m.receipt_debit, m.receipt_credit, \
-                    m.transfer_debit, m.transfer_credit, \
-                    m.build_debit, m.build_credit, \
-                    m.scrap_debit, m.scrap_credit, \
-                    m.adjustment_debit, m.adjustment_credit, \
-                    m.revaluation_debit, m.revaluation_credit, \
-                    m.variance_acct, \
-                    standard_cost_at(p.sku_id, p.location_id, $2::timestamptz) \
-               FROM pool p \
-               LEFT JOIN posting_account_map m \
-                 ON m.sku_id = p.sku_id AND m.location_id = p.location_id \
-              WHERE p.id = ANY($1::bigint[])",
+        let rows = client.select(
+            &sql,
             None,
-            &[ids.into(), posted_at.to_rfc3339().into()],
+            &[pool_ids.to_vec().into(), posted_at.to_rfc3339().into()],
         )?;
-        while let Some(row) = t.next() {
-            let pid: i64 = row.get::<i64>(1)?.unwrap_or(0);
-            let method = match row.get::<String>(2)?.unwrap_or_default().as_str() {
-                "fifo" => PoolMethod::Fifo,
-                "lifo" => PoolMethod::Lifo,
-                "wac" => PoolMethod::Wac,
-                "std" => PoolMethod::Std,
-                "specific" => PoolMethod::Specific,
-                _ => continue, // unknown enum value — surfaces as UnknownPool
+        for row in rows {
+            let method: String = row.get(2)?.expect("pool.method NOT NULL");
+            let basis: String = row.get(3)?.expect("pool.provisional_basis NOT NULL");
+            let sku_id = row.get(4)?.expect("pool.sku_id NOT NULL");
+            let location_id = row.get(5)?.expect("pool.location_id NOT NULL");
+            let Some(accounts) = accounts::read(&row, 7)? else {
+                raise_ledger_error(LedgerError::MissingPostingAccounts { sku_id, location_id })
             };
-            let basis = match row.get::<String>(3)?.unwrap_or_default().as_str() {
-                "running_avg" => ProvisionalBasis::RunningAvg,
-                "standard" => ProvisionalBasis::Standard,
-                "last_purchase" => ProvisionalBasis::LastPurchase,
-                other => bail(
-                    PgSqlErrorCode::ERRCODE_INTERNAL_ERROR,
-                    format!("ledger_submit_trx: pool {pid} has unknown basis '{other}'"),
-                ),
-            };
-            let sku_id: i64 = row.get::<i64>(4)?.unwrap_or(0);
-            let location_id: i64 = row.get::<i64>(5)?.unwrap_or(0);
-            // receipt_debit is NOT NULL in the table, so a NULL here means the
-            // LEFT JOIN found no posting_account_map row.
-            let accounts = match row.get::<i64>(6)? {
-                Some(receipt_debit) => {
-                    let g = |c: usize| -> i64 { row.get::<i64>(c).ok().flatten().unwrap_or(0) };
-                    Some(PostingAccounts {
-                        receipt: (receipt_debit, g(7)),
-                        transfer: (g(8), g(9)),
-                        build: (g(10), g(11)),
-                        scrap: (g(12), g(13)),
-                        adjustment: (g(14), g(15)),
-                        revaluation: (g(16), g(17)),
-                        variance: row.get::<i64>(18)?,
-                    })
-                }
-                None => None,
-            };
-            let standard_cost: Option<i64> = row.get::<i64>(19)?;
             out.insert(
-                pid,
-                PoolCfg { method, basis, sku_id, location_id, accounts, standard_cost },
+                row.get(1)?.expect("pool.id NOT NULL"),
+                PoolCfg {
+                    method: PoolMethod::from_sql(&method).expect("a label of pool_method"),
+                    basis: ProvisionalBasis::from_sql(&basis)
+                        .expect("a label of pool_provisional_basis"),
+                    sku_id,
+                    location_id,
+                    accounts,
+                    standard_cost: row.get(6)?,
+                },
             );
         }
         Ok(out)
     })
-    .unwrap_or_else(|e: pgrx::spi::Error| {
+    .unwrap_or_else(|e| {
         bail(
             PgSqlErrorCode::ERRCODE_INTERNAL_ERROR,
             format!("ledger_submit_trx: config resolution failed: {e}"),
         )
-    })
+    });
+    if let Some(unknown) = pool_ids.iter().find(|id| !cfgs.contains_key(id)) {
+        raise_ledger_error(LedgerError::UnknownPool(*unknown));
+    }
+    cfgs
 }
 
 /// The recalc and close protocols read committed state after they take a lock,
 /// which needs a new snapshot per statement. Migration 0030 puts the same
 /// check on direct writes.
 pub(crate) fn require_read_committed(caller: &str) {
-    let level = Spi::get_one::<String>("SELECT current_setting('transaction_isolation')");
-    if matches!(level.ok().flatten().as_deref(), Some("repeatable read" | "serializable")) {
+    let level = Spi::get_one::<String>("SELECT current_setting('transaction_isolation')")
+        .unwrap_or_else(|e| {
+            bail(
+                PgSqlErrorCode::ERRCODE_INTERNAL_ERROR,
+                format!("{caller}: read of the isolation level failed: {e}"),
+            )
+        });
+    if matches!(level.as_deref(), Some("repeatable read" | "serializable")) {
         bail(
             PgSqlErrorCode::ERRCODE_FEATURE_NOT_SUPPORTED,
             format!("IsolationLevel: {caller} requires READ COMMITTED"),

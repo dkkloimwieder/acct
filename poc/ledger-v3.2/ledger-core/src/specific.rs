@@ -14,14 +14,12 @@
 use chrono::{DateTime, Utc};
 
 use crate::error::LedgerError;
-use crate::method::PoolMethod;
 use crate::numeric::banker_div;
 use crate::plan::{
     PlanResult, PoolStateMutation, PostingEventType, PostingLineRequest, TrxLineOutput,
     TrxLineRequest,
 };
 use crate::snapshot::Snapshot;
-use crate::wac::expect_method;
 
 pub(crate) fn apply_specific(
     snapshot: &mut Snapshot,
@@ -29,7 +27,6 @@ pub(crate) fn apply_specific(
     result: &mut PlanResult,
     posted_at: DateTime<Utc>,
 ) -> Result<(), LedgerError> {
-    expect_method(snapshot, line.pool_id, PoolMethod::Specific)?;
     match line.qty.cmp(&0) {
         std::cmp::Ordering::Equal => Ok(()),
         std::cmp::Ordering::Greater => receipt(snapshot, line, result, posted_at),
@@ -47,7 +44,7 @@ fn receipt(
     let (debit_account, credit_account) =
         snapshot.resolve_posting_accounts(line.pool_id)?.pair_for(line.line_type);
 
-    let (old_qty, _old_uc, _old_vs, _existed) = snapshot.read_aggregate(line.pool_id);
+    let (old_qty, _, _) = snapshot.read_aggregate(line.pool_id);
     // K=1 (§3.4): a specific pool holds at most one materialized unit. A second
     // receipt while the pool is stocked would push a co-existing layer that the
     // single-layer `deplete` (lowest layer_id) cannot reason about. The aggregate
@@ -163,7 +160,7 @@ fn deplete(
         layer_id: layer.layer_id,
     });
     // Aggregate decrement by the whole layer.
-    let (agg_qty, agg_uc, agg_vs, _) = snapshot.read_aggregate(line.pool_id);
+    let (agg_qty, agg_uc, agg_vs) = snapshot.read_aggregate(line.pool_id);
     let new_agg_qty = (agg_qty - qty_to_deplete).max(0);
     let new_value_sum = agg_vs - layer.value_sum;
     result.pool_state_mutations.push(PoolStateMutation::UpsertAggregate {

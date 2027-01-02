@@ -6,82 +6,38 @@
 //!   3. `apply_pool_state_mutations`  — aggregate UPSERT / layer INSERT / layer DELETE
 //!   4. `insert_posting_lines`        — UNNEST INSERT
 //!
-//! `ledger-direct`'s submit path inserts the trx itself (the row is shared with
-//! the commutative-CTE lines of the same submission), then calls
-//! `apply_plan_result` with the known trx_id to write a plan's lines, mutations,
-//! and postings.
+//! The submit path inserts the trx itself (the row is shared with the
+//! commutative-CTE lines of the same submission), then calls `apply_plan_result`
+//! with the known trx_id to write a plan's lines, mutations, and postings.
 //!
 //! trx_line writes carry the denormalized `posted_at` (recalc-d D1): every line
 //! of a submission stamps the trx's business time, which is the recalc engine's
 //! R-1 ordering key. The write path owns supplying the TRUE business time.
 //!
-//! Each statement is parsed + planned once per backend and kept for the life of
-//! the process (`SPI_keepplan`, via pgrx's `prepare_mut(..).keep()`), cached in a
-//! `thread_local`: `SPI_execute_plan` reruns the cached generic plan with new
-//! parameters and skips the parse/analyze/plan pipeline. The statements are
-//! parameterized, so one generic plan serves all calls; the plancache
-//! revalidates and replans transparently if the schema changes.
+//! Each statement has a kept plan (`kept_plan`).
 
 use std::cell::RefCell;
-use std::thread::LocalKey;
 
 use chrono::{DateTime, Utc};
 use ledger_core::{PlanResult, PoolStateMutation, PostingLineRequest, TrxLineOutput};
-use pgrx::datum::DatumWithOid;
-use pgrx::pg_sys::PgOid;
-use pgrx::prelude::*;
-use pgrx::spi::{OwnedPreparedStatement, SpiTupleTable};
+use pgrx::datum::{DatumWithOid, IntoDatum};
 
-// Type tags for `oids_of!` — the param-type OIDs handed to `prepare_mut` come
-// from the same `IntoDatum::type_oid()` the args' `.into()` uses, so prepare-time
-// and execute-time OIDs match by construction (`From<T> for DatumWithOid`).
-type Int8 = i64;
-type Text = String;
-type Int8Arr = Vec<i64>;
-type Int8ArrNullable = Vec<Option<i64>>;
-type TextArr = Vec<String>;
+use crate::kept_plan::{self, Int8, Int8Arr, Int8ArrNullable, Slot, Text, TextArr};
 
 thread_local! {
-    static PLAN_INSERT_TRX: RefCell<Option<OwnedPreparedStatement>> = const { RefCell::new(None) };
-    static PLAN_INSERT_TRX_LINES: RefCell<Option<OwnedPreparedStatement>> = const { RefCell::new(None) };
-    static PLAN_UPSERT_AGGREGATE: RefCell<Option<OwnedPreparedStatement>> = const { RefCell::new(None) };
-    static PLAN_INSERT_LAYER: RefCell<Option<OwnedPreparedStatement>> = const { RefCell::new(None) };
-    static PLAN_DELETE_LAYER: RefCell<Option<OwnedPreparedStatement>> = const { RefCell::new(None) };
-    static PLAN_INSERT_POSTING_LINES: RefCell<Option<OwnedPreparedStatement>> = const { RefCell::new(None) };
-}
-
-/// Execute a kept (`SPI_keepplan`) prepared statement, preparing + keeping it on
-/// first use for this backend. All callers mutate, so the plan is built with
-/// `prepare_mut` (read_only = false) and run via `update` (marks the xact mutable).
-/// `read_rows` consumes the result table — RETURNING readers collect ids, the
-/// write-only statements ignore it.
-fn run_prepared<R>(
-    slot: &'static LocalKey<RefCell<Option<OwnedPreparedStatement>>>,
-    sql: &str,
-    arg_oids: &[PgOid],
-    args: &[DatumWithOid<'_>],
-    read_rows: impl FnOnce(SpiTupleTable<'_>) -> Result<R, pgrx::spi::Error>,
-) -> Result<R, pgrx::spi::Error> {
-    Spi::connect_mut(|client| {
-        slot.with_borrow_mut(|opt| -> Result<(), pgrx::spi::Error> {
-            if opt.is_none() {
-                *opt = Some(client.prepare_mut(sql, arg_oids)?.keep());
-            }
-            Ok(())
-        })?;
-        slot.with_borrow(|opt| {
-            let plan = opt.as_ref().expect("plan prepared above");
-            let table = client.update(plan, None, args)?;
-            read_rows(table)
-        })
-    })
+    static PLAN_INSERT_TRX: Slot = const { RefCell::new(None) };
+    static PLAN_INSERT_TRX_LINES: Slot = const { RefCell::new(None) };
+    static PLAN_UPSERT_AGGREGATE: Slot = const { RefCell::new(None) };
+    static PLAN_INSERT_LAYER: Slot = const { RefCell::new(None) };
+    static PLAN_DELETE_LAYER: Slot = const { RefCell::new(None) };
+    static PLAN_INSERT_POSTING_LINES: Slot = const { RefCell::new(None) };
 }
 
 /// 1 — INSERT INTO trx. Returns the new trx.id, or None if the ledger already has
 /// this `(trx_type, source_id)`.
 ///
 /// It waits for another transaction that inserts the same pair at this moment.
-pub fn insert_trx(
+pub(crate) fn insert_trx(
     trx_type: &str,
     source_id: i64,
     posted_at: DateTime<Utc>,
@@ -91,7 +47,7 @@ pub fn insert_trx(
         source_id.into(),
         posted_at.to_rfc3339().into(),
     ];
-    run_prepared(
+    kept_plan::run(
         &PLAN_INSERT_TRX,
         "INSERT INTO trx (trx_type, source_id, posted_at) \
          VALUES ($1::text::trx_type, $2, $3::text::timestamptz) \
@@ -99,10 +55,7 @@ pub fn insert_trx(
          RETURNING id",
         &pgrx::oids_of![Text, Int8, Text],
         &args,
-        |mut table| match table.next() {
-            Some(row) => row.get::<i64>(1),
-            None => Ok(None),
-        },
+        kept_plan::first_id,
     )
 }
 
@@ -117,7 +70,7 @@ pub fn insert_trx(
 ///
 /// Every line stamps the submission's `posted_at` (the D1 denorm — recalc's R-1
 /// ordering key).
-pub fn insert_trx_lines(
+pub(crate) fn insert_trx_lines(
     trx_id: i64,
     posted_at: DateTime<Utc>,
     outputs: &[TrxLineOutput],
@@ -152,7 +105,7 @@ pub fn insert_trx_lines(
         value.into(),
     ];
 
-    let mut ids = run_prepared(
+    let mut ids = kept_plan::run(
         &PLAN_INSERT_TRX_LINES,
         "INSERT INTO trx_line \
            (trx_id, pool_id, line_type, source_id, qty, unit_cost, source_trx_line_id, posted_at, \
@@ -164,17 +117,15 @@ pub fn insert_trx_lines(
          RETURNING id",
         &pgrx::oids_of![Int8, Int8Arr, TextArr, Int8ArrNullable, Int8Arr, Int8Arr, Int8ArrNullable, Text, Int8ArrNullable, Int8ArrNullable],
         &args,
-        |mut table| {
-            let mut out = Vec::with_capacity(outputs.len());
-            while let Some(row) = table.next() {
-                out.push(row.get::<i64>(1)?.unwrap_or(0));
-            }
-            Ok(out)
+        |table| {
+            table
+                .map(|row| Ok(row.get::<i64>(1)?.expect("trx_line.id NOT NULL")))
+                .collect::<Result<Vec<i64>, pgrx::spi::Error>>()
         },
     )?;
 
     ids.sort_unstable();
-    debug_assert_eq!(ids.len(), outputs.len(), "trx_line RETURNING dropped a row");
+    assert_eq!(ids.len(), outputs.len(), "trx_line RETURNING dropped a row");
     Ok(ids)
 }
 
@@ -184,14 +135,10 @@ pub fn insert_trx_lines(
 /// `InsertLayer` resolves `layer_trx_line_idx` against `trx_line_ids` (the
 /// vector returned by `insert_trx_lines`): the layer's `layer_id` is the
 /// receipt's own trx_line.id.
-pub fn apply_pool_state_mutations(
+pub(crate) fn apply_pool_state_mutations(
     mutations: &[PoolStateMutation],
     trx_line_ids: &[i64],
 ) -> Result<(), pgrx::spi::Error> {
-    if mutations.is_empty() {
-        return Ok(());
-    }
-
     // Aggregate upserts (layer_id = 0).
     let mut up_pid = Vec::new();
     let mut up_qty = Vec::new();
@@ -240,7 +187,7 @@ pub fn apply_pool_state_mutations(
     if !up_pid.is_empty() {
         let args: [DatumWithOid<'_>; 4] =
             [up_pid.into(), up_qty.into(), up_uc.into(), up_vs.into()];
-        run_prepared(
+        kept_plan::run(
             &PLAN_UPSERT_AGGREGATE,
             "INSERT INTO pool_state (pool_id, layer_id, qty, unit_cost, value_sum) \
              SELECT pid, 0, q, uc, vs \
@@ -258,7 +205,7 @@ pub fn apply_pool_state_mutations(
     if !ins_pid.is_empty() {
         let args: [DatumWithOid<'_>; 5] =
             [ins_pid.into(), ins_lid.into(), ins_qty.into(), ins_uc.into(), ins_vs.into()];
-        run_prepared(
+        kept_plan::run(
             &PLAN_INSERT_LAYER,
             "INSERT INTO pool_state (pool_id, layer_id, qty, unit_cost, value_sum) \
              SELECT pid, lid, q, uc, vs \
@@ -272,7 +219,7 @@ pub fn apply_pool_state_mutations(
 
     if !del_pid.is_empty() {
         let args: [DatumWithOid<'_>; 2] = [del_pid.into(), del_lid.into()];
-        run_prepared(
+        kept_plan::run(
             &PLAN_DELETE_LAYER,
             "DELETE FROM pool_state \
               USING UNNEST($1::bigint[], $2::bigint[]) AS d(pid, lid) \
@@ -288,7 +235,7 @@ pub fn apply_pool_state_mutations(
 
 /// 4 — Bulk INSERT INTO posting_line. `trx_line_idx` resolves against the
 /// input-order `trx_line_ids` from step 2.
-pub fn insert_posting_lines(
+pub(crate) fn insert_posting_lines(
     requests: &[PostingLineRequest],
     trx_line_ids: &[i64],
 ) -> Result<(), pgrx::spi::Error> {
@@ -313,7 +260,7 @@ pub fn insert_posting_lines(
         posted_at.into(),
     ];
 
-    run_prepared(
+    kept_plan::run(
         &PLAN_INSERT_POSTING_LINES,
         "INSERT INTO posting_line \
            (trx_line_id, event_type, amount, debit_account, credit_account, posted_at) \
@@ -330,7 +277,7 @@ pub fn insert_posting_lines(
 /// already-inserted trx. The caller owns the trx INSERT (`insert_trx`) because
 /// one submission's trx row is shared between the ledger-core path and the
 /// commutative-CTE lines.
-pub fn apply_plan_result(
+pub(crate) fn apply_plan_result(
     trx_id: i64,
     posted_at: DateTime<Utc>,
     plan: &PlanResult,

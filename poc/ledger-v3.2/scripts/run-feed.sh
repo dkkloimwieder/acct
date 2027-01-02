@@ -13,7 +13,7 @@
 #
 # Starting late is recoverable but not free — the consumer detects a slot
 # created over a database that already holds events and calls
-# ledger_feed_reseed(), which enqueues every fifo/lifo pool for a FULL opening
+# ledger_feed_reseed(), which enqueues every fifo, lifo and wac pool for a FULL opening
 # re-fold. Correct, and much more expensive than having been running.
 #
 # The same routine is the recovery path for a slot the cluster INVALIDATED

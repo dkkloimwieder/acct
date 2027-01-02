@@ -55,8 +55,12 @@
 //! the calling backend, so `_PG_init` is a no-op beyond pgrx wiring.
 //!
 //! Module map:
-//! - `cte`              — the four commutative single-statement CTEs (kept plans)
 //! - `submit`           — `ledger_submit_trx` + the shared `apply_submission`
+//! - `cte`              — the four commutative single-statement CTEs
+//! - `hydration`        — pool-row locks and the locked state (STD / specific)
+//! - `bulk_write`       — writes of a ledger-core plan (STD / specific)
+//! - `kept_plan`        — prepared statements that last as long as the backend
+//! - `accounts`         — the reader of `posting_account_map`
 //! - `drain`            — `ledger_staging_drain`
 //! - `recalc`           — `ledger_recalc_step` + the claimed-pass machinery
 //! - `close`            — `ledger_close_period` / `ledger_settle_pool`
@@ -70,9 +74,13 @@ use pgrx::prelude::*;
 
 ::pgrx::pg_module_magic!();
 
+pub(crate) mod accounts;
+pub(crate) mod bulk_write;
 pub(crate) mod close;
 pub(crate) mod cte;
 pub(crate) mod drain;
+pub(crate) mod hydration;
+pub(crate) mod kept_plan;
 pub(crate) mod ledger_error_map;
 pub(crate) mod recalc;
 pub(crate) mod reopen;

@@ -2,7 +2,6 @@
 resolver = "2"
 members = [
     "ledger-core",
-    "ledger-spi-common",
     "ledger-direct",
     "ledger-feed",
     "ledger-bench",
@@ -14,9 +13,7 @@ edition = "2024"
 rust-version = "1.99.1"
 publish = false
 
-# Shared dependency registry for the v3.2 stream. Later phases add members that
-# consume the pgrx / sqlx / harness entries; ledger-core uses only the pure-Rust
-# subset (serde, chrono, thiserror).
+# ledger-core uses only the pure-Rust subset (chrono, thiserror).
 [workspace.dependencies]
 pgrx        = "=0.20.1"
 serde       = { version = "1", features = ["derive"] }

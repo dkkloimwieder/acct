@@ -1,33 +1,16 @@
-//! WAC method — running-average aggregate (design-v3.1 §3.1).
+//! Weighted average cost: the recalc engine's fold (design-v3.2 §5.1b, §5.1c).
 //!
-//! pool_state has exactly one row per pool at `layer_id = 0` carrying total
-//! `qty`, the cumulative book value `value_sum`, and the running-average
-//! `unit_cost` derived from them as `banker_div(value_sum, qty)`. Receipts
-//! add their total value to `value_sum` exactly; the average is a rounded view of `value_sum`, not an
-//! independent accumulator, so a receipts-only pool's final unit_cost is exactly
-//! `banker_div(Σ value, Σ qty)` and order-independent (§3.0/§3.1).
+//! An issue takes its share of the book value, `value × issue qty / stock qty`,
+//! rounded once (§3.3). It never multiplies a rounded average by the quantity, so
+//! the issue that empties the stock takes exactly the value that is left.
 //!
-//! An issue takes its share of the book value, `value_sum × issue qty / pool
-//! qty`, rounded once (design-v3.2 §3.3). It never multiplies the rounded
-//! average by the quantity, so the issue that empties the pool takes exactly
-//! the value that is left.
-//!
-//! The hot path applies this in arrival order, so its amounts are estimates.
-//! [`average_fold`] applies the same rule in business order for the recalc
-//! engine, and its amounts are final.
+//! The hot path applies the same rule in arrival order in one SQL statement, so its
+//! amounts are estimates. [`average_fold`] applies it in business order, and its
+//! amounts are final.
 
 use std::collections::VecDeque;
 
-use chrono::{DateTime, Utc};
-
-use crate::error::LedgerError;
-use crate::method::PoolMethod;
 use crate::numeric::{banker_div, take_share};
-use crate::plan::{
-    PlanResult, PoolStateMutation, PostingEventType, PostingLineRequest, TrxLineOutput,
-    TrxLineRequest,
-};
-use crate::snapshot::Snapshot;
 use crate::strict::DepletionCosting;
 
 /// The stock of an average cost pool at one position in its stream.
@@ -173,183 +156,6 @@ pub fn average_fold<'a>(opening: AverageStock, events: &[AverageEvent<'a>]) -> A
         c.authoritative_unit_cost = banker_div(c.authoritative_value, c.qty);
     }
     AverageFold { costings, stock, resume, unapplied }
-}
-
-pub(crate) fn apply_wac(
-    snapshot: &mut Snapshot,
-    line: &TrxLineRequest,
-    result: &mut PlanResult,
-    posted_at: DateTime<Utc>,
-) -> Result<(), LedgerError> {
-    expect_method(snapshot, line.pool_id, PoolMethod::Wac)?;
-    match line.qty.cmp(&0) {
-        std::cmp::Ordering::Equal => Ok(()),
-        std::cmp::Ordering::Greater => aggregate_receipt(snapshot, line, result, posted_at),
-        std::cmp::Ordering::Less => aggregate_deplete(snapshot, line, result, posted_at),
-    }
-}
-
-/// Defensive method check; the dispatcher already routed here, but a buggy
-/// dispatcher should fail loud rather than corrupt state.
-pub(crate) fn expect_method(
-    snapshot: &Snapshot,
-    pool_id: i64,
-    expected: PoolMethod,
-) -> Result<(), LedgerError> {
-    let got = snapshot
-        .method_of
-        .get(&pool_id)
-        .copied()
-        .ok_or(LedgerError::UnknownPool(pool_id))?;
-    if got != expected {
-        return Err(LedgerError::MethodMismatch { pool_id, expected, got });
-    }
-    Ok(())
-}
-
-/// Running-average receipt on the aggregate row (§3.1). `line.qty > 0` assumed
-/// (caller dispatched on sign).
-pub(crate) fn aggregate_receipt(
-    snapshot: &mut Snapshot,
-    line: &TrxLineRequest,
-    result: &mut PlanResult,
-    posted_at: DateTime<Utc>,
-) -> Result<(), LedgerError> {
-    // Receipt direction: debit inventory, credit contra — the stored pair as-is.
-    let (debit_account, credit_account) =
-        snapshot.resolve_posting_accounts(line.pool_id)?.pair_for(line.line_type);
-
-    let (old_qty, old_unit_cost, old_value_sum, _existed) = snapshot.read_aggregate(line.pool_id);
-
-    let new_qty = old_qty
-        .checked_add(line.qty)
-        .ok_or_else(|| overflow(format!("receipt qty on pool {}", line.pool_id)))?;
-
-    // value_sum accumulates the EXACT book value (§3.0): old book value plus this
-    // receipt's value. The
-    // running-average unit_cost is then DERIVED from the exact value_sum, never
-    // re-rounded off the prior (already-rounded) average — so a receipts-only pool
-    // lands unit_cost == banker_div(Σ value, Σ qty), exact and order-independent.
-    let new_value_sum_i128: i128 =
-        old_value_sum as i128 + line.value as i128;
-    let new_value_sum: i64 = new_value_sum_i128
-        .try_into()
-        .map_err(|_| overflow(format!("receipt value_sum on pool {}", line.pool_id)))?;
-    // new_qty == 0 guard: defensive against a degenerate qty=0 receipt against an
-    // empty pool, which would divide by zero (§3.1). Preserve old_unit_cost.
-    let new_unit_cost =
-        if new_qty > 0 { banker_div(new_value_sum_i128, new_qty) } else { old_unit_cost };
-
-    let trx_line_idx = result.trx_lines.len();
-    result.trx_lines.push(TrxLineOutput {
-        pool_id: line.pool_id,
-        qty: line.qty,
-        unit_cost: banker_div(line.value as i128, line.qty),
-        value: Some(line.value),
-        source_trx_line_id: None,
-        line_type: line.line_type,
-        source_id: line.source_id,
-        shipment_line_id: line.shipment_line_id,
-    });
-
-    result.pool_state_mutations.push(PoolStateMutation::UpsertAggregate {
-        pool_id: line.pool_id,
-        qty: new_qty,
-        unit_cost: new_unit_cost,
-        value_sum: new_value_sum,
-    });
-    snapshot.put_aggregate(line.pool_id, new_qty, new_unit_cost, new_value_sum);
-
-    result.posting_lines.push(PostingLineRequest {
-        trx_line_idx,
-        event_type: PostingEventType::InventoryReceipt,
-        amount: line.value,
-        debit_account,
-        credit_account,
-        posted_at,
-    });
-    Ok(())
-}
-
-/// Aggregate depletion at the share of value (design-v3.2 §3.3). `line.qty < 0`
-/// assumed. The line records the rounded running average for display; the
-/// posting amount is the cost.
-pub(crate) fn aggregate_deplete(
-    snapshot: &mut Snapshot,
-    line: &TrxLineRequest,
-    result: &mut PlanResult,
-    posted_at: DateTime<Utc>,
-) -> Result<(), LedgerError> {
-    // Depletion direction: swap the receipt-direction pair (debit contra, credit
-    // inventory).
-    let (rcv_debit, rcv_credit) =
-        snapshot.resolve_posting_accounts(line.pool_id)?.pair_for(line.line_type);
-    let (debit_account, credit_account) = (rcv_credit, rcv_debit);
-
-    let qty_to_deplete = line
-        .qty
-        .checked_abs()
-        .ok_or_else(|| overflow(format!("deplete qty.abs() on pool {}", line.pool_id)))?;
-
-    let (current_qty, current_unit_cost, current_value_sum, _existed) =
-        snapshot.read_aggregate(line.pool_id);
-    let new_qty = current_qty
-        .checked_sub(qty_to_deplete)
-        .ok_or_else(|| overflow(format!("deplete qty on pool {}", line.pool_id)))?;
-
-    let trx_line_idx = result.trx_lines.len();
-    result.trx_lines.push(TrxLineOutput {
-        pool_id: line.pool_id,
-        qty: line.qty,
-        unit_cost: current_unit_cost.max(0),
-        value: None,
-        source_trx_line_id: None,
-        line_type: line.line_type,
-        source_id: line.source_id,
-        shipment_line_id: line.shipment_line_id,
-    });
-
-    // The covered quantity takes its share of the value, and all of it if it
-    // empties the stock. The rest is a shortage at the last average. No quantity
-    // costs less than zero, so the share stops at zero.
-    let covered = qty_to_deplete.min(current_qty).max(0);
-    let share = if covered > 0 {
-        banker_div(current_value_sum as i128 * covered as i128, current_qty).max(0)
-    } else {
-        0
-    };
-    let temporary =
-        (qty_to_deplete - covered) as i128 * current_unit_cost.max(0) as i128;
-    let amount: i64 = (share as i128 + temporary)
-        .try_into()
-        .map_err(|_| overflow(format!("deplete amount on pool {}", line.pool_id)))?;
-    let new_value_sum = current_value_sum
-        .checked_sub(amount)
-        .ok_or_else(|| overflow(format!("deplete value_sum on pool {}", line.pool_id)))?;
-    let new_unit_cost =
-        if new_qty > 0 { banker_div(new_value_sum as i128, new_qty) } else { current_unit_cost };
-
-    result.pool_state_mutations.push(PoolStateMutation::UpsertAggregate {
-        pool_id: line.pool_id,
-        qty: new_qty,
-        unit_cost: new_unit_cost,
-        value_sum: new_value_sum,
-    });
-    snapshot.put_aggregate(line.pool_id, new_qty, new_unit_cost, new_value_sum);
-
-    result.posting_lines.push(PostingLineRequest {
-        trx_line_idx,
-        event_type: PostingEventType::InventoryDepletion,
-        amount,
-        debit_account,
-        credit_account,
-        posted_at,
-    });
-    Ok(())
-}
-
-fn overflow(detail: String) -> LedgerError {
-    LedgerError::Overflow { detail }
 }
 
 #[cfg(test)]

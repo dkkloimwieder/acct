@@ -14,7 +14,7 @@
 //!    Std and specific pools are drained as free no-ops (the feed is
 //!    method-agnostic; recalc-d D6).
 //! 2. **Replay** the pool's physical events in R-1 `(posted_at, id)` order
-//!    through `ledger_core::{fifo,lifo}::strict_fold` or
+//!    through `ledger_core::strict_fold` or
 //!    `ledger_core::average_fold`. A clean pool replays incrementally from the
 //!    persisted layers, or the persisted average cost stock, at
 //!    `settled_through` (the live checkpoint — recalc-b D2/D4, O(new events)).
@@ -61,15 +61,16 @@
 use std::collections::HashMap;
 
 use ledger_core::{
-    average_fold, banker_div, find_transfer_circle, open_shortage, AverageEvent, AverageStock,
-    DepletionCosting, Resume, StrictEvent, StrictLayer, TransferCircle, TransferEntry, Unapplied,
+    average_fold, banker_div, find_transfer_circle, open_shortage, strict_fold, AverageEvent,
+    AverageStock, DepletionCosting, LedgerError, LineType, PostingAccounts, Resume, StrictEvent,
+    StrictLayer, TransferCircle, TransferEntry, Unapplied,
 };
 use pgrx::prelude::*;
 use serde_json::json;
 
-use crate::ledger_error_map;
+use crate::accounts;
+use crate::ledger_error_map::raise_ledger_error;
 use crate::submit::{bail, require_read_committed};
-use ledger_spi_common::line_type::decode_line_type;
 
 /// The claimed pool + its settlement state. Timestamps travel as Postgres text
 /// (`::text` round-trips exactly through `::timestamptz`); the engine never
@@ -79,8 +80,8 @@ pub(crate) struct Claim {
     sku_id: i64,
     pub(crate) method: String,
     generation: i64,
-    settled_at: Option<String>,
-    settled_id: Option<i64>,
+    /// `settled_through`: the time and the id of the last entry in the published cost.
+    settled: Option<(String, i64)>,
     floor_at: Option<String>,
     floor_id: Option<i64>,
     /// At `settled_through` the pool had a shortage or an unapplied adjustment,
@@ -279,12 +280,8 @@ pub(crate) fn run_claimed_pass(claim: &Claim) -> PassOutcome {
     // at settled_through, which is always ABOVE the floor — recalc-b D4). A
     // pool that was short at the checkpoint also replays from opening, because
     // the next receipt re-costs depletions below the frontier.
-    let settled = match &claim.settled_at {
-        Some(at) if claim.floor_at.is_none() && !claim.incomplete => {
-            Some((at.clone(), claim.settled_id.unwrap_or(0)))
-        }
-        _ => None,
-    };
+    let settled =
+        claim.settled.clone().filter(|_| claim.floor_at.is_none() && !claim.incomplete);
     let full_replay = settled.is_none();
     let (scan_from, opening_stock) = match (settled, &claim.resume) {
         (None, _) => (ScanFrom::Opening, AverageStock::default()),
@@ -343,10 +340,7 @@ pub(crate) fn run_claimed_pass(claim: &Claim) -> PassOutcome {
             })
             .collect();
         let opening = if full_replay { Vec::new() } else { hydrate_layers(claim.pool_id) };
-        let fold = match claim.method.as_str() {
-            "fifo" => ledger_core::fifo::strict_fold(opening, &events),
-            _ => ledger_core::lifo::strict_fold(opening, &events),
-        };
+        let fold = strict_fold(claim.method == "lifo", opening, &events);
         (fold.costings, Checkpoint::Layers(fold.layers))
     };
 
@@ -468,7 +462,7 @@ pub(crate) fn run_claimed_pass(claim: &Claim) -> PassOutcome {
     let frontier: Option<(String, i64)> = scanned
         .last()
         .map(|s| (s.posted_at.clone(), s.id))
-        .or_else(|| claim.settled_at.clone().map(|at| (at, claim.settled_id.unwrap_or(0))));
+        .or_else(|| claim.settled.clone());
 
     let floor_pending = match &frontier {
         Some((at, id)) => settle(claim, generation, at, *id, shortage, &average),
@@ -492,7 +486,7 @@ pub(crate) fn run_claimed_pass(claim: &Claim) -> PassOutcome {
     // committed new frontier. Together with
     // the feed's floors-before-marks apply order this closes every
     // stranded-pool interleaving.
-    let scan_from = if full_replay { None } else { claim.settled_at.clone().map(|at| (at, claim.settled_id.unwrap_or(0))) };
+    let scan_from = if full_replay { None } else { claim.settled.clone() };
     let scanned_ids: Vec<i64> = scanned.iter().map(|s| s.id).collect();
     let requeued = decide_queue(claim.pool_id, &scan_from, &frontier, &scanned_ids, floor_pending);
 
@@ -568,7 +562,7 @@ fn find_circle(claim: &Claim) -> Option<TransferCircle> {
                 )?
                 .first()
                 .get::<bool>(1)?
-                .unwrap_or(false);
+                .expect("EXISTS is NOT NULL");
             if !receives {
                 return Ok(Default::default());
             }
@@ -798,7 +792,7 @@ fn detect_closed_period_divergence(pool_id: i64, pending: &[Pending]) -> Option<
         )?;
         let mut out = Vec::new();
         while let Some(row) = t.next() {
-            out.push((row.get::<i64>(1)?.unwrap_or(0), row.get::<i64>(2)?));
+            out.push((row.get::<i64>(1)?.expect("trx_line.id NOT NULL"), row.get::<i64>(2)?));
         }
         Ok(out)
     })
@@ -876,7 +870,8 @@ fn record_escalation(e: &Escalation) {
                 e.recomputed_unit_cost.into(),
                 e.qty.into(),
                 e.diverging_depletions.into(),
-                i64::try_from(e.total_value_divergence).unwrap_or(i64::MAX).into(),
+                // Only a report: a sum that does not fit must not stop the halt.
+                (e.total_value_divergence.clamp(i64::MIN.into(), i64::MAX.into()) as i64).into(),
             ],
         )?;
         Ok(())
@@ -899,7 +894,7 @@ pub(crate) fn halted_period(pool_id: i64) -> Option<Option<i64>> {
             None,
             &[pool_id.into()],
         )?;
-        Ok(t.next().map(|row| row.get::<i64>(1).ok().flatten()))
+        t.next().map(|row| row.get::<i64>(1)).transpose()
     })
     .unwrap_or_else(|e| {
         bail(PgSqlErrorCode::ERRCODE_INTERNAL_ERROR, format!("halted check failed: {e}"))
@@ -917,7 +912,7 @@ pub(crate) fn escalated_pools() -> Vec<(i64, Option<i64>)> {
         )?;
         let mut out = Vec::new();
         while let Some(row) = t.next() {
-            out.push((row.get::<i64>(1)?.unwrap_or(0), row.get::<i64>(2)?));
+            out.push((row.get::<i64>(1)?.expect("pool_id NOT NULL"), row.get::<i64>(2)?));
         }
         Ok(out)
     })
@@ -964,7 +959,7 @@ pub(crate) fn claim_pool(pool_id: i64) -> Claim {
             .select("SELECT EXISTS (SELECT 1 FROM pool WHERE id = $1)", None, &[pool_id.into()])?
             .first()
             .get::<bool>(1)?
-            .unwrap_or(false);
+            .expect("EXISTS is NOT NULL");
         if !known {
             return Ok(None);
         }
@@ -991,8 +986,7 @@ pub(crate) fn claim_pool(pool_id: i64) -> Claim {
         bail(PgSqlErrorCode::ERRCODE_INTERNAL_ERROR, format!("claim_pool: claim failed: {e}"))
     })
     .unwrap_or_else(|| {
-        crate::ledger_error_map::raise_ledger_error(ledger_core::LedgerError::UnknownPool(pool_id));
-        unreachable!()
+        raise_ledger_error(LedgerError::UnknownPool(pool_id))
     })
 }
 
@@ -1100,7 +1094,7 @@ fn claim_next() -> Option<Claim> {
             )?
             .first()
             .get::<bool>(1)?
-            .unwrap_or(false);
+            .expect("a lock function returns true or false");
         if !free {
             return Ok(None);
         }
@@ -1183,15 +1177,17 @@ fn read_claim(
         pool_id,
         sku_id: row.get::<i64>(13)?.expect("pool.sku_id NOT NULL"),
         method: row.get::<String>(1)?.expect("pool.method NOT NULL"),
-        generation: row.get::<i64>(2)?.unwrap_or(0),
-        settled_at: row.get::<String>(3)?,
-        settled_id: row.get::<i64>(4)?,
+        generation: row.get::<i64>(2)?.expect("COALESCE is NOT NULL"),
+        settled: match row.get::<String>(3)? {
+            Some(at) => Some((at, row.get(4)?.expect("settled_through has a time and an id"))),
+            None => None,
+        },
         floor_at: row.get::<String>(5)?,
         floor_id: row.get::<i64>(6)?,
-        incomplete: row.get::<bool>(7)?.unwrap_or(false),
+        incomplete: row.get::<bool>(7)?.expect("both sides are NOT NULL"),
         stock: AverageStock {
-            qty: row.get::<i64>(8)?.unwrap_or(0),
-            value: row.get::<i64>(9)?.unwrap_or(0) as i128,
+            qty: row.get::<i64>(8)?.expect("COALESCE is NOT NULL"),
+            value: row.get::<i64>(9)?.expect("COALESCE is NOT NULL") as i128,
         },
         resume: match row.get::<String>(10)? {
             Some(at) => Some((
@@ -1511,78 +1507,40 @@ fn value_i64(value: i128, pool_id: i64) -> i64 {
     })
 }
 
-/// The pool's posting-account pairs (receipt direction per operation), from
-/// `posting_account_map` on the pool's `(sku_id, location_id)`. Fail-loud on a
-/// missing row — same posture as the hot path (§3.7).
-pub(crate) fn resolve_accounts(pool_id: i64) -> ledger_core::PostingAccounts {
-    let resolved = Spi::connect(
-        |client| -> Result<Option<(i64, i64, Option<ledger_core::PostingAccounts>)>, pgrx::spi::Error> {
-            let mut t = client.select(
-                "SELECT p.sku_id, p.location_id, \
-                        m.receipt_debit, m.receipt_credit, \
-                        m.transfer_debit, m.transfer_credit, \
-                        m.build_debit, m.build_credit, \
-                        m.scrap_debit, m.scrap_credit, \
-                        m.adjustment_debit, m.adjustment_credit, \
-                        m.revaluation_debit, m.revaluation_credit, \
-                        m.variance_acct \
-                   FROM pool p \
-                   LEFT JOIN posting_account_map m \
-                     ON m.sku_id = p.sku_id AND m.location_id = p.location_id \
-                  WHERE p.id = $1",
-                None,
-                &[pool_id.into()],
-            )?;
-            Ok(match t.next() {
-                Some(row) => {
-                    let sku_id = row.get::<i64>(1)?.unwrap_or(0);
-                    let location_id = row.get::<i64>(2)?.unwrap_or(0);
-                    let accounts = match row.get::<i64>(3)? {
-                        Some(receipt_debit) => {
-                            let g = |c: usize| -> i64 { row.get::<i64>(c).ok().flatten().unwrap_or(0) };
-                            Some(ledger_core::PostingAccounts {
-                                receipt: (receipt_debit, g(4)),
-                                transfer: (g(5), g(6)),
-                                build: (g(7), g(8)),
-                                scrap: (g(9), g(10)),
-                                adjustment: (g(11), g(12)),
-                                revaluation: (g(13), g(14)),
-                                variance: row.get::<i64>(15)?,
-                            })
-                        }
-                        None => None,
-                    };
-                    Some((sku_id, location_id, accounts))
-                }
-                None => None,
-            })
-        },
-    )
+/// The posting accounts of a pool. Fails on a missing row, as the hot path does
+/// (§3.7).
+pub(crate) fn resolve_accounts(pool_id: i64) -> PostingAccounts {
+    let sql = format!(
+        "SELECT p.sku_id, p.location_id, {} \
+           FROM pool p \
+           LEFT JOIN posting_account_map m \
+             ON m.sku_id = p.sku_id AND m.location_id = p.location_id \
+          WHERE p.id = $1",
+        accounts::COLUMNS
+    );
+    Spi::connect(|client| -> Result<PostingAccounts, pgrx::spi::Error> {
+        let Some(row) = client.select(&sql, None, &[pool_id.into()])?.next() else {
+            raise_ledger_error(LedgerError::UnknownPool(pool_id))
+        };
+        match accounts::read(&row, 3)? {
+            Some(accounts) => Ok(accounts),
+            None => raise_ledger_error(LedgerError::MissingPostingAccounts {
+                sku_id: row.get(1)?.expect("pool.sku_id NOT NULL"),
+                location_id: row.get(2)?.expect("pool.location_id NOT NULL"),
+            }),
+        }
+    })
     .unwrap_or_else(|e| {
         bail(
             PgSqlErrorCode::ERRCODE_INTERNAL_ERROR,
             format!("ledger_recalc_step: account resolution failed: {e}"),
         )
-    });
-
-    match resolved {
-        Some((_, _, Some(accounts))) => accounts,
-        Some((sku_id, location_id, None)) => {
-            ledger_error_map::raise_ledger_error(
-                ledger_core::LedgerError::MissingPostingAccounts { sku_id, location_id },
-            );
-            unreachable!()
-        }
-        None => {
-            ledger_error_map::raise_ledger_error(ledger_core::LedgerError::UnknownPool(pool_id));
-            unreachable!()
-        }
-    }
+    })
 }
 
 /// The receipt-direction pair for a depletion's line_type text.
-fn pair_for(accounts: &ledger_core::PostingAccounts, line_type: &str) -> (i64, i64) {
-    match decode_line_type(line_type) {
+fn pair_for(accounts: &PostingAccounts, line_type: &str) -> (i64, i64) {
+    match LineType::from_sql(line_type) {
         Some(lt) => accounts.pair_for(lt),
         None => bail(
             PgSqlErrorCode::ERRCODE_INTERNAL_ERROR,
@@ -1730,7 +1688,8 @@ fn settle(
                 average.unapplied.map(|u| u.trx_line_id).into(),
             ],
         )?;
-        Ok(t.next().and_then(|row| row.get::<bool>(1).ok().flatten()).unwrap_or(false))
+        let row = t.next().expect("an upsert returns its row");
+        Ok(row.get::<bool>(1)?.expect("IS NOT NULL is never NULL"))
     })
     .unwrap_or_else(|e| {
         bail(PgSqlErrorCode::ERRCODE_INTERNAL_ERROR, format!("ledger_recalc_step: settle failed: {e}"))
@@ -1825,7 +1784,7 @@ fn decide_queue(
             )?
             .first()
             .get::<i64>(1)?
-            .unwrap_or(0);
+            .expect("count is NOT NULL");
 
         // Backpressure counter reset + threshold application (recalc-c §5).
         // Runs at the pass tail so the counter row's lock is held only for the

@@ -4,7 +4,7 @@
 //! kept-plan statement on PG's own tuple lock — no `pool_lock`
 //! table, no sorted-acquisition protocol, no Rust round-trip. The derived
 //! running-average unit_cost is computed in-statement via `banker_div`
-//! (migration 0010, byte-faithful to `ledger_core::numeric::banker_div`).
+//! (migration 0010, byte-faithful to `ledger_core::banker_div`).
 //!
 //! Data-modifying CTEs all execute even when unreferenced by the final SELECT;
 //! the `FROM mv` / `FROM ins_tl` chaining makes every downstream write cascade
@@ -31,21 +31,16 @@
 //! All trx_line writes stamp the submission's posted_at (recalc-d D1).
 
 use std::cell::RefCell;
-use std::thread::LocalKey;
 
-use pgrx::datum::DatumWithOid;
-use pgrx::pg_sys::PgOid;
-use pgrx::prelude::*;
-use pgrx::spi::{OwnedPreparedStatement, SpiTupleTable};
+use pgrx::datum::{DatumWithOid, IntoDatum};
 
-type Int8 = i64;
-type Text = String;
+use crate::kept_plan::{self, Int8, Slot, Text};
 
 thread_local! {
-    static PLAN_RECEIPT: RefCell<Option<OwnedPreparedStatement>> = const { RefCell::new(None) };
-    static PLAN_WAC_DEPLETE: RefCell<Option<OwnedPreparedStatement>> = const { RefCell::new(None) };
-    static PLAN_WAC_ADJUST: RefCell<Option<OwnedPreparedStatement>> = const { RefCell::new(None) };
-    static PLAN_FL_DEPLETE: RefCell<Option<OwnedPreparedStatement>> = const { RefCell::new(None) };
+    static PLAN_RECEIPT: Slot = const { RefCell::new(None) };
+    static PLAN_WAC_DEPLETE: Slot = const { RefCell::new(None) };
+    static PLAN_WAC_ADJUST: Slot = const { RefCell::new(None) };
+    static PLAN_FL_DEPLETE: Slot = const { RefCell::new(None) };
 }
 
 /// $1 pool_id, $2 qty(>0), $3 unit_cost, $4 trx_id, $5 line_type, $6 line
@@ -202,31 +197,6 @@ ins_pl AS ( \
 ) \
 SELECT id FROM ins_tl";
 
-/// Run a kept-plan CTE and read back the single trx_line.id.
-fn run_cte(
-    slot: &'static LocalKey<RefCell<Option<OwnedPreparedStatement>>>,
-    sql: &str,
-    arg_oids: &[PgOid],
-    args: &[DatumWithOid<'_>],
-) -> Result<Option<i64>, pgrx::spi::Error> {
-    Spi::connect_mut(|client| {
-        slot.with_borrow_mut(|opt| -> Result<(), pgrx::spi::Error> {
-            if opt.is_none() {
-                *opt = Some(client.prepare_mut(sql, arg_oids)?.keep());
-            }
-            Ok(())
-        })?;
-        slot.with_borrow(|opt| {
-            let plan = opt.as_ref().expect("plan prepared above");
-            let mut table: SpiTupleTable = client.update(plan, None, args)?;
-            Ok(match table.next() {
-                Some(row) => row.get::<i64>(1)?,
-                None => None,
-            })
-        })
-    })
-}
-
 pub(crate) fn receipt(
     pool_id: i64,
     qty: i64,
@@ -253,11 +223,12 @@ pub(crate) fn receipt(
         value.into(),
         shipment_line_id.into(),
     ];
-    run_cte(
+    kept_plan::run(
         &PLAN_RECEIPT,
         RECEIPT,
         &pgrx::oids_of![Int8, Int8, Int8, Int8, Text, Int8, Text, Int8, Int8, Int8, Int8],
         &args,
+        kept_plan::first_id,
     )
 }
 
@@ -285,11 +256,12 @@ pub(crate) fn wac_deplete(
         basis_cost.into(),
         standard_cost.into(),
     ];
-    run_cte(
+    kept_plan::run(
         &PLAN_WAC_DEPLETE,
         WAC_DEPLETE,
         &pgrx::oids_of![Int8, Int8, Int8, Text, Int8, Text, Int8, Int8, Int8, Int8],
         &args,
+        kept_plan::first_id,
     )
 }
 
@@ -313,11 +285,12 @@ pub(crate) fn wac_adjust(
         debit.into(),
         credit.into(),
     ];
-    run_cte(
+    kept_plan::run(
         &PLAN_WAC_ADJUST,
         WAC_ADJUST,
         &pgrx::oids_of![Int8, Int8, Int8, Text, Int8, Text, Int8, Int8],
         &args,
+        kept_plan::first_id,
     )
 }
 
@@ -345,10 +318,11 @@ pub(crate) fn fl_deplete(
         debit.into(),
         credit.into(),
     ];
-    run_cte(
+    kept_plan::run(
         &PLAN_FL_DEPLETE,
         FL_DEPLETE,
         &pgrx::oids_of![Int8, Int8, Int8, Int8, Text, Int8, Text, Int8, Int8, Int8],
         &args,
+        kept_plan::first_id,
     )
 }
