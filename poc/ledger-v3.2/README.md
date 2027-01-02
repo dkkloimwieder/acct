@@ -308,6 +308,10 @@ its `value_sum` at every moment. The cost of the extra journal row is not measur
 §5.4. Tests: I2, I8 and I10 in `property_ledger_submit_trx`, R3 in `property_recalc_engine`, C2 in
 `property_close_period`, and X6 in `property_transfer`.
 
+**Bad input (acct-zrju.5) SHIPPED**: an entry without lines, or of a type that belongs to the ledger, fails and writes
+nothing. The method of a pool cannot change after its first entry. Migration `0048`. See design-v3.2 §3.5. Tests:
+`acceptance_receipt_value`, and E6 in `property_ledger_staging_drain`.
+
 ## Stack
 
 Rust + `sqlx` (raw SQL, compile-time-checked) + `sqlx-cli` migrations under `db/migrations/`, same as the

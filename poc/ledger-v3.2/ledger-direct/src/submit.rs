@@ -156,6 +156,22 @@ pub(crate) fn apply_submission(
             "StandardCost: only ledger_change_standard_cost() posts a revaluation".to_string(),
         );
     }
+    // The engine numbers its own cost_adjustment entries, so an entry of a caller can
+    // take a number that the engine needs later.
+    if !matches!(
+        trx_type,
+        "po_receipt"
+            | "wo_completion"
+            | "inv_adjustment"
+            | "transfer_shipment"
+            | "transfer_receipt"
+            | "manual_adjustment"
+    ) {
+        bail(
+            PgSqlErrorCode::ERRCODE_INVALID_PARAMETER_VALUE,
+            format!("EntryType: a caller cannot submit an entry of the type '{trx_type}'"),
+        );
+    }
 
     // Decode lines; a line with no quantity and no value is a no-op. So a line with
     // quantity 0 below is a manual adjustment.
@@ -207,6 +223,16 @@ pub(crate) fn apply_submission(
             value: l.value.unwrap_or(0),
             shipment_line_id: l.shipment_line_id,
         });
+    }
+
+    // Its trx row would take the (trx_type, source_id) of the real entry.
+    if lines.is_empty() {
+        bail(
+            PgSqlErrorCode::ERRCODE_INVALID_PARAMETER_VALUE,
+            format!(
+                "EmptyEntry: {trx_type} {source_id} has no line with a quantity or a value"
+            ),
+        );
     }
 
     let touched: Vec<i64> =

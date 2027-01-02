@@ -19,6 +19,7 @@
 //!       done or failed (none stuck pending)
 //!   E5  PASS B also holds second copies of random ops at random later places, and
 //!       they change none of the above
+//!   E6  an op without a quantity fails, so every trx has a line
 //!
 //! This pins the transport-equivalence claim: staging changes WHERE the work
 //! runs (committer loop, batched commit, subtransaction isolation), never WHAT
@@ -40,7 +41,7 @@ const METHODS: [&str; 4] = ["wac", "fifo", "lifo", "std"];
 #[derive(Clone, Debug)]
 struct OpSpec {
     pool_idx: usize, // 0..3
-    qty: i64,        // signed: receipt > 0, depletion < 0
+    qty: i64,        // signed: receipt > 0, depletion < 0, an empty entry 0
     value: i64,
 }
 
@@ -50,7 +51,7 @@ fn case_strategy() -> impl Strategy<Value = (Vec<usize>, Vec<OpSpec>, u8, Copies
     (
         proptest::collection::vec(0usize..METHODS.len(), 3), // per-pool method pick
         proptest::collection::vec(
-            (0usize..3, prop_oneof![1i64..=40, -40i64..=-1], 0i64..=3_000),
+            (0usize..3, prop_oneof![8 => 1i64..=40, 8 => -40i64..=-1, 1 => Just(0i64)], 0i64..=3_000),
             1..=MAX_OPS,
         )
         .prop_map(|v| {
@@ -130,9 +131,9 @@ async fn run_case(
     let mut direct_errors = 0i64;
     for (i, op) in ops.iter().enumerate() {
         let (trx_type, payload) = op_payload(&fixtures, op);
-        if submit(pool, trx_type, 1000 + i as i64, payload).await.is_err() {
-            direct_errors += 1;
-        }
+        let failed = submit(pool, trx_type, 1000 + i as i64, payload).await.is_err();
+        assert!(failed || op.qty != 0, "E6 an empty entry fails");
+        direct_errors += i64::from(failed);
     }
     let direct = snapshot(pool).await;
 
@@ -162,10 +163,15 @@ async fn run_case(
         "E4 drained dry"
     );
     assert_eq!(
-        count(pool, "SELECT count(*) FROM ledger_inbox WHERE status = 'failed'").await,
+        count(pool, "SELECT count(DISTINCT source_id) FROM ledger_inbox WHERE status = 'failed'").await,
         direct_errors,
         "E4 failed rows == direct errors"
     );
+
+    // E6
+    let empty = "SELECT count(*) FROM trx t WHERE NOT EXISTS \
+                 (SELECT 1 FROM trx_line l WHERE l.trx_id = t.id)";
+    assert_eq!(count(pool, empty).await, 0, "E6 every trx has a line");
 
     // E1/E2/E3 — byte-equal ledger state.
     assert_eq!(staged.pool_state, direct.pool_state, "E1 pool_state");

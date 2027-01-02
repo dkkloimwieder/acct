@@ -28,7 +28,8 @@
 //! A second net sends entries with several lines again (design-v3.2 §3.1):
 //!
 //!   I11 a repeat, also with the pools in another order, returns the first trx and
-//!       writes nothing, and a copy with one change raises 23505 and writes nothing
+//!       writes nothing, and a copy with one change raises 23505, or 22023 if it
+//!       has no line left, and writes nothing
 //!
 //! The random method × op mix is the class-confusion catch-net: a depletion
 //! priced off the wrong basis, a missing journal row, or a lost aggregate
@@ -314,7 +315,9 @@ async fn a_repeat_posts_once() {
             let err = submit(&pool, "inv_adjustment", i as i64, payload(&changed))
                 .await
                 .expect_err("I11 changed copy");
-            assert_eq!(sqlstate(&err), "23505", "I11 entry {i}: {err}");
+            // A copy that lost its only line is an empty entry (design-v3.2 §3.5).
+            let code = if changed.is_empty() { "22023" } else { "23505" };
+            assert_eq!(sqlstate(&err), code, "I11 entry {i}: {err}");
         }
         assert_eq!(ledger_rows(&pool).await, before, "I11 nothing written");
     }

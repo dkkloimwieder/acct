@@ -1,10 +1,12 @@
 //! Acceptance tests for the value of a receipt and the stock unit of an item
-//! (design-v3.2 §3.4).
+//! (design-v3.2 §3.4), and for what an entry and a pool must keep (§3.5).
 //!
 //! The ledger records and posts exactly the value that a receipt sends, for every
 //! method and on both hot paths, and the issues of a layer take that value out
 //! again to the last millionth. A line with the wrong fields fails. The stock unit
-//! of an item with entries cannot change, also not during a submission.
+//! of an item with entries cannot change, also not during a submission. The same is
+//! true for the method of a pool. An entry without lines, or of a type that belongs to
+//! the ledger, fails and writes nothing.
 
 mod common;
 
@@ -232,4 +234,106 @@ async fn the_stock_unit_stays_after_the_first_entry() {
         .execute(&pool)
         .await
         .expect("another item without entries");
+}
+
+#[tokio::test]
+#[ignore = "needs running poc_v3_2 with ledger_direct installed"]
+async fn an_entry_needs_a_line_and_a_type_of_a_caller() {
+    let pool = connect_pool().await;
+    reset_state(&pool).await;
+    let f = seed_pool(&pool, 1, 1, 1, "wac", "running_avg").await;
+    let real = json!([line(f.pool_id, "po_receipt_line", 5, 100)]);
+    let zero = json!({"pool_id": f.pool_id, "line_type": "po_receipt_line", "qty": 0});
+    let bad = [
+        ("po_receipt", json!([]), "EmptyEntry"),
+        ("po_receipt", json!([zero, zero]), "EmptyEntry"),
+        ("manual_adjustment", json!([value_line(1, "manual_adjustment_line", 0, 0)]), "EmptyEntry"),
+        ("cost_adjustment", real.clone(), "EntryType"),
+        ("revaluation_run", real.clone(), "StandardCost"),
+        ("no_such_type", real.clone(), "EntryType"),
+    ];
+    for (trx_type, lines, why) in &bad {
+        let err = submit(&pool, trx_type, 1, lines.clone()).await.unwrap_err();
+        assert_eq!(sqlstate(&err), "22023", "{trx_type} {lines}: {err}");
+        assert!(err.to_string().contains(why), "{trx_type} {lines}: {err}");
+    }
+
+    // The queue gives the same answers. Its column refuses an unknown type.
+    for (trx_type, lines, _) in &bad[..5] {
+        enqueue(&pool, trx_type, 1, lines.clone()).await;
+    }
+    assert_eq!(drain(&pool, 10).await, 5);
+    let errors: Vec<(String, String)> =
+        sqlx::query_as("SELECT status, error FROM ledger_inbox ORDER BY id")
+            .fetch_all(&pool)
+            .await
+            .unwrap();
+    for ((status, error), (trx_type, lines, why)) in errors.iter().zip(&bad) {
+        assert_eq!(status, "failed", "{trx_type} {lines}");
+        assert!(error.contains(why), "{trx_type} {lines}: {error}");
+    }
+    assert_eq!(count(&pool, "SELECT count(*) FROM trx").await, 0);
+
+    // The number is still free for the real entry.
+    submit(&pool, "po_receipt", 1, real).await.expect("the real entry");
+}
+
+const TO_WAC: &str = "UPDATE pool SET method = 'wac' WHERE id = 1";
+
+#[tokio::test]
+#[ignore = "needs running poc_v3_2 with ledger_direct installed"]
+async fn the_method_stays_after_the_first_entry() {
+    let pool = connect_pool().await;
+    reset_state(&pool).await;
+    for p in [1, 2] {
+        seed_pool(&pool, p, p, p, "fifo", "running_avg").await;
+    }
+    let submit_sql = "SELECT ledger_submit_trx('po_receipt', $1, $2, $3::jsonb)";
+
+    // A change that is not finished yet: the submission waits, and uses the new method.
+    let mut open = pool.begin().await.unwrap();
+    sqlx::query("UPDATE pool SET method = 'std' WHERE id = 2").execute(&mut *open).await.unwrap();
+    let entry = tokio::spawn({
+        let pool = pool.clone();
+        async move { submit(&pool, "po_receipt", 1, json!([line(2, "po_receipt_line", 5, 100)])).await }
+    });
+    wait_until_blocked(&pool, "ledger_submit_trx").await;
+    open.commit().await.unwrap();
+    let err = entry.await.unwrap().unwrap_err();
+    assert!(err.to_string().contains("standard"), "a std pool needs its standard cost: {err}");
+
+    // A submission that is not finished yet: the change waits for it, and fails.
+    let mut open = pool.begin().await.unwrap();
+    sqlx::query(submit_sql)
+        .bind(2_i64)
+        .bind(T09)
+        .bind(json!([line(1, "po_receipt_line", 5, 100)]))
+        .execute(&mut *open)
+        .await
+        .unwrap();
+    let change = tokio::spawn({
+        let pool = pool.clone();
+        async move { sqlx::query(TO_WAC).execute(&pool).await }
+    });
+    wait_until_blocked(&pool, TO_WAC).await;
+    open.commit().await.unwrap();
+    let err = change.await.unwrap().unwrap_err();
+    assert_eq!(sqlstate(&err), "55000");
+    assert!(err.to_string().contains("PoolMethod: pool 1 has entries"), "{err}");
+
+    for column in ["sku_id", "location_id", "identity_key"] {
+        let sql = format!("UPDATE pool SET {column} = 9 WHERE id = 1");
+        let err = sqlx::query(sqlx::AssertSqlSafe(sql)).execute(&pool).await.unwrap_err();
+        assert!(err.to_string().contains("PoolMethod"), "{column}: {err}");
+    }
+    sqlx::query("UPDATE pool SET method = 'fifo', provisional_basis = 'last_purchase' WHERE id = 1")
+        .execute(&pool)
+        .await
+        .expect("the same method is no change, and the basis can change");
+
+    // A snapshot from before the first entry does not get around the rule.
+    let mut old = pool.begin().await.unwrap();
+    sqlx::query("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ").execute(&mut *old).await.unwrap();
+    let err = sqlx::query(TO_WAC).execute(&mut *old).await.unwrap_err();
+    assert!(err.to_string().contains("IsolationLevel"), "{err}");
 }

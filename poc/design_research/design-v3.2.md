@@ -116,6 +116,7 @@ as new migrations, never as edits.
 | `0045` | Negative stock | `negative_pools`: the pools with negative stock. See §9 |
 | `0046` | Pending close | A period in state `closing` takes no new entry, and it can go back to `open`. `ledger_cancel_close()`. See §7.1 |
 | `0047` | Entries that cannot post | `ledger_inbox_retry()`, `ledger_inbox_dismiss()` and the status `dismissed`. See §3.1 |
+| `0048` | Pool method | The method, item, location and identity key of a pool cannot change after its first entry. See §3.5 |
 
 Two schema properties are load-bearing rather than incidental:
 
@@ -168,6 +169,9 @@ be used, because pgrx re-reports any SQLSTATE outside its enum as `XX000`.
 | `IsolationLevel` | `0A000` | A write, recalc or close call above READ COMMITTED (§7.2) |
 | `LineValue` | `22023` | A receipt without a total value, a negative value, or a value on a line that takes none (§3.4) |
 | `StockUnit` | `55000` | A change of the stock unit, or a deletion, of an item with entries (§3.4) |
+| `EmptyEntry` | `22023` | An entry with no line that has a quantity or a value (§3.5) |
+| `EntryType` | `22023` | An entry of a type that belongs to the ledger, or an unknown type (§3.5) |
+| `PoolMethod` | `55000` | A change of the method, item, location or identity key of a pool with entries (§3.5) |
 | `EntryConflict` | `23505` | The ledger already has this `(trx_type, source_id)` with another date or other lines |
 | `UnknownPool` | `42704` | A line references a `pool_id` with no `pool` row — the most caller-facing of the set |
 | `MethodMismatch` | `22000` | A FIFO/LIFO pool reached `plan_apply` — a dispatch bug; their costing is the engine's |
@@ -301,6 +305,25 @@ them:
   divides the value.
 - A line whose quantity rounds to zero stock units fails.
 - A document converts its value to the currency of the ledger before it submits (§9, Q7).
+
+### 3.5 What an entry and a pool must keep
+
+Built as `acct-zrju.5`. These rules stop bad input before it writes anything:
+
+- **An entry needs a line.** A line with no quantity and no value says nothing, and the ledger skips it. An entry with
+  only such lines fails with `EmptyEntry:`. If the ledger took it, its `trx` row would use the `(trx_type, source_id)`,
+  and the real entry would then fail with `EntryConflict:`.
+- **A caller submits only its own types.** These are `po_receipt`, `wo_completion`, `inv_adjustment`,
+  `transfer_shipment`, `transfer_receipt` and `manual_adjustment`. The engine numbers its `cost_adjustment` entries from
+  a sequence. An entry of a caller can take such a number, and then a pass of the engine fails. Other types fail with
+  `EntryType:`.
+- **The method of a pool stays after the first entry.** The hot path and the engine read the method from the `pool` row
+  each time, so a change also applies to the old entries. A change fails with `PoolMethod:` (SQLSTATE `55000`). The
+  item, the location and the identity key stay too. A different method needs a new item. The change waits for
+  submissions under way, and later submissions read the new method. `provisional_basis` can change, because it sets only
+  temporary costs.
+
+In the queue, an entry that breaks one of the first two rules gets the status `failed` (§3.1).
 
 ### 3a. The `posted_at` write contract
 

@@ -83,7 +83,6 @@ async fn a_copy_with_other_content_fails() {
         json!([a, line(1, "inv_adjustment_line", 2, 70)]),
         json!([a, {"pool_id": 1, "line_type": "po_receipt_line", "source_id": 2,
                    "qty": 2, "value": 140}]),
-        json!([]),
     ] {
         assert_conflict(&pool, 1, T10, &other, "with other lines").await;
     }
