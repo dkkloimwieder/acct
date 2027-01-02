@@ -999,16 +999,22 @@ amount (§7.5). A nonzero residue posts as a single zero-qty
 loud; §4.1), dated in the last instant of the period. A WAC pool has no residue (§5.1b), but an
 adjustment that no stock can carry aborts the close (§5.1c). A circle of transfers also aborts it (§5.1d). If a
 drain changes the cost of a shipment, the receiving pools are unfinished again, and the close drains them in the
-next round. Most rounds run before the fence. The sweep drains to head even when the period-scoped gate passed, because the residue is
+next round. All rounds run before the fence. The sweep drains to head even when the period-scoped gate passed, because the residue is
 only defined at full settlement.
 
-**4. Fence, re-check, stamp.** Take advisory `(32022, 0)` — the **global sentinel** every physical
-insert holds the shared side of — then `(32022, period_id)` exclusive. Sentinel first, always: that
-ordering is a total order, and taking it second would deadlock an inserter holding shared
-`(32022, P)` against a closer holding the sentinel. Then re-run the gate on a fresh snapshot.
-Stragglers that committed before the fence can only be on unswept pools, so one more drain+sweep round
-converges; nothing new can land while the fence is held. Then stamp `closed_at` / `closed_by` /
-`state → closed` and commit.
+**4. Fence, check, stamp.** The close takes advisory `(32022, 0)` exclusive, the **global sentinel** that every
+physical insert holds the shared side of, and then `(32022, period_id)`. The sentinel is always first. The other order
+deadlocks an inserter that holds shared `(32022, P)` against a closer that holds the sentinel. The fence waits for the
+inserts under way and blocks new ones. Under the fence, the close checks three things:
+
+- No event came into the period since the gate. The close compares the number of events.
+- Every pool in the scope of the gate is swept and clean.
+- No pool is negative at the period end.
+
+If a check fails, the close ends with an error and writes nothing. It does not sweep again, because the feed did not
+deliver the new event yet. The pending close already refuses the entries of every caller, so these checks find only a
+line that did not come through an entry point. Then the close stamps `closed_at`, `closed_by` and `state → closed`,
+and commits.
 
 Finalize is **stamp-only**: the finalized valuation *is* the max-generation `cost_settlement` row per
 in-period depletion. Nothing is rewritten at close.
@@ -1058,12 +1064,12 @@ plus two table constraints (`0021`), rather than checks in the entry points:
 pgrx maps non-enum SQLSTATEs to `XX000`, so the parent repo's `P00xx` convention cannot cross the SPI
 seam.
 
-**The fence's accepted cost.** The sentinel briefly serializes *all* physical inserts against the
-closer's fence window, not only inserts into the closing period — the price of interlocking dates no
-period covers. It also widens which submissions can enter the pre-existing straggler-sweep deadlock
-race (an inserter holding a pool aggregate then waiting on the fence). The shape and outcome are
-unchanged: Postgres' detector aborts one side, immutability is never violated, and either retry
-converges.
+**The fence's accepted cost.** All physical inserts wait for the closer from the fence to the commit, and not only
+inserts into the closing period. This is the price of a lock for dates that no period covers. The sweep runs before the
+fence, so the wait is short. An entry for one pool cannot deadlock with the close, because both take the pool first and
+then the sentinel. An entry or a queue batch with several pools can: it holds the sentinel from its first line, and it
+waits for a pool that the close holds. Postgres then aborts one of the two (SQLSTATE `40P01`). Nothing wrong is stored,
+and the caller repeats the call.
 
 ### 7.3 When a close is discovered to have been wrong: the escalation contract
 

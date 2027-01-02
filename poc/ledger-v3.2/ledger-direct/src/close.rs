@@ -56,32 +56,27 @@
 //!    why the sweep drains to head even when the period-scoped gate passed
 //!    (an unsettled next-period tail's provisional value is not separable
 //!    from the residue).
-//! 4. **Fence + re-check + stamp** (the gate-to-stamp race, closed by
-//!    protocol with the admission trigger): take advisory `(32022, 0)` — the
-//!    global sentinel every physical insert holds the shared side of, which
-//!    is what interlocks a backdate into a date NO period covers (0022) —
-//!    then `(32022, period_id)`
-//!    exclusive — this waits out every in-flight insert into the period
-//!    (their triggers hold the shared side) and blocks new ones — then
-//!    re-run the gate on a fresh snapshot. Stragglers that committed before
-//!    the fence can only be on pools this call has not already swept (swept
-//!    pools' aggregate rows are held), so one more drain+sweep round
-//!    converges; nothing new can land while the fence is held. Then stamp
+//! 4. **Fence, check, stamp**: take advisory `(32022, 0)` exclusive, then
+//!    `(32022, period_id)`. Every insert of a physical line holds the shared side
+//!    until it commits, and first the global key, because that key also covers a
+//!    date that no period has (0022). So the fence waits for the inserts under way
+//!    and blocks new ones. Under the fence the close checks that no event came into
+//!    the period since the gate, that every pool is still clean, and that no pool is
+//!    negative at the period end. A failed check ends the close. It does not sweep
+//!    again, because a new event is not delivered by the feed yet. Then stamp
 //!    `closed_at`/`closed_by`, `state → closed`, and commit. Finalize is
 //!    stamp-only: the finalized valuation IS the max-generation
 //!    `cost_settlement` row per in-period depletion, frozen by 0017
 //!    (PeriodClosed, SQLSTATE 55000).
 //!
-//! Deadlock posture: the common case is clean. Both sides take pool aggregate
-//! rows before the fence and the sentinel before any per-period key, so the
-//! orders agree. The residual is the straggler sweep inside the re-check loop,
-//! which takes an aggregate row while already holding the fence: a submission
-//! holding that aggregate and waiting on the fence deadlocks against it.
-//! Postgres' detector aborts one side, immutability is never violated, and
-//! either retry converges (the submission finds the period closed, or the
-//! frontier raised, and is rejected). 0022's sentinel widens which submissions
-//! can enter that race — previously only ones backdating into the closing
-//! period, now any physical insert — without changing its shape or outcome.
+//! The pending close already refuses the entries of every caller, so the checks
+//! under the fence find only a line that did not come through an entry point.
+//!
+//! Lock order: the sweep takes the rows of the pools, and then the fence. An entry
+//! for one pool does the same, so the two cannot block each other. An entry or a
+//! batch with several pools can hold the shared side of the fence from its first
+//! line and then wait for a pool that the close holds. Postgres aborts one of the
+//! two with a deadlock error. Its work is undone, and its caller repeats the call.
 //!
 //! Feed currency is ENFORCED, not assumed (0020). The drain gate reads
 //! `pool_settlement` — floors and frontiers only the FEED maintains — and
@@ -156,11 +151,9 @@ const FENCE_CLASS: i32 = 32022;
 /// id 0.
 const FENCE_SENTINEL: i32 = 0;
 
-/// The fence blocks new activity into the period, so each re-check round can
-/// only surface pools that committed before the fence — the loop converges in
-/// practice in one round. Each open transfer receipt can add a round. This is the
-/// fail-loud backstop.
-const MAX_RECHECK_ROUNDS: usize = 64;
+/// One round of the sweep is enough, and each open transfer receipt can add one.
+/// This margin on top of them makes a sweep that does not end fail loudly.
+const ROUNDS_MARGIN: usize = 64;
 
 pub(crate) struct Period {
     end: String,
@@ -327,7 +320,7 @@ fn ledger_close_period(period_id: i64, actor: &str, force: bool) -> pgrx::JsonB 
     }))
     .catch_others(Err)
     .execute();
-    let (closed_at, swept, recheck_rounds) = match finished {
+    let (closed_at, swept) = match finished {
         Ok(result) => {
             subtx_release(sub);
             result
@@ -384,30 +377,21 @@ fn ledger_close_period(period_id: i64, actor: &str, force: bool) -> pgrx::JsonB 
             "residues": residues,
             "residue_abs_total": residue_abs_total,
         },
-        "recheck_rounds": recheck_rounds,
     }))
 }
 
-/// The part of a close that changes the ledger: pay the fold, take the fence, look
-/// again, and stamp. Returns the close time, the swept pools and the number of
-/// re-check rounds.
+/// The part of a close that changes the ledger: pay the fold, take the fence, check
+/// that nothing changed, and stamp. Returns the close time and the swept pools.
 fn drain_and_stamp(
     period_id: i64,
     key: i32,
     period: &Period,
     actor: &str,
     events_at_gate: i64,
-) -> (String, Vec<SweepResult>, usize) {
-    // Drain + sweep every gate-scoped pool; then fence, re-check, and absorb
-    // any straggler pools until a fresh-snapshot gate is clean.
-    let mut adjustment_trx: Option<i64> = None;
-    let mut swept: Vec<SweepResult> = Vec::new();
-    // Pools that transfer to each other need more than one round, because a new
-    // shipment cost queues the receiving pool again. Most of that work runs here,
-    // before the fence stops all other submissions.
+) -> (String, Vec<SweepResult>) {
+    // The sweep runs before the fence, because the fence stops all submissions.
     lock_all_items();
-    let max_rounds = MAX_RECHECK_ROUNDS + open_transfer_receipts(&period.end);
-    sweep_until_clean(period_id, &period.end, max_rounds, &mut swept, &mut adjustment_trx);
+    let swept = sweep_until_clean(period_id, &period.end);
 
     // The stamp fence, in two parts. The SENTINEL (32022, 0) is taken FIRST:
     // 0022's admission guard takes its shared side on every physical insert,
@@ -418,16 +402,12 @@ fn drain_and_stamp(
     // holding shared on this period.
     advisory_lock(FENCE_CLASS, FENCE_SENTINEL);
     advisory_lock(FENCE_CLASS, key);
-    let recheck_rounds =
-        sweep_until_clean(period_id, &period.end, max_rounds, &mut swept, &mut adjustment_trx);
 
-    // Still under the fence: no in-period physical event may have appeared
-    // since the gate. The fence has waited out in-flight inserts and blocks
-    // new ones, so this reading is final. A change means a backdate landed
-    // during our drain/sweep — undelivered by construction, since the currency
-    // leg passed at gate entry — which is the straggler class this gate
-    // exists to stop. Fail loud and roll the whole close back rather than
-    // stamp over it; the caller retries once the feed has delivered it.
+    // The fence has waited out in-flight inserts and blocks new ones, so the
+    // reads below are final. A changed count means that an event came into the
+    // period after the gate. The feed did not deliver it, because the currency
+    // leg passed at gate entry. Fail loud and roll the whole close back rather
+    // than stamp over it; the caller retries once the feed has delivered it.
     let events_at_fence = in_period_event_count(&period.end);
     if events_at_fence != events_at_gate {
         bail(
@@ -437,6 +417,17 @@ fn drain_and_stamp(
                  during the close (gate saw {events_at_gate}, fence sees {events_at_fence}); \
                  they are not yet delivered by the feed — retry once the slot is current",
                 events_at_fence - events_at_gate
+            ),
+        );
+    }
+
+    // The close holds the queue row of every swept pool, and everything that makes
+    // a pool dirty writes that row. So this finds a defect, and never late work.
+    if let Some(pool_id) = unfinished_pools(&period.end, &swept).first() {
+        bail(
+            PgSqlErrorCode::ERRCODE_INTERNAL_ERROR,
+            format!(
+                "ledger_close_period: pool {pool_id} changed after the sweep of period {period_id}"
             ),
         );
     }
@@ -455,7 +446,7 @@ fn drain_and_stamp(
         );
     }
 
-    (stamp_closed(period_id, actor), swept, recheck_rounds)
+    (stamp_closed(period_id, actor), swept)
 }
 
 /// The report of a call that did not close the period.
@@ -499,47 +490,45 @@ fn entries_not_posted(period_end: &str) -> Value {
     .0
 }
 
-/// Sweep every gate-scoped pool that is not swept yet, or that is dirty again,
-/// until a fresh gate is clean. Ascending pool order, as the feed. Returns the
-/// number of rounds.
+/// Sweep every gate-scoped pool, and again each pool that is dirty after that, until
+/// a fresh gate is clean. Ascending pool order, as the feed.
 ///
-/// Each round fixes at least the next shipment in date order, because transfers
-/// cannot form a circle here. So the rounds end.
-fn sweep_until_clean(
-    period_id: i64,
-    period_end: &str,
-    max_rounds: usize,
-    swept: &mut Vec<SweepResult>,
-    adjustment_trx: &mut Option<i64>,
-) -> usize {
-    let mut rounds = 0;
-    loop {
-        let dirty: Vec<i64> = gate_pools(period_end)
-            .iter()
-            .filter(|g| g.lagging() || !swept.iter().any(|s| s.pool_id == g.pool_id))
-            .map(|g| g.pool_id)
-            .collect();
-        if dirty.is_empty() {
-            return rounds;
+/// Pools that transfer to each other need more than one round, because a new
+/// shipment cost queues the receiving pool again. Each round fixes at least the next
+/// shipment in date order, because transfers cannot form a circle here. So the
+/// rounds end.
+fn sweep_until_clean(period_id: i64, period_end: &str) -> Vec<SweepResult> {
+    let max_rounds = ROUNDS_MARGIN + open_transfer_receipts(period_end);
+    let mut swept: Vec<SweepResult> = Vec::new();
+    let mut adjustment_trx: Option<i64> = None;
+    for _ in 0..max_rounds {
+        let unfinished = unfinished_pools(period_end, &swept);
+        if unfinished.is_empty() {
+            return swept;
         }
-        rounds += 1;
-        if rounds > max_rounds {
-            bail(
-                PgSqlErrorCode::ERRCODE_INTERNAL_ERROR,
-                format!(
-                    "ledger_close_period: period {period_id} gate did not quiesce \
-                     after {max_rounds} rounds"
-                ),
-            );
-        }
-        for pool_id in dirty {
-            let result = sweep_pool(pool_id, period_end, adjustment_trx);
+        for pool_id in unfinished {
+            let result = sweep_pool(pool_id, period_end, &mut adjustment_trx);
             match swept.iter_mut().find(|s| s.pool_id == pool_id) {
                 Some(prior) => merge_sweep(prior, result),
                 None => swept.push(result),
             }
         }
     }
+    bail(
+        PgSqlErrorCode::ERRCODE_INTERNAL_ERROR,
+        format!(
+            "ledger_close_period: period {period_id} gate did not quiesce after {max_rounds} rounds"
+        ),
+    )
+}
+
+/// The gate-scoped pools that are not swept, or that are dirty.
+fn unfinished_pools(period_end: &str, swept: &[SweepResult]) -> Vec<i64> {
+    gate_pools(period_end)
+        .iter()
+        .filter(|g| g.lagging() || !swept.iter().any(|s| s.pool_id == g.pool_id))
+        .map(|g| g.pool_id)
+        .collect()
 }
 
 /// Transfer receipts up to the period end that are not in a closed period.
@@ -832,7 +821,7 @@ pub(crate) fn lock_closes() {
 /// Take an exclusive xact-scope advisory lock. Runs as a mutable SPI
 /// statement deliberately: pgrx executes read-only SPI on the call-start
 /// snapshot until the transaction's first mutable statement, and everything
-/// after this lock (period state, gate, re-check) must read fresh snapshots —
+/// after this lock (period state, gate, late checks) must read fresh snapshots —
 /// a concurrent closer's committed stamp, a straggler's committed event.
 fn advisory_lock(class: i32, key: i32) {
     Spi::connect_mut(|client| -> Result<(), pgrx::spi::Error> {
@@ -1029,7 +1018,7 @@ fn sweep_pool(
     // A divergence discovered by the close's OWN drain: the gate-time halted
     // check could not have seen it. Abort by name rather than sweeping a pool
     // whose fold is contradicted (which would absorb the divergence into
-    // variance) or spinning the re-check loop to its cap and dying anonymous.
+    // variance) or repeating the sweep to its cap and dying anonymous.
     // The close is one transaction, so the escalation row rolls back with it —
     // the error carries the same facts, and a worker tick records it durably.
     if let Some(e) = &drain.escalated {

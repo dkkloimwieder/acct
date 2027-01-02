@@ -15,7 +15,8 @@ mod common;
 
 use common::*;
 use serde_json::{json, Value};
-use sqlx::PgPool;
+use sqlx::{PgPool, Postgres, Transaction};
+use tokio::task::JoinHandle;
 
 async fn try_submit_at(
     pool: &PgPool,
@@ -401,8 +402,53 @@ async fn close_refuses_an_average_cost_mismatch() {
     assert_eq!(period_state(&pool, 1).await, ("open".to_string(), None));
 }
 
+/// Start the closing call of period 1, and wait until its sweep blocks on a row that
+/// the test holds.
+async fn close_until_blocked(pool: &PgPool) -> JoinHandle<Result<Value, sqlx::Error>> {
+    let closer_pool = connect_pool().await;
+    let closer = tokio::spawn(async move {
+        sqlx::query_scalar("SELECT ledger_close_period(1, 'closer', true)")
+            .fetch_one(&closer_pool)
+            .await
+    });
+    wait_until_blocked(pool, "ledger_close_period(1").await;
+    closer
+}
+
+/// Hold the aggregate row of a pool until the transaction ends.
+async fn hold_aggregate(pool: &PgPool, pool_id: i64) -> Transaction<'static, Postgres> {
+    let mut held = pool.begin().await.unwrap();
+    sqlx::query("SELECT 1 FROM pool_state WHERE pool_id = $1 AND layer_id = 0 FOR UPDATE")
+        .bind(pool_id)
+        .execute(&mut *held)
+        .await
+        .unwrap();
+    held
+}
+
+/// Add a line to the last trx, past the test of the pending close.
+async fn insert_line(
+    db: impl sqlx::PgExecutor<'_>,
+    pool_id: i64,
+    line_type: &str,
+    qty: i64,
+) {
+    sqlx::query(
+        "INSERT INTO trx_line (trx_id, pool_id, line_type, qty, unit_cost, value_amount, posted_at) \
+         SELECT max(id), $1, $2::line_type, $3, 100, CASE WHEN $3 > 0 THEN $3 * 100 END, \
+                $4::timestamptz FROM trx",
+    )
+    .bind(pool_id)
+    .bind(line_type)
+    .bind(qty)
+    .bind(T10)
+    .execute(db)
+    .await
+    .unwrap();
+}
+
 /// A line that commits while the close sweeps, past the test of the pending close,
-/// is caught under the fence: the gate saw no negative pool, and the event count
+/// is caught under the fence. The gate saw no negative pool, and the event count
 /// covers recalculated pools only.
 #[tokio::test]
 #[ignore = "needs running poc_v3_2 with ledger_direct installed"]
@@ -418,49 +464,112 @@ async fn strict_method_issue_during_the_sweep_aborts_the_close() {
     receipt_at(&pool, std.pool_id, 2, N09, 10, 100).await;
     close_step(&pool, 1, "closer", true).await;
 
-    // Park the sweep on the fifo aggregate row.
-    let mut parked = pool.begin().await.unwrap();
-    sqlx::query("SELECT 1 FROM pool_state WHERE pool_id = $1 AND layer_id = 0 FOR UPDATE")
-        .bind(fifo.pool_id)
-        .execute(&mut *parked)
-        .await
-        .unwrap();
-    let closer_pool = connect_pool().await;
-    let closer = tokio::spawn(async move {
-        sqlx::query_scalar::<_, Value>("SELECT ledger_close_period(1, 'closer', true)")
-            .fetch_one(&closer_pool)
-            .await
-    });
-    loop {
-        let waiting = count(
-            &pool,
-            "SELECT count(*) FROM pg_stat_activity \
-              WHERE datname = current_database() AND wait_event_type = 'Lock' \
-                AND query LIKE '%ledger_close_period(1%' AND pid <> pg_backend_pid()",
-        )
-        .await;
-        if waiting > 0 {
-            break;
-        }
-        assert!(!closer.is_finished(), "the close must wait on the parked row");
-        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
-    }
-    sqlx::query(
-        "INSERT INTO trx_line (trx_id, pool_id, line_type, qty, unit_cost, posted_at) \
-         SELECT max(id), $1, 'inv_adjustment_line', -4, 100, $2::timestamptz FROM trx",
-    )
-    .bind(std.pool_id)
-    .bind(T10)
-    .execute(&pool)
-    .await
-    .unwrap();
-    parked.rollback().await.unwrap();
+    let held = hold_aggregate(&pool, fifo.pool_id).await;
+    let closer = close_until_blocked(&pool).await;
+    insert_line(&pool, std.pool_id, "inv_adjustment_line", -4).await;
+    held.rollback().await.unwrap();
 
     let report = closer.await.unwrap().expect("the close must stop");
     assert_eq!(report["closed"], json!(false));
     let err = report["error"].as_str().unwrap();
     assert!(err.contains("NegativeInventory: pool 2 has quantity -4"), "{err}");
     assert_eq!(period_state(&pool, 1).await, ("open".to_string(), None));
+}
+
+/// A line that comes into the period after the gate is not delivered by the feed
+/// yet. The count under the fence finds it, in a pool that the sweep still costs and
+/// in a pool that the gate did not see. The fence waits for a line that is not
+/// committed. The close writes nothing.
+#[tokio::test]
+#[ignore = "needs running poc_v3_2 with ledger_direct installed"]
+async fn an_event_during_the_sweep_aborts_the_close() {
+    for (late_pool, commits_late) in [(2, false), (3, false), (3, true)] {
+        let pool = connect_pool().await;
+        reset_state(&pool).await;
+        set_feed_required(&pool, false).await;
+        for id in [1, 2, 3] {
+            seed_pool(&pool, id, id, id, "fifo", "running_avg").await;
+        }
+        create_period(&pool, 1, PERIOD_START, PERIOD_END).await;
+        receipt_at(&pool, 1, 1, T09, 10, 100).await;
+        receipt_at(&pool, 2, 2, T09, 10, 100).await;
+        close_step(&pool, 1, "closer", true).await;
+
+        let held = hold_aggregate(&pool, 1).await;
+        let closer = close_until_blocked(&pool).await;
+        let mut late = pool.begin().await.unwrap();
+        insert_line(&mut *late, late_pool, "po_receipt_line", 5).await;
+        if commits_late {
+            held.rollback().await.unwrap();
+            let at_the_fence = "SELECT count(*) FROM pg_locks WHERE locktype = 'advisory' \
+                                   AND classid = 32022 AND objid = 0 AND NOT granted";
+            while count(&pool, at_the_fence).await == 0 {
+                assert!(!closer.is_finished(), "the close must wait at the fence");
+                tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+            }
+            late.commit().await.unwrap();
+        } else {
+            late.commit().await.unwrap();
+            held.rollback().await.unwrap();
+        }
+
+        let report = closer.await.unwrap().expect("the close must stop");
+        assert_eq!(report["closed"], json!(false));
+        let err = report["error"].as_str().unwrap();
+        assert!(err.contains("1 physical event(s) landed in period 1"), "pool {late_pool}: {err}");
+        assert_eq!(period_state(&pool, 1).await, ("open".to_string(), None));
+        let layers = "SELECT count(*) FROM pool_state WHERE layer_id > 0";
+        assert_eq!(count(&pool, layers).await, 0, "the sweep is undone");
+    }
+}
+
+/// An entry of the next period with two pools holds the fence from its first line,
+/// and waits for a pool that the close holds. Postgres aborts one of the two, and
+/// the other one finishes. A repeat of the aborted call then works.
+#[tokio::test]
+#[ignore = "needs running poc_v3_2 with ledger_direct installed"]
+async fn an_entry_with_two_pools_and_a_close_do_not_hang() {
+    let pool = connect_pool().await;
+    reset_state(&pool).await;
+    set_feed_required(&pool, false).await;
+    for id in [1, 2] {
+        seed_pool(&pool, id, id, id, "fifo", "running_avg").await;
+    }
+    let std = seed_pool(&pool, 3, 3, 3, "std", "running_avg").await;
+    set_standard_cost(&pool, &std, 100).await;
+    create_period(&pool, 1, PERIOD_START, PERIOD_END).await;
+    receipt_at(&pool, 1, 1, T09, 10, 100).await;
+    receipt_at(&pool, 2, 2, T09, 10, 100).await;
+    close_step(&pool, 1, "closer", true).await;
+
+    // The close holds pool 1 and waits for pool 2. The entry posts to pool 3 first.
+    let held = hold_aggregate(&pool, 2).await;
+    let closer = close_until_blocked(&pool).await;
+    let entry = || {
+        let lines = json!([
+            line(3, "po_receipt_line", 1, 100),
+            line(1, "po_receipt_line", 1, 100),
+        ]);
+        let pool = pool.clone();
+        async move { try_submit_at(&pool, "po_receipt", 3, N09, lines).await }
+    };
+    let submitter = tokio::spawn(entry());
+    wait_until_blocked(&pool, "ledger_submit_trx").await;
+    held.rollback().await.unwrap();
+
+    let (closed, posted) = (closer.await.unwrap(), submitter.await.unwrap());
+    match (&closed, &posted) {
+        (Err(e), Ok(_)) => assert_eq!(sqlstate(e), "40P01", "{e}"),
+        (Ok(report), Err(e)) => {
+            assert_eq!(sqlstate(e), "40P01", "{e}");
+            assert_eq!(report["closed"], json!(true), "{report}");
+        }
+        _ => panic!("one of the two must stop: {closed:?}, {posted:?}"),
+    }
+    entry().await.expect("the entry, or its repeat");
+    close_step(&pool, 1, "closer", true).await;
+    assert_eq!(period_state(&pool, 1).await.0, "closed");
+    assert_eq!(aggregate(&pool, 1).await, Some((11, 100, 1100)));
 }
 
 /// A shortage that a next-period issue opens does not block the close. It is

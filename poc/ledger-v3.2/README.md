@@ -158,9 +158,9 @@ skip — an estimate must not get into a closed period; every gate-scoped pool i
 row, its aggregate row locked — every hot-path FL statement touches the aggregate first, so no event can
 commit on a swept pool mid-sweep — drained to stream head, then trued: `value_sum := Σ open-layer value`
 in one `RETURNING old` statement whose difference, 0 unless the book value is wrong, posts as a zero-qty `cost_adjustment_line` against `posting_account_map.variance_acct`),
-then **fence + re-check + stamp**: advisory `(32022, period)` exclusive waits out in-flight inserts into
-the period and blocks new ones, the gate re-runs on a fresh snapshot (stragglers can only be on unswept
-pools; one more round converges), and `closed_at`/`closed_by`/`state = 'closed'` stamps. Finalize is
+then **fence + check + stamp**: advisory `(32022, 0)` and `(32022, period)` exclusive wait for the inserts under way
+and block new ones. A new event in the period, a pool that is not clean or a negative pool then ends the close, and
+otherwise `closed_at`/`closed_by`/`state = 'closed'` stamps. Finalize is
 stamp-only (D13/D14): migration 0017's BEFORE INSERT triggers on `trx_line` (physical lines; the engine's
 `cost_adjustment_line` output is exempt) and `cost_settlement` reject anything landing in a closed period —
 **PeriodClosed, SQLSTATE 55000** (pgrx's SPI boundary maps non-enum SQLSTATEs to XX000, so the parent
